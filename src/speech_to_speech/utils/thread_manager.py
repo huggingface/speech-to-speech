@@ -30,6 +30,11 @@ class ThreadManager:
         # Signal all handlers to stop
         for handler in self.handlers:
             handler.stop_event.set()
+        # Wake workers blocked on an empty input queue so they stop promptly.
+        for handler in self.handlers:
+            wake = getattr(handler, "wake", None)
+            if wake is not None:
+                wake()
 
         # Wait for all threads to finish with timeout
         for i, thread in enumerate(self.threads):
