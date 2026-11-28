@@ -773,21 +773,6 @@ export class S2sRealtimeClient extends EventTarget {
         if (this._status === "user-speaking") this._setStatus("processing");
         break;
       }
-      case "input_audio_buffer.cleared": {
-        const itemId = this._currentUserItemId;
-        if (this.options.transport === "websocket") this._userAudioRecorder.discardActive();
-        this._userTranscriptByItem.clear();
-        this._userSnapshotByItem.clear();
-        this._currentUserItemId = "";
-        this.dispatchEvent(new CustomEvent("user-turn-cleared", { detail: { itemId } }));
-        if (
-          this._status === "user-speaking"
-          || (this._status === "processing" && !this._activeResponseId && !this._responseRequested)
-        ) {
-          this._setStatus("connected");
-        }
-        break;
-      }
       case "response.created":
         this._responseRequested = false;
         this._activeResponseId = event.response?.id ?? "";

@@ -191,7 +191,12 @@ def _start_cough(
             assert total_played_ms is not None
             audio_end_ms = total_played_ms - buf.wire_start_sample * 1000 // RATE
         _truncate(ws, item_id, audio_end_ms)
-        _wait_for(lambda: unit.session.pending_false_interruption.client_played_samples is not None)
+        _wait_for(
+            lambda: (
+                unit.session.pending_false_interruption is None
+                or unit.session.pending_false_interruption.client_played_samples is not None
+            )
+        )
     return evs
 
 
@@ -899,8 +904,8 @@ def test_edge_cases_zero_audio_repeated_word_incomplete_and_end_of_replay_cough(
         item_2, _ = _cough_replay(unit, ws, "turn_e1", item_1, audio_end_ms=2000)
 
         _start_cough(unit, ws, "turn_e2", item_id=item_2, total_played_ms=6000)
-        _finish_cough(unit, ws, "turn_e2", drain="input_audio_buffer.cleared")
-        _wait_for(lambda: unit.session.pending_false_interruption is None)
+        assert unit.session.pending_false_interruption is None
+        _finish_cough(unit, ws, "turn_e2", drain="conversation.item.input_audio_transcription.completed")
 
         got_1, got_2 = _retrieve(ws, item_1), _retrieve(ws, item_2)
         assert got_1["status"] == "incomplete" and got_1["content"][0]["transcript"] == "First sentence."

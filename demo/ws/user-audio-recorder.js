@@ -147,14 +147,6 @@ export class SentAudioRecorder {
     return result;
   }
 
-  /** Drop the active speech segment without resetting the session sample clock. */
-  discardActive() {
-    this._active = null;
-    this._lastItemId = "";
-    this._lastItemPcm = new Uint8Array(0);
-    this._prune();
-  }
-
   reset() {
     this._chunks = [];
     this._sentSamples = 0;

@@ -64,7 +64,7 @@ from speech_to_speech.pipeline.messages import (
     AssistantToolCallPart,
     AudioOutput,
 )
-from speech_to_speech.pipeline.speculative_turns import TurnOutputHeld, TurnPhase
+from speech_to_speech.pipeline.speculative_turns import TurnGateAction, TurnOutputHeld, TurnPhase
 from speech_to_speech.pipeline.transcript_logging import log_exception
 from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
@@ -447,8 +447,26 @@ def _cancel_pipeline_queues(unit: PipelineUnit) -> None:
     _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
 
 
-def _is_turn_held(st: Any, turn_id: str | None) -> bool:
-    return any(pending.turn_id == turn_id for pending in st.pending_input_terminals.values())
+def _is_turn_held(unit: PipelineUnit, st: Any, turn_id: str | None) -> bool:
+    turns = unit.service.speculative_turns
+    if turns is None or turn_id is None:
+        return False
+    return any(
+        pending.turn_id == turn_id
+        and turns.gate(pending.turn_id, pending.turn_revision, commit=False).action is TurnGateAction.HOLD
+        for pending in st.pending_input_terminals.values()
+    )
+
+
+def _restore_fully_played_item(st: Any, buf: AssistantAudioBuffer) -> None:
+    if not buf.current_item_id:
+        return
+    segs = st.assistant_audio_segments.get(buf.current_item_id, [])
+    item_text = " ".join(str(seg[0]).strip() for seg in segs if seg[0] and str(seg[0]).strip()) or (
+        buf.full_text() if buf.current_item_id == buf.root_item_id else ""
+    )
+    if item_text:
+        st.runtime_config.chat.truncate_assistant_message(buf.current_item_id, item_text, status="completed")
 
 
 def _record_replay(
@@ -543,33 +561,28 @@ async def _resume_false_interruption(
     st = unit.service._state(session_id)
     st.false_interruption_turn_id = None
     st.preserve_turn_on_cancel = False
-    if pending.interrupt_turn_id is not None:
-        st.dismissed_interruption_turns[pending.interrupt_turn_id] = None
-        while len(st.dismissed_interruption_turns) > 32:
-            st.dismissed_interruption_turns.pop(next(iter(st.dismissed_interruption_turns)))
     buf = pending.audio_buffer
     try:
-        cleared = unit.service.audio.discard_input_turn(session_id, pending.interrupt_turn_id)
-        if cleared and transport is not None and session.released_at is None:
-            await transport.send_events(cleared)
-        if transport is None or session.released_at is not None:
-            return
-
         cut = pending.cut_samples()
         buffered_tools = list(buf.buffered_tool_events)
         if cut >= buf.total_samples and buf.generation_done and not buffered_tools:
-            if buf.current_item_id:
-                segs = st.assistant_audio_segments.get(buf.current_item_id, [])
-                item_text = " ".join(str(seg[0]).strip() for seg in segs if seg[0] and str(seg[0]).strip()) or (
-                    buf.full_text() if buf.current_item_id == buf.root_item_id else ""
-                )
-                if item_text:
-                    st.runtime_config.chat.truncate_assistant_message(
-                        buf.current_item_id, item_text, status="completed"
-                    )
+            _restore_fully_played_item(st, buf)
+            settled = unit.service.audio.settle_input_turn(session_id, pending.interrupt_turn_id, publish=True)
+            if settled and transport is not None and session.released_at is None:
+                await transport.send_events(settled)
             if pending.was_generating:
                 unit.service.close_response_key(session_id, buf.response_key)
             logger.info("Pipeline %d: false interruption (%s), reply already fully played", unit.index, reason)
+            return
+
+        if pending.interrupt_turn_id is not None:
+            st.dismissed_interruption_turns[pending.interrupt_turn_id] = None
+            while len(st.dismissed_interruption_turns) > 32:
+                st.dismissed_interruption_turns.pop(next(iter(st.dismissed_interruption_turns)))
+        cleared = unit.service.audio.settle_input_turn(session_id, pending.interrupt_turn_id, publish=False)
+        if cleared and transport is not None and session.released_at is None:
+            await transport.send_events(cleared)
+        if transport is None or session.released_at is not None:
             return
 
         resume_sample = (
@@ -714,7 +727,7 @@ async def _tick_pending_interruption(
         return
     if settled_only:
         if pending.short_transcript_pending and not _is_turn_held(
-            unit.service._state(session.session_id), pending.interrupt_turn_id
+            unit, unit.service._state(session.session_id), pending.interrupt_turn_id
         ):
             await _resume_false_interruption(
                 unit, session, session.session_id, transport, "below min_interruption_words"
@@ -780,7 +793,7 @@ async def _post_dispatch_interruption(
         await _resume_false_interruption(unit, session, session.session_id, transport, "transcription failed")
     elif not text_msg.transcript.strip():
         await _resume_false_interruption(unit, session, session.session_id, transport, "empty transcript")
-    elif _is_turn_held(unit.service._state(session.session_id), text_msg.turn_id):
+    elif _is_turn_held(unit, unit.service._state(session.session_id), text_msg.turn_id):
         pending.short_transcript_pending = True
     else:
         await _resume_false_interruption(unit, session, session.session_id, transport, "below min_interruption_words")
@@ -941,17 +954,26 @@ async def _dispatch_client_event(
         # The client's playback position replaces the server's estimate. No
         # conversation.item.truncated acknowledgement is sent.
         session = unit.session
+        completed_played_buf: AssistantAudioBuffer | None = None
         if (
             session is not None
             and session.session_id == session_id
             and (pending := session.pending_false_interruption) is not None
             and event.item_id == pending.audio_buffer.current_item_id
         ):
-            played = pending.audio_buffer.wire_start_sample + event.audio_end_ms * PIPELINE_SAMPLE_RATE // 1000
-            if 0 < pending.audio_buffer.total_samples - played < PIPELINE_SAMPLE_RATE // 1000:
-                played = pending.audio_buffer.total_samples
+            buf = pending.audio_buffer
+            played = buf.wire_start_sample + event.audio_end_ms * PIPELINE_SAMPLE_RATE // 1000
+            if 0 < buf.total_samples - played < PIPELINE_SAMPLE_RATE // 1000:
+                played = buf.total_samples
             pending.client_played_samples = played
+            if played >= buf.total_samples and buf.generation_done and not buf.buffered_tool_events:
+                completed_played_buf = buf
         service.handle_conversation_item_truncate(session_id, event)
+        if completed_played_buf is not None:
+            _restore_fully_played_item(service._state(session_id), completed_played_buf)
+            _confirm_false_interruption(unit, session_id, "reply already fully played")
+            if settled := service.audio.resolve_input_terminals(session_id):
+                await transport.send_events(settled)
 
     elif isinstance(event, ResponseCreateEvent):
         _confirm_false_interruption(unit, session_id, "response.create", clear_audio=True)
