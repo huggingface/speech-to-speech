@@ -456,3 +456,36 @@ class TestJsonToolCallBlocks:
         block = '<tool_call>[{"name":"bad","arguments":"{broken}"},{"name":"dance","arguments":{}}]</tool_call>'
         calls = parse_json_tool_call_block(block)
         assert [(call.function_name, call.parameters) for call in calls] == [("dance", {})]
+
+
+def test_lenient_regex_does_not_backtrack_exponentially():
+    """An unterminated tool call must not blow up the parser (issue #907).
+
+    The regex fallback let ``[^"]`` consume the backslash that the ``\\.``
+    branch also matches, so a model output like ``aa("a\"a\"a\"...`` (string
+    never closed) backtracked exponentially and blocked the serial LLM worker
+    thread.
+
+    The check compares two sizes instead of asserting an absolute duration: with
+    the old pattern the 4 extra repetitions cost ~16x, with the fixed pattern the
+    two runs are both microseconds. That keeps it meaningful on slow CI runners.
+    """
+    import time
+
+    def elapsed(escaped_quotes: int) -> float:
+        source = 'aa("' + 'a\\"' * escaped_quotes
+        started = time.perf_counter()
+        list(function_call_module._LENIENT_CALL_RE.finditer(source))
+        return time.perf_counter() - started
+
+    small, large = elapsed(20), elapsed(24)
+    # Linear: the ratio stays near 1. Exponential: 4 extra repeats ≈ 16x.
+    assert large < max(small * 4, 0.5), (
+        f"time grew from {small:.4f}s to {large:.4f}s for +4 escaped quotes (catastrophic backtracking regression)"
+    )
+
+
+def test_lenient_regex_still_matches_valid_calls_with_escapes():
+    """The fix must not change what counts as a tool call."""
+    calls = function_call_module._split_top_level_calls('get_weather(city="Pa\\"ris")')
+    assert calls == ['get_weather(city="Pa\\"ris")']

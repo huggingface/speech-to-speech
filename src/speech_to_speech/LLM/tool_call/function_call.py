@@ -29,9 +29,14 @@ from speech_to_speech.utils.utils import _generate_id
 logger = logging.getLogger(__name__)
 
 _POSITIONAL_RE = re.compile(r"^__arg_\d+__$")
+# The quoted-string branches must not let ``[^"]`` consume a backslash: that
+# overlaps with the ``\\.`` alternative and makes an unterminated string
+# backtrack exponentially (ReDoS, issue #907). ``[^"\\]`` keeps the two
+# alternatives disjoint, so the match is linear even when the model emits a
+# malformed tool call.
 _LENIENT_CALL_RE = re.compile(
     r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*"
-    r"\((?:[^()\"']+|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*')*\)"
+    r"\((?:[^()\"']+|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')*\)"
 )
 
 
