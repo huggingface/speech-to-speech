@@ -1551,6 +1551,9 @@ async function doStart(audioContext = null) {
     const detail = /** @type {CustomEvent<{ itemId?: string }>} */ (e).detail;
     chat.onUserTurnStopped(detail);
   });
+  c.addEventListener("user-turn-cleared", () => {
+    chat.onAssistantActivity();
+  });
   c.addEventListener("user-audio", (e) => {
     const detail = /** @type {CustomEvent<{ itemId?: string; audio: Blob; durationMs?: number; truncated?: boolean }>} */ (e).detail;
     chat.onUserAudio(detail);

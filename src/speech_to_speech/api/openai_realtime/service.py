@@ -16,6 +16,7 @@ from openai.types.realtime import (
     ConversationItemRetrieveEvent,
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearedEvent,
     InputAudioBufferCommitEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
@@ -48,6 +49,7 @@ from openai.types.realtime import (
 from openai.types.realtime.conversation_item_input_audio_transcription_completed_event import (
     UsageTranscriptTextUsageDuration,
 )
+from openai.types.realtime.realtime_conversation_item_user_message import Content as UserContent
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -160,6 +162,7 @@ ServerEvent = Union[
     RealtimeErrorEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
+    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     ConversationItemCreatedEvent,
     ConversationItemDeletedEvent,
@@ -925,7 +928,37 @@ class RealtimeService:
     def _on_transcription_completed(self, conn_id: str, event: TranscriptionCompletedEvent) -> list[ServerEvent]:
         """Handle a final STT transcription: emit protocol event, append to chat, trigger LM."""
         st = self._state(conn_id)
+        min_words = self.session_min_interruption_words(conn_id)
+        was_dismissed = event.turn_id is not None and st.dismissed_interruption_turns.pop(event.turn_id, False) is None
+        is_false_interruption_turn = event.turn_id is not None and (
+            event.turn_id == st.false_interruption_turn_id or was_dismissed
+        )
+        suppress_false_interruption = (
+            min_words > 0 and is_false_interruption_turn and count_interruption_words(event.transcript) < min_words
+        )
+        if was_dismissed and suppress_false_interruption:
+            self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
+            return []
+        late_ack: list[ServerEvent] = []
         protocol_item_id = self.audio._input_item_id(conn_id, event.turn_id, event.turn_revision)
+        if was_dismissed and protocol_item_id is None:
+            # A slow real transcript arrived after timeout cleared the earlier buffer:
+            # allocate a fresh user item so it cannot collide with the resumed assistant item.
+            protocol_item_id = self.audio._start_input_item(
+                conn_id,
+                turn_id=event.turn_id,
+                turn_revision=event.turn_revision,
+                preserve_active_response=True,
+            )
+            late_user_msg = RealtimeConversationItemUserMessage(
+                id=protocol_item_id,
+                object="realtime.item",
+                type="message",
+                role="user",
+                status="completed",
+                content=[UserContent(type="input_audio")],
+            )
+            late_ack.append(self.conversation._ack_item(conn_id, late_user_msg))
         completed_events = self.conversation.on_transcription_completed(conn_id, event)
         if not completed_events:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
@@ -941,14 +974,6 @@ class RealtimeService:
             accounting.speech_stopped_at_s = event.speech_stopped_at_s
 
         cfg = st.runtime_config
-        min_words = self.session_min_interruption_words(conn_id)
-        was_dismissed = event.turn_id is not None and st.dismissed_interruption_turns.pop(event.turn_id, False) is None
-        is_false_interruption_turn = event.turn_id is not None and (
-            event.turn_id == st.false_interruption_turn_id or was_dismissed
-        )
-        suppress_false_interruption = (
-            min_words > 0 and is_false_interruption_turn and count_interruption_words(event.transcript) < min_words
-        )
         transcript = "" if suppress_false_interruption else event.transcript
         if transcript and event.speaker_attribution is not None:
             transcript = event.speaker_attribution.for_llm(transcript)
@@ -1005,12 +1030,14 @@ class RealtimeService:
             event.turn_revision,
             terminal=completed_events[0],
         )
-        return self.audio.resolve_input_terminals(conn_id)
+        return [*late_ack, *self.audio.resolve_input_terminals(conn_id)]
 
     def _on_transcription_failed(self, conn_id: str, event: TranscriptionFailedEvent) -> list[ServerEvent]:
         """Surface a final STT failure without creating conversation or LLM work."""
         self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
         st = self._state(conn_id)
+        if event.turn_id is not None and st.dismissed_interruption_turns.pop(event.turn_id, False) is None:
+            return []
         current_input_item_id = st.current_input_item_id
         failed_events = self.conversation.on_transcription_failed(conn_id, event)
         if not failed_events:

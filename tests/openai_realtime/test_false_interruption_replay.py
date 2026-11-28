@@ -33,6 +33,7 @@ from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
     AssistantToolCallReadyEvent,
+    PartialTranscriptionEvent,
     SpeechStartedEvent,
     SpeechStoppedEvent,
     TranscriptionCompletedEvent,
@@ -361,7 +362,16 @@ def test_completed_playback_replay_retrieve_and_delete() -> None:
 
         resumed = _finish_cough(unit, ws, "turn_2", duration_s=0.3)
         types = [ev["type"] for ev in resumed]
-        assert types.index("conversation.item.input_audio_transcription.completed") < types.index("response.created")
+        assert types.index("input_audio_buffer.cleared") < types.index("response.created")
+        assert not any(
+            t in types
+            for t in (
+                "input_audio_buffer.speech_stopped",
+                "input_audio_buffer.committed",
+                "conversation.item.created",
+                "conversation.item.input_audio_transcription.completed",
+            )
+        )
         assert 2.05 <= _replayed_s(resumed) <= 2.75
         item_2 = _added_id(resumed)
         assert item_2 != item_1
@@ -522,24 +532,37 @@ def test_backchannel_stt_failure_and_late_backchannel_suppression() -> None:
 
         t2, r2 = tracker.start_turn()
         _start_cough(unit, ws, t2, rev=r2)
+        unit.text_output_queue.put(PartialTranscriptionEvent(delta="yeah", turn_id=t2, turn_revision=r2))
         tracker.segment_finalized(1000, output_hold_ms=50)
         resumed = _finish_cough(unit, ws, t2, rev=r2, transcript="yeah", duration_s=0.25)
+        resumed_types = [ev["type"] for ev in resumed]
+        assert "input_audio_buffer.cleared" in resumed_types
+        assert not any(
+            t in resumed_types
+            for t in (
+                "conversation.item.created",
+                "conversation.item.input_audio_transcription.delta",
+                "conversation.item.input_audio_transcription.completed",
+            )
+        )
         assert any(ev["type"] == "response.output_audio.delta" for ev in resumed) and unit.text_prompt_queue.empty()
         assert [(m.role, m.status, m.content[0].text) for m in chat.buffer] == [
             ("user", None, "Go on."),
             ("assistant", "completed", full),
         ]
 
-    # 2. TranscriptionFailedEvent immediately resumes playback.
+    # 2. TranscriptionFailedEvent immediately resumes playback without surfacing an STT error.
     with _ws_session(min_words=1) as (unit, ws, sid):
         _queue_reply(unit, sid, "rk_fail", [("Keep listening.", _tone(RATE * 3))])
         _drain_until(ws, "response.done")
         _start_cough(unit, ws, "turn_f")
         unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_f", turn_revision=0, duration_s=0.3))
         unit.text_output_queue.put(TranscriptionFailedEvent(message="stt err", turn_id="turn_f", turn_revision=0))
-        assert any(ev["type"] == "response.output_audio.delta" for ev in _drain_until(ws, "response.done"))
+        resumed_fail = _drain_until(ws, "response.done")
+        assert any(ev["type"] == "response.output_audio.delta" for ev in resumed_fail)
+        assert not any(ev["type"] == "conversation.item.input_audio_transcription.failed" for ev in resumed_fail)
 
-    # 3. Late backchannel arriving after post-stop timeout recovery is suppressed from Chat & LLM.
+    # 3. Late backchannel arriving after post-stop timeout recovery is suppressed from wire, Chat & LLM.
     with _ws_session(min_words=2, timeout_ms=80) as (unit, ws, sid):
         chat = unit.service._state(sid).runtime_config.chat
         chat.add_item(make_user_message("Explain."))
@@ -550,7 +573,7 @@ def test_backchannel_stt_failure_and_late_backchannel_suppression() -> None:
         unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_late", turn_revision=0, duration_s=0.1))
         assert any(ev["type"] == "response.output_audio.delta" for ev in _drain_until(ws, "response.done"))
         unit.text_output_queue.put(TranscriptionCompletedEvent(transcript="yeah", turn_id="turn_late", turn_revision=0))
-        _drain_until(ws, "conversation.item.input_audio_transcription.completed")
+        _wait_for(lambda: "turn_late" not in unit.service._state(sid).dismissed_interruption_turns)
         assert unit.text_prompt_queue.empty() and [(m.role, m.status) for m in chat.buffer] == [
             ("user", None),
             ("assistant", "completed"),
@@ -876,7 +899,7 @@ def test_edge_cases_zero_audio_repeated_word_incomplete_and_end_of_replay_cough(
         item_2, _ = _cough_replay(unit, ws, "turn_e1", item_1, audio_end_ms=2000)
 
         _start_cough(unit, ws, "turn_e2", item_id=item_2, total_played_ms=6000)
-        _finish_cough(unit, ws, "turn_e2", drain="conversation.item.input_audio_transcription.completed")
+        _finish_cough(unit, ws, "turn_e2", drain="input_audio_buffer.cleared")
         _wait_for(lambda: unit.session.pending_false_interruption is None)
 
         got_1, got_2 = _retrieve(ws, item_1), _retrieve(ws, item_2)

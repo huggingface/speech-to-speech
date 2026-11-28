@@ -549,9 +549,9 @@ async def _resume_false_interruption(
             st.dismissed_interruption_turns.pop(next(iter(st.dismissed_interruption_turns)))
     buf = pending.audio_buffer
     try:
-        settled = unit.service.audio.force_resolve_input_turn(session_id, pending.interrupt_turn_id)
-        if settled and transport is not None and session.released_at is None:
-            await transport.send_events(settled)
+        cleared = unit.service.audio.discard_input_turn(session_id, pending.interrupt_turn_id)
+        if cleared and transport is not None and session.released_at is None:
+            await transport.send_events(cleared)
         if transport is None or session.released_at is not None:
             return
 

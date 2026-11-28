@@ -8,6 +8,7 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
@@ -145,21 +146,24 @@ class AudioHandler(RealtimeBaseHandler):
             pending.transcription = terminal
         pending.input_closed = True
 
-    def force_resolve_input_turn(self, conn_id: str, turn_id: str | None) -> list[ServerEvent]:
-        """Immediately publish and close held input terminals for *turn_id*."""
+    def discard_input_turn(self, conn_id: str, turn_id: str | None) -> list[ServerEvent]:
+        """Discard uncommitted input items for a dismissed false-interruption *turn_id*."""
         st = self._state(conn_id)
-        events: list[ServerEvent] = []
         for item_id, pending in list(st.pending_input_terminals.items()):
             if turn_id is not None and pending.turn_id != turn_id:
                 continue
-            pending.input_closed = True
+            st.pending_input_terminals.pop(item_id, None)
             if self._service.speculative_turns is not None and pending.turn_id is not None:
                 self._service.speculative_turns.gate(
                     pending.turn_id, pending.turn_revision, hold_for_grace=False, commit=True
                 )
                 self._service.speculative_turns.close(pending.turn_id, pending.turn_revision)
-            events.extend(self._publish_input_terminal(conn_id, item_id, pending))
-        return events
+            self._release_input_item_state_by_id(conn_id, item_id)
+        if turn_id is not None:
+            for (t_id, _rev), item_id in list(st.input_item_by_turn_revision.items()):
+                if t_id == turn_id:
+                    self._release_input_item_state_by_id(conn_id, item_id)
+        return [InputAudioBufferClearedEvent(type="input_audio_buffer.cleared", event_id=self._next_event_id())]
 
     def resolve_input_terminals(
         self,
@@ -189,6 +193,8 @@ class AudioHandler(RealtimeBaseHandler):
                 pending.turn_revision,
             )
             st.pending_input_terminals.pop(item_id, None)
+            if pending.turn_id is not None and pending.turn_id == st.false_interruption_turn_id:
+                self._release_input_item_state_by_id(conn_id, item_id)
         return events
 
     def _input_terminal_disposition(
@@ -197,9 +203,13 @@ class AudioHandler(RealtimeBaseHandler):
         pending: PendingInputTerminal,
         started_turn_id: str | None,
     ) -> Literal["publish", "hold", "discard"]:
+        st = self._state(conn_id)
+        is_false_check = pending.turn_id is not None and pending.turn_id == st.false_interruption_turn_id
+        if is_false_check and not pending.input_closed:
+            return "hold"
         turns = self._service.speculative_turns
         if turns is None or pending.turn_id is None:
-            return "publish"
+            return "discard" if is_false_check else "publish"
         if not turns.is_latest(pending.turn_id, pending.turn_revision):
             if turns.is_current_turn(pending.turn_id):
                 # A later revision replaced this one. The client never learned
@@ -208,10 +218,9 @@ class AudioHandler(RealtimeBaseHandler):
             # A newer turn replaced this one. Its user item is final, and no
             # later event for it will be accepted, so release it once published.
             pending.input_closed = True
-            return "publish"
+            return "discard" if is_false_check else "publish"
         if started_turn_id is not None and pending.turn_id != started_turn_id:
-            return "publish"
-        st = self._state(conn_id)
+            return "discard" if is_false_check else "publish"
         active_owns_turn = st.in_response and (
             st.current_response_turn_id is None
             or (st.current_response_turn_id, st.current_response_turn_revision)
@@ -241,9 +250,11 @@ class AudioHandler(RealtimeBaseHandler):
                 # Terminal-only input has no response completion to retire its
                 # commitment. Retire that record once the input is final.
                 turns.close(pending.turn_id, pending.turn_revision)
+            if is_false_check:
+                return "discard"
             return "publish" if committed else "discard"
         if turns.is_committed(pending.turn_id, pending.turn_revision):
-            return "publish"
+            return "discard" if is_false_check else "publish"
         return "hold"
 
     def _publish_input_terminal(
