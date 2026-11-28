@@ -29,6 +29,7 @@ class FunctionTool(RealtimeFunctionTool):
                 args_doc = f"Args:\n{textwrap.indent(chr(10).join(arg_lines), '    ')}"
                 tool_doc += f"\n\n{args_doc}"
 
+        tool_doc = tool_doc.replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
         tool_doc = f'"""{tool_doc}\n"""'
 
         return f"def {self.name}{signature}:\n{textwrap.indent(tool_doc, '    ')}"
