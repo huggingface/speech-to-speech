@@ -42,6 +42,7 @@ from openai.types.realtime.realtime_conversation_item_user_message import (
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from openai.types.responses import ResponseReasoningItem
 
+from speech_to_speech.api.openai_realtime.false_interruption import count_interruption_words
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
 from speech_to_speech.api.openai_realtime.input_state import (
     InputItemState,
@@ -489,6 +490,14 @@ class ConversationHandler(RealtimeBaseHandler):
             return []
         hypothesis = event.delta.strip()
         if not hypothesis or hypothesis == input_item.latest_transcript:
+            return []
+        min_words = self._service.session_min_interruption_words(conn_id)
+        if (
+            min_words > 0
+            and event.turn_id is not None
+            and event.turn_id == st.false_interruption_turn_id
+            and count_interruption_words(hypothesis) < min_words
+        ):
             return []
 
         previous = input_item.latest_transcript

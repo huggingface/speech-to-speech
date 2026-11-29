@@ -8,6 +8,7 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
@@ -145,6 +146,32 @@ class AudioHandler(RealtimeBaseHandler):
             pending.transcription = terminal
         pending.input_closed = True
 
+    def settle_input_turn(self, conn_id: str, turn_id: str | None, *, publish: bool) -> list[ServerEvent]:
+        """Publish or discard held input events for a resolved false-interruption *turn_id*."""
+        st = self._state(conn_id)
+        events: list[ServerEvent] = []
+        for item_id, pending in list(st.pending_input_terminals.items()):
+            if turn_id is not None and pending.turn_id != turn_id:
+                continue
+            if self._service.speculative_turns is not None and pending.turn_id is not None:
+                self._service.speculative_turns.gate(
+                    pending.turn_id, pending.turn_revision, hold_for_grace=False, commit=True
+                )
+                self._service.speculative_turns.close(pending.turn_id, pending.turn_revision)
+            if publish:
+                pending.input_closed = True
+                events.extend(self._publish_input_terminal(conn_id, item_id, pending))
+            else:
+                st.pending_input_terminals.pop(item_id, None)
+                self._release_input_item_state_by_id(conn_id, item_id)
+        if not publish:
+            if turn_id is not None:
+                for (t_id, _rev), item_id in list(st.input_item_by_turn_revision.items()):
+                    if t_id == turn_id:
+                        self._release_input_item_state_by_id(conn_id, item_id)
+            return [InputAudioBufferClearedEvent(type="input_audio_buffer.cleared", event_id=self._next_event_id())]
+        return events
+
     def resolve_input_terminals(
         self,
         conn_id: str,
@@ -181,6 +208,9 @@ class AudioHandler(RealtimeBaseHandler):
         pending: PendingInputTerminal,
         started_turn_id: str | None,
     ) -> Literal["publish", "hold", "discard"]:
+        st = self._state(conn_id)
+        if pending.turn_id is not None and pending.turn_id == st.false_interruption_turn_id:
+            return "hold"
         turns = self._service.speculative_turns
         if turns is None or pending.turn_id is None:
             return "publish"
@@ -195,7 +225,6 @@ class AudioHandler(RealtimeBaseHandler):
             return "publish"
         if started_turn_id is not None and pending.turn_id != started_turn_id:
             return "publish"
-        st = self._state(conn_id)
         active_owns_turn = st.in_response and (
             st.current_response_turn_id is None
             or (st.current_response_turn_id, st.current_response_turn_revision)
@@ -378,8 +407,14 @@ class AudioHandler(RealtimeBaseHandler):
         # its user item becomes permanent before the new turn opens.
         events: list[ServerEvent] = self.resolve_input_terminals(conn_id, started_turn_id=event.turn_id)
         interrupt_enabled = event.interrupt_response and st.runtime_config.interrupt_response_enabled
+        keep_turn_open = st.preserve_turn_on_cancel
+        st.preserve_turn_on_cancel = False
         if st.in_response and interrupt_enabled:
-            events.extend(response.finish_response(conn_id, status="cancelled", reason="turn_detected"))
+            events.extend(
+                response.finish_response(
+                    conn_id, status="cancelled", reason="turn_detected", keep_turn_open=keep_turn_open
+                )
+            )
         if interrupt_enabled:
             response.discard_tool_followup_prefetch(conn_id)
             st.generation_done_tool_calls.clear()
