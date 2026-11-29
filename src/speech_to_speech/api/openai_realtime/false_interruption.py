@@ -1,28 +1,32 @@
-"""Server-side PCM audio replay for false-interruption recovery."""
+"""Recovery from false interruptions: a reply cut by speech that proved to be noise.
+
+Speech that starts during a reply stops playback at once, as any barge-in does.
+With ``min_interruption_words`` set, the reply itself is suspended instead of
+cancelled: its generation keeps running with its output held back. The
+interrupting turn's own transcript then decides. With enough words the
+interruption stands and the reply is dropped. Otherwise the turn is closed as
+unanswered and the rest of the reply is sent again as a new response.
+"""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
-
-from speech_to_speech.pipeline.history import ResponseHistory
-from speech_to_speech.pipeline.messages import AssistantTextPart, AssistantToolCallPart
 
 PIPELINE_SAMPLE_RATE = 16_000
 RESUME_REWIND_MAX_MS = 600
 RESUME_FADE_IN_MS = 10
-# Retain at most two minutes of 16 kHz PCM16 (~3.8 MB) per active reply.
-MAX_RETAINED_AUDIO_SAMPLES = PIPELINE_SAMPLE_RATE * 120
+# Ten minutes of 16 kHz PCM16 (19 MB). A longer reply is replayed only from its newest part.
+MAX_RETAINED_AUDIO_SAMPLES = PIPELINE_SAMPLE_RATE * 600
 
 _REWIND_WINDOW_MS = 20
 _REWIND_STEP_MS = 10
 _QUIET_RMS_THRESHOLD = 150.0
 # Individual CJK characters or Unicode letter/digit words (internal apostrophes/hyphens kept).
-_WORD_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]|[^\W_]+(?:['’-][^\W_]+)*")
+_WORD_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿]|[^\W_]+(?:['’-][^\W_]+)*")
 
 
 def count_interruption_words(text: str) -> int:
@@ -68,172 +72,81 @@ def apply_fade_in(pcm: bytes, *, sample_rate: int = PIPELINE_SAMPLE_RATE, fade_m
     return samples.tobytes()
 
 
-def _unheard_text_suffix(text: str, start_in_seg: int, seg_duration: int) -> str:
-    if not text or start_in_seg <= 0 or seg_duration <= 0:
-        return text
-    if start_in_seg >= seg_duration:
-        return ""
-    budget = len(text) * start_in_seg / seg_duration
-    used = 0
-    words = text.split()
-    for i, word in enumerate(words):
-        used += len(word) + (1 if i else 0)
-        if used > budget:
-            return " ".join(words[i:])
-    return ""
-
-
 @dataclass
-class ReplaySegment:
-    text: str
-    start_sample: int
-    end_sample: int
+class RetainedAudio:
+    """Pipeline-rate PCM16 delivered for the newest assistant audio item."""
 
-
-@dataclass
-class AssistantAudioBuffer:
-    """Retained 16 kHz PCM16 audio and aligned text for the latest assistant reply."""
-
-    response_key: str | None
-    root_item_id: str
-    current_item_id: str
-    wire_start_sample: int = 0
-    resume_source: tuple[str, int] | None = None
-    turn_id: str | None = None
-    turn_revision: int | None = None
-    cancel_generation: int | None = None
-    segments: list[ReplaySegment] = field(default_factory=list)
+    item_id: str
+    start: int = 0  # Item sample that ``pcm`` begins at.
     pcm: bytearray = field(default_factory=bytearray)
-    pcm_base_sample: int = 0
-    generation_done: bool = False
-    had_tool_call: bool = False
-    next_output_sequence: int = 0
-    done_status: Literal["completed", "incomplete", "failed"] = "completed"
-    done_reason: Literal["max_output_tokens", "content_filter"] | None = None
-    final_history_proposal: ResponseHistory | None = None
-    buffered_tool_events: list[Any] = field(default_factory=list)
 
     @property
-    def total_samples(self) -> int:
-        return self.pcm_base_sample + len(self.pcm) // 2
+    def end(self) -> int:
+        return self.start + len(self.pcm) // 2
 
-    def append_text(self, text: str) -> None:
-        text = text.strip()
-        if not text:
-            return
-        if self.segments and self.segments[-1].start_sample == self.segments[-1].end_sample:
-            self.segments[-1].text = f"{self.segments[-1].text} {text}".strip()
-        else:
-            pos = self.total_samples
-            self.segments.append(ReplaySegment(text=text, start_sample=pos, end_sample=pos))
-
-    def record_output_parts(self, parts: Sequence[Any]) -> bool:
-        """Append text parts and return True if any tool-call part is present."""
-        saw_tool = False
-        for part in parts:
-            if isinstance(part, AssistantToolCallPart):
-                self.had_tool_call = saw_tool = True
-            elif isinstance(part, AssistantTextPart):
-                self.append_text(part.text)
-        return saw_tool
-
-    def append_pcm(self, chunk: bytes) -> None:
-        if not chunk:
-            return
-        if not self.segments:
-            pos = self.total_samples
-            self.segments.append(ReplaySegment(text="", start_sample=pos, end_sample=pos))
+    def append(self, chunk: bytes) -> None:
         self.pcm.extend(chunk)
-        self.segments[-1].end_sample = self.total_samples
         excess = len(self.pcm) // 2 - MAX_RETAINED_AUDIO_SAMPLES
-        if excess > 0:
+        # Trim in blocks: dropping the head moves the whole buffer.
+        if excess >= MAX_RETAINED_AUDIO_SAMPLES // 20:
             del self.pcm[: excess * 2]
-            self.pcm_base_sample += excess
+            self.start += excess
 
-    def replace_history_proposal(self, proposal: ResponseHistory | None) -> None:
-        if proposal is None or proposal is self.final_history_proposal:
-            return
-        prev = self.final_history_proposal
-        if prev is not None and (len(proposal.items), proposal.complete) < (len(prev.items), prev.complete):
-            proposal.resolve()
-            return
-        if prev is not None:
-            prev.resolve()
-        self.final_history_proposal = proposal
-
-    def resolve_history_proposal(self) -> None:
-        if self.final_history_proposal is not None:
-            self.final_history_proposal.resolve()
-            self.final_history_proposal = None
-
-    def _slice_pcm(self, start_sample: int, end_sample: int) -> bytes:
-        lo = max(self.pcm_base_sample, start_sample)
-        hi = max(lo, min(self.total_samples, end_sample))
-        return b"" if hi <= lo else bytes(self.pcm[(lo - self.pcm_base_sample) * 2 : (hi - self.pcm_base_sample) * 2])
-
-    def remaining_segments_from(self, resume_sample: int) -> list[tuple[str, bytes]]:
-        """Return ordered ``(text, pcm)`` pairs from *resume_sample* onward."""
-        start = max(self.pcm_base_sample, min(resume_sample, self.total_samples))
-        output: list[tuple[str, bytes]] = []
-        faded = False
-        for seg in self.segments:
-            seg_len = seg.end_sample - seg.start_sample
-            if seg_len == 0:
-                if seg.start_sample >= start and seg.text:
-                    output.append((seg.text, b""))
-                continue
-            if seg.end_sample <= start:
-                continue
-            text = (
-                _unheard_text_suffix(seg.text, start - seg.start_sample, seg_len)
-                if seg.start_sample < start
-                else seg.text
-            )
-            pcm = self._slice_pcm(max(start, seg.start_sample), seg.end_sample)
-            if pcm and not faded and start > 0:
-                pcm, faded = apply_fade_in(pcm), True
-            if text or pcm:
-                output.append((text, pcm))
-        return output
-
-    def words_in_range(self, start_sample: int, end_sample: int) -> int:
-        """Count words from segments falling within ``[start_sample, end_sample)``."""
-        start = max(0, min(start_sample, self.total_samples))
-        end = max(start, min(end_sample, self.total_samples))
-        if end <= start:
-            return 0
-        words = 0
-        for seg in self.segments:
-            seg_len = seg.end_sample - seg.start_sample
-            if seg_len <= 0 or seg.end_sample <= start or seg.start_sample >= end:
-                continue
-            lo = max(start, seg.start_sample)
-            hi = min(end, seg.end_sample)
-            from_lo = _unheard_text_suffix(seg.text, lo - seg.start_sample, seg_len).split()
-            from_hi = (
-                _unheard_text_suffix(seg.text, hi - seg.start_sample, seg_len).split() if hi < seg.end_sample else []
-            )
-            words += max(0, len(from_lo) - len(from_hi))
-        return words
-
-    def full_text(self) -> str:
-        return " ".join(seg.text for seg in self.segments if seg.text)
+    def slice(self, start: int, end: int) -> bytes:
+        return bytes(self.pcm[(start - self.start) * 2 : (end - self.start) * 2]) if end > start else b""
 
 
 @dataclass
-class PendingFalseInterruption:
-    """In-flight barge-in awaiting STT confirmation before discarding or replaying."""
+class SuspendedReply:
+    """A reply whose interruption is not settled yet.
 
-    interrupt_turn_id: str | None
-    audio_buffer: AssistantAudioBuffer
-    was_generating: bool
-    estimated_played_samples: int
-    timeout_s: float
-    deadline: float
-    speech_stopped: bool = False
-    client_played_samples: int | None = None
-    short_transcript_pending: bool = False
+    ``turn_id`` names the interrupting turn. ``item_id`` is the audio item the
+    interruption cut, and ``response_key`` the generation still running behind
+    it (``None`` once it had finished). With ``reissue`` nothing had been
+    delivered yet, so the generation was cancelled and is requested again.
+    """
 
-    def cut_samples(self) -> int:
-        chosen = self.client_played_samples if self.client_played_samples is not None else self.estimated_played_samples
-        return min(max(self.audio_buffer.pcm_base_sample, chosen), self.audio_buffer.total_samples)
+    turn_id: str | None
+    item_id: str | None = None
+    response_key: str | None = None
+    response_turn: tuple[str | None, int | None] = (None, None)
+    response_params: Any = None
+    next_output_sequence: int = 0
+    reissue: bool = False
+    # Language of the speech a reissued reply answers, as its first request carried it.
+    language_code: str | None = None
+    # Set when the interrupting speech stops: its transcript is due by then.
+    deadline: float | None = None
+    # The turn had too few words. The reply carries on once the turn can no
+    # longer reopen: at once after noise, or after the reopen grace when
+    # ``spoken``, since a word or two may be the start of a longer sentence.
+    dismissed: bool = False
+    spoken: bool = False
+
+
+def replay_plan(
+    unheard: list[tuple[str, int, int]],
+    cut: int,
+    audio: RetainedAudio | None,
+) -> list[tuple[str, bytes]] | None:
+    """Return the ``(transcript, pcm)`` parts that carry an item on from sample *cut*.
+
+    *unheard* lists the transcript not heard yet with the delivered sample
+    range of its audio. Playback restarts at a quiet gap just before *cut*, so
+    the first part repeats a little heard audio and has no transcript. Returns
+    ``None`` when the audio after *cut* is not all retained: replaying the
+    part that is would skip speech.
+    """
+    end = max((segment_end for _text, _start, segment_end in unheard), default=cut)
+    if end <= cut:
+        return [(text, b"") for text, _start, _end in unheard if text]
+    if audio is None or audio.start > cut or audio.end < end:
+        return None
+    resume = audio.start + resume_rewind_samples(audio.pcm, cut - audio.start)
+    parts = [("", audio.slice(resume, cut))] if resume < cut else []
+    parts.extend((text, audio.slice(max(start, cut), segment_end)) for text, start, segment_end in unheard)
+    parts = [(text, pcm) for text, pcm in parts if text or pcm]
+    if resume > 0:
+        first = next(index for index, (_text, pcm) in enumerate(parts) if pcm)
+        parts[first] = (parts[first][0], apply_fade_in(parts[first][1]))
+    return parts

@@ -139,16 +139,17 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     min_interruption_words: int = field(
         default=0,
         metadata={
-            "help": "Minimum transcribed words required for speech during assistant playback to confirm an interruption. "
-            "Set to 1 to resume playback automatically when STT returns an empty transcript or fails (for example after a cough), "
-            "or higher to also ignore short backchannels in any language. 0 (default) disables false-interruption replay."
+            "help": "Transcribed words that make speech during assistant playback a real interruption. Below that, "
+            "the reply carries on after the noise instead of being lost. 1 recovers from turns with no words (a cough, "
+            "a failed transcription); higher values also dismiss shorter utterances, in any language. "
+            "0 (default) disables false-interruption recovery."
         },
     )
     false_interruption_timeout_ms: int = field(
         default=2000,
         metadata={
-            "help": "Maximum wait (ms) for STT to settle a potential false interruption before confirming the cancellation. "
-            "Only used when --min_interruption_words > 0. Default is 2000 ms."
+            "help": "How long (ms) the transcript of speech that interrupted a reply may take once that speech has "
+            "stopped. Past it the interruption stands. Only used when --min_interruption_words > 0. Default is 2000 ms."
         },
     )
     enable_llm_proxy: bool = field(

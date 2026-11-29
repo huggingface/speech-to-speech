@@ -844,6 +844,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                             audio_end_ms=self._audio_ms,
                             turn_id=turn_id,
                             turn_revision=turn_revision,
+                            discarded=True,
                         )
                     )
                 if self._speech_started_emitted:
@@ -916,6 +917,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                             audio_end_ms=self._audio_ms,
                             turn_id=turn_id,
                             turn_revision=turn_revision,
+                            discarded=True,
                         )
                     )
                 if self._speech_started_emitted:

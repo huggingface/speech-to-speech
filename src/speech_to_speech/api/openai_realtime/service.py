@@ -16,7 +16,6 @@ from openai.types.realtime import (
     ConversationItemRetrieveEvent,
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
-    InputAudioBufferClearedEvent,
     InputAudioBufferCommitEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
@@ -49,12 +48,15 @@ from openai.types.realtime import (
 from openai.types.realtime.conversation_item_input_audio_transcription_completed_event import (
     UsageTranscriptTextUsageDuration,
 )
-from openai.types.realtime.realtime_conversation_item_user_message import Content as UserContent
 from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from speech_to_speech.api.openai_realtime.false_interruption import count_interruption_words
+from speech_to_speech.api.openai_realtime.false_interruption import (
+    RetainedAudio,
+    SuspendedReply,
+    count_interruption_words,
+)
 from speech_to_speech.api.openai_realtime.handlers import (
     AudioHandler,
     ConversationHandler,
@@ -162,7 +164,6 @@ ServerEvent = Union[
     RealtimeErrorEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
-    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     ConversationItemCreatedEvent,
     ConversationItemDeletedEvent,
@@ -309,16 +310,18 @@ class ConnState(BaseModel):
     assistant_audio_segments: dict[str, list[list[Any]]] = Field(default_factory=dict)
     # Played position (pipeline samples) each truncated assistant item was cut to.
     assistant_audio_cuts: dict[str, int] = Field(default_factory=dict)
-    # Active resumed AssistantAudioBuffer while replaying/continuing a falsely interrupted reply.
-    active_resumed_audio: Any | None = None
-    # Active false-interruption candidate turn_id (suppresses chat/LLM while under min_interruption_words).
-    false_interruption_turn_id: str | None = None
-    # Dismissed false-interruption turn IDs retained until their late terminal transcription arrives.
-    dismissed_interruption_turns: dict[str, None] = Field(default_factory=dict)
-    # Whether replay recording was active when the current response began (mid-reply opt-in takes effect next turn).
-    replay_enabled_for_response: bool | None = None
-    # When True, the next cancelled finish_response keeps the turn and response key open for replay buffering.
-    preserve_turn_on_cancel: bool = False
+    # False-interruption recovery (see false_interruption.py): audio delivered
+    # for the newest audio item, and the reply an unsettled interruption cut.
+    retained_audio: RetainedAudio | None = None
+    suspended: SuspendedReply | None = None
+    # Generation of a suspended reply. From its suspension on, its history is
+    # written from what is delivered, as an interrupted reply's is.
+    detached_response_key: str | None = None
+    # Set while a response carries a suspended reply on: whether its first
+    # message continues the item the interruption cut.
+    carries_on_cut_item: bool | None = None
+    # Language detected in the speech the newest implicit response answers.
+    last_input_language_code: str | None = None
     # Keyed by output index so response.done can preserve interleaving with
     # assistant message items.
     pending_function_calls: dict[int, RealtimeConversationItemFunctionCall] = Field(default_factory=dict)
@@ -388,6 +391,8 @@ class ConnState(BaseModel):
         self.pending_response_keys.discard(response_key)
         self.pending_token_usage.pop(response_key, None)
         self.closed_response_keys[response_key] = None
+        if response_key == self.detached_response_key:
+            self.detached_response_key = None
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
         self.response_pending = bool(self.pending_response_keys)
@@ -422,7 +427,6 @@ class RealtimeService:
         self._default_instructions = default_instructions
         self.min_interruption_words = max(0, min_interruption_words)
         self.false_interruption_timeout_ms = max(1, false_interruption_timeout_ms)
-        self.false_interruption_timeout_s = max(0.001, self.false_interruption_timeout_ms / 1000.0)
         # None means the active backend does not declare a complete language set.
         self.stt_supported_languages: set[str] | None = None
         self.tts_supported_languages: set[str] | None = None
@@ -499,8 +503,7 @@ class RealtimeService:
 
     def session_false_interruption_timeout_s(self, conn_id: str) -> float:
         override = self._state(conn_id).runtime_config.false_interruption_timeout_ms
-        timeout_ms = self.false_interruption_timeout_ms if override is None else override
-        return max(0.001, timeout_ms / 1000.0)
+        return (self.false_interruption_timeout_ms if override is None else override) / 1000.0
 
     def register(self) -> str:
         """Register a new connection and return its session_id."""
@@ -639,8 +642,9 @@ class RealtimeService:
         conn_id: str,
         response_key: str | None = None,
         samples: int = 0,
+        pcm: bytes = b"",
     ) -> tuple[str, str, int, list[ServerEvent]]:
-        return self.audio.begin_audio_output(conn_id, response_key, samples)
+        return self.audio.begin_audio_output(conn_id, response_key, samples, pcm)
 
     def encode_audio_chunk(
         self,
@@ -755,13 +759,7 @@ class RealtimeService:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
             return []
 
-        st = self._state(conn_id)
-        resumed_output = (
-            st.active_resumed_audio is not None
-            and isinstance(event, _TURN_OUTPUT_EVENTS)
-            and getattr(event, "response_key", None) == st.current_response_key
-        )
-        if not resumed_output and self._is_stale_turn_event(event):
+        if self._is_stale_turn_event(event):
             history = getattr(event, "history", None)
             if history is not None:
                 history.resolve()
@@ -928,37 +926,7 @@ class RealtimeService:
     def _on_transcription_completed(self, conn_id: str, event: TranscriptionCompletedEvent) -> list[ServerEvent]:
         """Handle a final STT transcription: emit protocol event, append to chat, trigger LM."""
         st = self._state(conn_id)
-        min_words = self.session_min_interruption_words(conn_id)
-        was_dismissed = event.turn_id is not None and st.dismissed_interruption_turns.pop(event.turn_id, False) is None
-        is_false_interruption_turn = event.turn_id is not None and (
-            event.turn_id == st.false_interruption_turn_id or was_dismissed
-        )
-        suppress_false_interruption = (
-            min_words > 0 and is_false_interruption_turn and count_interruption_words(event.transcript) < min_words
-        )
-        if was_dismissed and suppress_false_interruption:
-            self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
-            return []
-        late_ack: list[ServerEvent] = []
         protocol_item_id = self.audio._input_item_id(conn_id, event.turn_id, event.turn_revision)
-        if was_dismissed and protocol_item_id is None:
-            # A slow real transcript arrived after timeout cleared the earlier buffer:
-            # allocate a fresh user item so it cannot collide with the resumed assistant item.
-            protocol_item_id = self.audio._start_input_item(
-                conn_id,
-                turn_id=event.turn_id,
-                turn_revision=event.turn_revision,
-                preserve_active_response=True,
-            )
-            late_user_msg = RealtimeConversationItemUserMessage(
-                id=protocol_item_id,
-                object="realtime.item",
-                type="message",
-                role="user",
-                status="completed",
-                content=[UserContent(type="input_audio")],
-            )
-            late_ack.append(self.conversation._ack_item(conn_id, late_user_msg))
         completed_events = self.conversation.on_transcription_completed(conn_id, event)
         if not completed_events:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
@@ -974,7 +942,15 @@ class RealtimeService:
             accounting.speech_stopped_at_s = event.speech_stopped_at_s
 
         cfg = st.runtime_config
-        transcript = "" if suppress_false_interruption else event.transcript
+        # A turn that only interrupted a reply and had too few words is
+        # published to the client, but neither enters the chat nor is answered.
+        dismissed = (
+            st.suspended is not None
+            and event.turn_id is not None
+            and st.suspended.turn_id == event.turn_id
+            and count_interruption_words(event.transcript) < self.session_min_interruption_words(conn_id)
+        )
+        transcript = "" if dismissed else event.transcript
         if transcript and event.speaker_attribution is not None:
             transcript = event.speaker_attribution.for_llm(transcript)
         user_item_id = accounting.user_item_id if accounting is not None else None
@@ -1016,6 +992,7 @@ class RealtimeService:
                 turn_revision=event.turn_revision,
             )
             st.mark_response_pending(request.response_key)
+            st.last_input_language_code = event.language_code
             queue.put(request)
         else:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
@@ -1030,14 +1007,12 @@ class RealtimeService:
             event.turn_revision,
             terminal=completed_events[0],
         )
-        return [*late_ack, *self.audio.resolve_input_terminals(conn_id)]
+        return self.audio.resolve_input_terminals(conn_id)
 
     def _on_transcription_failed(self, conn_id: str, event: TranscriptionFailedEvent) -> list[ServerEvent]:
         """Surface a final STT failure without creating conversation or LLM work."""
         self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
         st = self._state(conn_id)
-        if event.turn_id is not None and st.dismissed_interruption_turns.pop(event.turn_id, False) is None:
-            return []
         current_input_item_id = st.current_input_item_id
         failed_events = self.conversation.on_transcription_failed(conn_id, event)
         if not failed_events:

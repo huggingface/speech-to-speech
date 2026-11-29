@@ -8,7 +8,6 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
     InputAudioBufferAppendEvent,
-    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
@@ -146,32 +145,6 @@ class AudioHandler(RealtimeBaseHandler):
             pending.transcription = terminal
         pending.input_closed = True
 
-    def settle_input_turn(self, conn_id: str, turn_id: str | None, *, publish: bool) -> list[ServerEvent]:
-        """Publish or discard held input events for a resolved false-interruption *turn_id*."""
-        st = self._state(conn_id)
-        events: list[ServerEvent] = []
-        for item_id, pending in list(st.pending_input_terminals.items()):
-            if turn_id is not None and pending.turn_id != turn_id:
-                continue
-            if self._service.speculative_turns is not None and pending.turn_id is not None:
-                self._service.speculative_turns.gate(
-                    pending.turn_id, pending.turn_revision, hold_for_grace=False, commit=True
-                )
-                self._service.speculative_turns.close(pending.turn_id, pending.turn_revision)
-            if publish:
-                pending.input_closed = True
-                events.extend(self._publish_input_terminal(conn_id, item_id, pending))
-            else:
-                st.pending_input_terminals.pop(item_id, None)
-                self._release_input_item_state_by_id(conn_id, item_id)
-        if not publish:
-            if turn_id is not None:
-                for (t_id, _rev), item_id in list(st.input_item_by_turn_revision.items()):
-                    if t_id == turn_id:
-                        self._release_input_item_state_by_id(conn_id, item_id)
-            return [InputAudioBufferClearedEvent(type="input_audio_buffer.cleared", event_id=self._next_event_id())]
-        return events
-
     def resolve_input_terminals(
         self,
         conn_id: str,
@@ -208,9 +181,6 @@ class AudioHandler(RealtimeBaseHandler):
         pending: PendingInputTerminal,
         started_turn_id: str | None,
     ) -> Literal["publish", "hold", "discard"]:
-        st = self._state(conn_id)
-        if pending.turn_id is not None and pending.turn_id == st.false_interruption_turn_id:
-            return "hold"
         turns = self._service.speculative_turns
         if turns is None or pending.turn_id is None:
             return "publish"
@@ -225,6 +195,7 @@ class AudioHandler(RealtimeBaseHandler):
             return "publish"
         if started_turn_id is not None and pending.turn_id != started_turn_id:
             return "publish"
+        st = self._state(conn_id)
         active_owns_turn = st.in_response and (
             st.current_response_turn_id is None
             or (st.current_response_turn_id, st.current_response_turn_revision)
@@ -258,6 +229,34 @@ class AudioHandler(RealtimeBaseHandler):
         if turns.is_committed(pending.turn_id, pending.turn_revision):
             return "publish"
         return "hold"
+
+    def dismiss_input_turn(
+        self, conn_id: str, turn_id: str | None, *, wait_for_grace: bool = False
+    ) -> list[ServerEvent] | None:
+        """Close a turn that only interrupted a reply and had too few words to answer.
+
+        Its input item is published like any unanswered turn's and the turn is
+        committed, so it cannot reopen under the reply that is about to carry
+        on. Returns ``None`` while the turn may still reopen or already has:
+        resumed speech is being checked, a later revision replaced this one,
+        or, with *wait_for_grace*, its reopen grace is running.
+        """
+        st = self._state(conn_id)
+        turns = self._service.speculative_turns
+        events: list[ServerEvent] = []
+        for item_id, pending in list(st.pending_input_terminals.items()):
+            if pending.turn_id != turn_id:
+                continue
+            if turns is not None and pending.turn_id is not None:
+                decision = turns.gate(
+                    pending.turn_id, pending.turn_revision, hold_for_grace=wait_for_grace, commit=True
+                )
+                if decision.action is not TurnGateAction.ACCEPT:
+                    return None
+                turns.close(pending.turn_id, pending.turn_revision)
+            pending.input_closed = True
+            events.extend(self._publish_input_terminal(conn_id, item_id, pending))
+        return events
 
     def _publish_input_terminal(
         self,
@@ -407,12 +406,14 @@ class AudioHandler(RealtimeBaseHandler):
         # its user item becomes permanent before the new turn opens.
         events: list[ServerEvent] = self.resolve_input_terminals(conn_id, started_turn_id=event.turn_id)
         interrupt_enabled = event.interrupt_response and st.runtime_config.interrupt_response_enabled
-        keep_turn_open = st.preserve_turn_on_cancel
-        st.preserve_turn_on_cancel = False
         if st.in_response and interrupt_enabled:
             events.extend(
                 response.finish_response(
-                    conn_id, status="cancelled", reason="turn_detected", keep_turn_open=keep_turn_open
+                    conn_id,
+                    status="cancelled",
+                    reason="turn_detected",
+                    # Speech that reopens an earlier turn continues real input.
+                    interrupting_turn_id=None if event.reopened else event.turn_id,
                 )
             )
         if interrupt_enabled:
@@ -540,10 +541,12 @@ class AudioHandler(RealtimeBaseHandler):
         conn_id: str,
         response_key: str | None = None,
         samples: int = 0,
+        pcm: bytes = b"",
     ) -> tuple[str, str, int, list[ServerEvent]]:
         """Ensure an audio response and reserve its assistant output identity.
 
-        *samples* counts the pipeline-rate audio the caller is delivering.
+        *samples* counts the pipeline-rate audio the caller is delivering, and
+        *pcm* is that audio.
         """
         resp_id, item_id, events = self.begin_audio_response(conn_id, response_key)
         st = self._state(conn_id)
@@ -552,6 +555,8 @@ class AudioHandler(RealtimeBaseHandler):
             item_id,
         )
         self._service.response.record_audio_samples(conn_id, assistant_item_id, samples)
+        if pcm:
+            self._service.response.retain_audio(conn_id, assistant_item_id, pcm)
         pending = next(item for item in st.pending_text_outputs if int(item["output_index"]) == output_index)
         events.extend(self._service.response._begin_message_output(conn_id, pending, wants_audio=True))
         st.audio_output_started = True
@@ -571,6 +576,7 @@ class AudioHandler(RealtimeBaseHandler):
             conn_id,
             response_key,
             len(audio) // 2,
+            audio,
         )
         rp = st.current_response_params
         client_out_rate = None

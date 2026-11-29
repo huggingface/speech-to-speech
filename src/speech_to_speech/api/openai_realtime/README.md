@@ -586,14 +586,26 @@ With `interrupt_response: false` the server still sends `input_audio_buffer.spee
 
 This is not the same as `--block-mic-during-playback`. That option stops sending microphone audio while the assistant speaks, so nothing is heard or transcribed until playback ends.
 
-### False-interruption audio replay (`--min_interruption_words`)
+### False-interruption recovery (`--min_interruption_words`)
 
-Pass `--min_interruption_words N` (`1` to recover from empty/failed STT such as coughs, or `2+` to require at least `N` transcribed words across scripts) as a server default, or override per session in `session.update` under `audio.input.turn_detection` (`min_interruption_words`, `false_interruption_timeout_ms`), to recover from false barge-ins without custom output events or client changes:
+A cough, a noise or a short "mm-hm" cuts a reply like any barge-in. When that "turn" then transcribes to nothing, no response is created and the assistant stays silent. With `--min_interruption_words N` the reply carries on instead. `1` recovers from turns with no words, such as a cough or a failed transcription. `2` or more also dismisses shorter utterances, in any language. `0` (default) turns it off. Set it as a server default, or per session in `session.update` under `audio.input.turn_detection` (`min_interruption_words`, `false_interruption_timeout_ms`). Clients need no changes.
 
-1. The server retains the 16 kHz PCM16 audio and aligned transcript segments of the current assistant audio reply (bounded to the most recent 120 seconds).
-2. When speech starts during playback, standard OpenAI Realtime interruption runs immediately on the wire (`response.done(status="cancelled")` + `input_audio_buffer.speech_started`, plus transport buffer flush), so playback stops promptly. If LLM/TTS is still generating a long reply, generation (including any in-flight tool calls) stays alive privately in the server buffer until STT resolves or `false_interruption_timeout_ms` (default 2000 ms) elapses.
-3. If STT produces at least `min_interruption_words` words, if the user continues speaking past `false_interruption_timeout_ms`, or if an explicit client cancel/new turn/option-off occurs, the buffered generation and any held tool calls are discarded and the conversation proceeds as a normal interruption.
-4. Once speech stops, `false_interruption_timeout_ms` starts a post-stop grace period. If STT returns empty, fails, settles below `min_interruption_words`, or does not return before the grace period expires, the server rewinds up to 600 ms from the client's reported `conversation.item.truncate` position (or server playback estimate) to a quiet word gap, applies a 10 ms fade-in, replays the remaining PCM as a standard Realtime response (over WebSocket or WebRTC), delivers any held tool calls, and seamlessly continues streaming any remaining live LLM/TTS chunks for long turns. Conversation history stores the exact wire items the client received (so `retrieve`, `truncate`, and `delete` operate on each item independently), while model serializers merge consecutive assistant items and deduplicate any rewound overlap words at render time.
+- Speech that starts during a reply stops playback at once, with the standard events: `response.done` with status `cancelled`, then `input_audio_buffer.speech_started`. A real interruption is as fast as without the option.
+- The reply is suspended instead of cancelled: generation keeps running and its output is held back.
+- The interrupting turn's own transcript decides. With at least `min_interruption_words` words the interruption stands: generation is cancelled and the turn is answered as usual.
+- With fewer words, an empty or failed transcription, or a segment the VAD dropped, the turn is closed as an unanswered turn. Its input item is published as usual (`speech_stopped`, `committed`, `conversation.item.created`, then the transcription event with what was heard), but it stays out of the model's context. The rest of the reply follows as a new response with a new item: first the audio the client had not played, restarted up to 600 ms earlier at a quiet gap between words, then what the generation produced meanwhile, then its live output. A turn with one or two words is closed only after its reopen grace, in case it opens a longer sentence.
+- `false_interruption_timeout_ms` (default 2000) is how long the transcript may take once the interrupting speech has stopped. After that the interruption stands, so a slow transcript never arrives under a resumed reply.
+- The interruption also stands if the client acts before the turn is settled: `response.cancel`, `response.create`, `conversation.item.create` or `delete`, `output_audio_buffer.clear`, or turning the option off. A client that sends `response.cancel` on every `speech_started` therefore gets no recovery.
+
+Where playback stopped comes from the client's `conversation.item.truncate`, or from the server's estimate when the client sends none. Each item keeps the transcript heard of it, the cancelled item its heard part and the new item the rest, so `conversation.item.retrieve`, `truncate` and `delete` address them separately. The model is shown the two as one assistant message.
+
+Limits:
+
+- At `2` or more, a one-word command such as "Stop!" is dismissed like a one-word backchannel. At `1`, a cough transcribed as a word ("Uh") still interrupts.
+- A reply that already delivered a function call is interrupted as usual: the client is running the call, and its output carries the conversation on.
+- A reply interrupted before any of it was delivered is cancelled as usual and generated again if the turn is dismissed.
+- The server keeps the delivered audio of the newest reply, up to ten minutes (19 MB) per session. A longer reply is recovered only if playback had reached its last ten minutes.
+- Viseme events are not sent again with replayed audio.
 
 ### Changing reasoning effort from a client
 
