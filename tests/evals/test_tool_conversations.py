@@ -128,7 +128,7 @@ def test_comparison_recounts_reports_from_their_turns():
     stale = summarize([row])
     stale.update(failed_turns=0, tool_turns=3, said_no_call=2)  # as written before failed turns were set apart
     table = render_comparison(
-        [{"label": "old", "summary": stale, "results": [row]}, {"label": "new", "summary": stale}]
+        [{"label": "with turns", "summary": stale, "results": [row]}, {"label": "summary only", "summary": stale}]
     )
     assert "| Said it, no call | 0/1 (0.0%) | 2/3 (66.7%) p=1 |" in table
     assert "| Turns whose response failed | 4/5 (80.0%) | 0/5 (0.0%) p=0.048 |" in table
