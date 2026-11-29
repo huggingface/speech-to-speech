@@ -14,7 +14,7 @@ from speech_to_speech.evals.tool_conversations import runner
 from speech_to_speech.evals.tool_conversations.__main__ import main
 from speech_to_speech.evals.tool_conversations.report import fisher_exact, render_comparison, render_report, summarize
 from speech_to_speech.evals.tool_conversations.runner import RunnerConfig, run_set
-from speech_to_speech.evals.tool_conversations.scenarios import CONVERSATIONS, RESULTS, Turn
+from speech_to_speech.evals.tool_conversations.scenarios import CONVERSATIONS, FIRST_TURNS, RESULTS, Turn
 
 
 def _user(index, expected, *rounds):
@@ -306,3 +306,26 @@ def test_five_minute_timer_cli_scores_each_attempt(monkeypatch, tmp_path, spoken
         if sequence == "split":
             assert turn["failure"] == "split_turn"
             assert len(turn["rounds"]) == 1
+
+
+def test_first_turns_timer_question_still_crashes_on_timeout(monkeypatch):
+    class Silent:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def send(self, raw):
+            pass
+
+        async def recv(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=lambda *a, **kw: Silent()))
+    monkeypatch.setattr(runner, "RESPONSE_TIMEOUT_S", 0.05)
+    tea = next(c for c in FIRST_TURNS if c[0].ask == "Can you start a five minute timer for the tea?")
+
+    [row] = asyncio.run(run_set(RunnerConfig(url="ws://unused", connect_attempts=1), (tea,), 1))
+
+    assert summarize([row])["crashed"] == 1

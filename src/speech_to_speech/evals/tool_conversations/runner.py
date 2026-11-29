@@ -122,7 +122,8 @@ async def run_conversation(config: RunnerConfig, conversation: Conversation) -> 
     """Run one conversation and return its turns as plain dicts."""
     import websockets
 
-    timer = conversation == FIVE_MINUTE_TIMER
+    # Identity, not equality: first-turns holds an equal one-turn tuple that must keep crashing on timeouts.
+    timer = conversation is FIVE_MINUTE_TIMER
     pcm = config.timer_pcm if timer else None
     turns: list[dict[str, Any]] = []
     errors: list[str] = []
