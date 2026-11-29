@@ -590,9 +590,9 @@ This is not the same as `--block-mic-during-playback`. That option stops sending
 
 A cough, a noise or a short "mm-hm" cuts a reply like any barge-in. When that "turn" then transcribes to nothing, no response is created and the assistant stays silent. With `--min_interruption_words N` the reply carries on instead. `1` recovers from turns with no words, such as a cough or a failed transcription. `2` or more also dismisses shorter utterances, in any language. `0` (default) turns it off. Set it as a server default, or per session in `session.update` under `audio.input.turn_detection` (`min_interruption_words`, `false_interruption_timeout_ms`). Clients need no changes.
 
-- Speech that starts during a reply stops playback at once, with the standard events: `response.done` with status `cancelled`, then `input_audio_buffer.speech_started`. A real interruption is as fast as without the option.
+- Speech that starts during a reply stops playback at once, with the standard events: `response.done` with status `cancelled`, then `input_audio_buffer.speech_started`. Playback stops as fast as without the option.
 - The reply is suspended instead of cancelled: generation keeps running and its output is held back.
-- The interrupting turn's own transcript decides. With at least `min_interruption_words` words the interruption stands: generation is cancelled and the turn is answered as usual.
+- The interrupting turn's own transcript decides, and it is transcribed as soon as the speech ends, without Smart Turn's processing delay. With at least `min_interruption_words` words the interruption stands: generation is cancelled and the turn is answered as usual.
 - With fewer words, an empty or failed transcription, or a segment the VAD dropped, the turn is closed as an unanswered turn. Its input item is published as usual (`speech_stopped`, `committed`, `conversation.item.created`, then the transcription event with what was heard), but it stays out of the model's context. The rest of the reply follows as a new response with a new item: first the audio the client had not played, restarted up to 600 ms earlier at a quiet gap between words, then what the generation produced meanwhile, then its live output.
 - `false_interruption_timeout_ms` (default 2000) is how long the transcript may take once the interrupting speech has stopped. After that the interruption stands, so a slow transcript never arrives under a resumed reply. It also stands after 30 s in any case, for speech that never ends (a microphone muted mid-noise).
 - The interruption also stands if the client acts before the turn is settled: `response.cancel`, `response.create`, `conversation.item.create` or `delete`, `output_audio_buffer.clear`, or turning the option off. A client that sends `response.cancel` on every `speech_started` therefore gets no recovery. A reply the client stopped itself, with a `conversation.item.truncate` outside an interruption, is not sent again either.
@@ -604,9 +604,11 @@ Limits:
 - It needs a speech-to-text backend: with `--stt none` the option is rejected.
 - Speech recognition often hears a cough as a short word ("Oh.", "P"), so `1` only recovers from noise that transcribes to nothing. `2` also recovers from those, but then a one-word command such as "Stop!" is dismissed like a one-word backchannel.
 - A reply that already delivered a function call is interrupted as usual: the client is running the call, and its output carries the conversation on.
+- The suspended reply keeps generating until the interrupting turn's transcript arrives, so the answer to a real interruption can start slightly later than without the option.
 - A reply interrupted before any of it was delivered is cancelled as usual and generated again if the turn is dismissed.
 - The server keeps the delivered audio of the newest reply, up to ten minutes (19 MB) per session. A longer reply is recovered only if playback had reached its last ten minutes.
 - Viseme events are not sent again with replayed audio.
+- Over WebSocket the unplayed audio of a resumed reply is sent in one burst. Speech that starts during the burst interrupts once it is written, which takes longer for a long remainder on a slow connection.
 
 ### Changing reasoning effort from a client
 

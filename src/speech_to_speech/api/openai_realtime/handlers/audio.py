@@ -301,17 +301,19 @@ class AudioHandler(RealtimeBaseHandler):
         """Remember the transcript a client received, bounded by retained history."""
         st = self._state(conn_id)
         retained_ids = st.runtime_config.chat.item_ids()
+        dismissed = st.dismissed_input_item_ids
         transcripts = {
             known_id: text
             for known_id, text in st.published_input_transcripts.items()
-            if known_id != item_id and (known_id in retained_ids or not text)
+            if known_id != item_id and (known_id in retained_ids or not text or known_id in dismissed)
         }
         transcripts[item_id] = transcript
-        # Empty transcripts never enter the chat; keep only the most recent ones.
-        empty_ids = [known_id for known_id, text in transcripts.items() if not text]
-        for known_id in empty_ids[:-128]:
+        # Empty transcripts and dismissed turns never enter the chat; keep only the most recent ones.
+        outside_ids = [known_id for known_id, text in transcripts.items() if not text or known_id in dismissed]
+        for known_id in outside_ids[:-128]:
             del transcripts[known_id]
         st.published_input_transcripts = transcripts
+        st.dismissed_input_item_ids = dismissed & transcripts.keys()
 
     def handle_audio_append(self, conn_id: str, event: InputAudioBufferAppendEvent) -> list[bytes]:
         """Decode base64 audio, resample to pipeline rate, and split into 512-sample PCM16 chunks for the VAD."""

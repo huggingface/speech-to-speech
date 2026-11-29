@@ -542,6 +542,11 @@ def test_backchannel_below_the_word_count_is_published_but_not_answered() -> Non
         assert unit.text_prompt_queue.empty()
         assert [m.role for m in chat.buffer] == ["user", "assistant", "assistant"]
         assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": full}]
+        # The client was sent the item, so it can read and delete it like any other.
+        assert _retrieve(ws, completed["item_id"])["content"][0]["transcript"] == "yeah"
+        ws.send_json({"type": "conversation.item.delete", "item_id": completed["item_id"]})
+        _drain_until(ws, "conversation.item.deleted")
+        assert _retrieve(ws, completed["item_id"], expect_error=True)["type"] == "conversation_item_not_found"
 
 
 def test_word_then_more_speech_decides_on_the_whole_sentence() -> None:

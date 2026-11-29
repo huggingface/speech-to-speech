@@ -288,6 +288,9 @@ class ConnState(BaseModel):
     # chat may hold different text (speaker annotations) or nothing (empty
     # transcripts), so conversation.item.retrieve answers from here.
     published_input_transcripts: dict[str, str] = Field(default_factory=dict)
+    # Speech items of turns dismissed as false interruptions. Like an empty
+    # transcript they never enter the chat, but the client was sent them.
+    dismissed_input_item_ids: set[str] = Field(default_factory=set)
     # Delivered assistant messages that were audio. The chat holds their text,
     # so retrieval restores the output_audio shape the client saw.
     audio_output_item_ids: dict[str, None] = Field(default_factory=dict)
@@ -396,6 +399,11 @@ class ConnState(BaseModel):
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
         self.response_pending = bool(self.pending_response_keys)
+
+    def published_outside_chat(self, item_id: str) -> bool:
+        """Whether the client was sent this speech item although it never entered the chat."""
+        transcript = self.published_input_transcripts.get(item_id)
+        return transcript == "" or (transcript is not None and item_id in self.dismissed_input_item_ids)
 
 
 class RealtimeService:
@@ -955,6 +963,11 @@ class RealtimeService:
             and count_interruption_words(event.transcript) < self.session_min_interruption_words(conn_id)
         )
         transcript = "" if dismissed else event.transcript
+        # A reopened turn keeps its item, so a later revision can undo this.
+        if dismissed:
+            st.dismissed_input_item_ids.add(completed_events[0].item_id)
+        else:
+            st.dismissed_input_item_ids.discard(completed_events[0].item_id)
         if transcript and event.speaker_attribution is not None:
             transcript = event.speaker_attribution.for_llm(transcript)
         user_item_id = accounting.user_item_id if accounting is not None else None
