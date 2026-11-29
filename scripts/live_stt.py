@@ -50,9 +50,9 @@ from transformers import HfArgumentParser
 from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
 from speech_to_speech.backend_registry import (
     STT_BACKENDS,
+    BackendSelection,
     HandlerContext,
     create_backend_handler,
-    select_backend,
 )
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import (
@@ -138,7 +138,7 @@ def parse_arguments(argv: list[str]) -> tuple[LiveSTTArguments, VADHandlerArgume
 
 
 def build_stt_handler(spec: Any, stt_config: Any, context: HandlerContext) -> Any:
-    return create_backend_handler(select_backend(STT_BACKENDS, spec.name, stt_config), context)
+    return create_backend_handler(BackendSelection(spec, spec.normalize(stt_config)), context)
 
 
 def load_input_audio(path: str) -> bytes:
@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
                     if isinstance(item, TranscriptionFailure):
                         # Committed like a transcript, or the next utterance would reopen
                         # this turn and be retried together with it, longer each time.
-                        speculative_turns.commit(item.turn_id, item.turn_revision)
+                        speculative_turns.gate(item.turn_id, item.turn_revision, hold_for_grace=False, commit=True)
                         print(f"[{item.message}]", file=sys.stderr, flush=True)
                         failures += 1
                         continue
@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
                     # Nothing answers here, so committing on our own is what keeps each
                     # utterance a separate line rather than a re-transcription of everything
                     # said within unanswered_reopen_ms.
-                    speculative_turns.commit(item.turn_id, item.turn_revision)
+                    speculative_turns.gate(item.turn_id, item.turn_revision, hold_for_grace=False, commit=True)
                     text = item.text.strip()
                     line = (
                         f"[{datetime.now().isoformat(timespec='seconds')}] {text}" if script_args.timestamps else text
