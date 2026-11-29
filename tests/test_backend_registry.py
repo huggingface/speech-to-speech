@@ -1183,7 +1183,7 @@ def test_parser_reports_invalid_backend_selectors_with_argparse(selector, capsys
     assert "invalid choice: 'not-a-backend'" in stderr
 
 
-@pytest.mark.parametrize("backend_name", ["whisper", "whisper-mlx", "mlx-audio-whisper"])
+@pytest.mark.parametrize("backend_name", ["whisper", "whisper-mlx", "mlx-audio-whisper", "hailo-whisper"])
 def test_common_language_flag_reaches_compatible_stt_backends(backend_name, caplog):
     args = parse_arguments(["--stt", backend_name, "--language", "de"])
 

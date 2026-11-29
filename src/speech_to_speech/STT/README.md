@@ -22,6 +22,7 @@ speech-to-speech local --stt whisper --language auto --stt_device cuda
 - `orukeet` → `STT/nemo_asr_handler.py`
 - `paraformer` → `STT/paraformer_handler.py`
 - `qwen3-asr` → `STT/qwen3_asr_handler.py`
+- `hailo-whisper` → `STT/hailo_whisper_handler.py`
 - `openai` → `STT/openai_compatible_handler.py`
 
 ## Language Support by Handler
@@ -104,7 +105,38 @@ speech-to-speech local --stt whisper --language auto --stt_device cuda
   - A forced language is passed on every request and reported as is
 - The required Transformers version supports the prompt and explicit language forcing on all platforms.
 
-### 8) OpenAI-compatible endpoint (`--stt openai`)
+### 8) Whisper on Hailo (`--stt hailo-whisper`)
+
+- Handler: `HailoWhisperSTTHandler`
+- Runs a Whisper HEF on a Hailo-10H NPU through the HailoRT bindings (`hailo_platform`)
+- Model flag: `--hailo_whisper_model_name` (`tiny`, `base`, `small`; default `small`)
+- HEF flag: `--hailo_whisper_hef_path` (optional explicit path)
+- Language flag: shared `--language` (default `en`)
+- Task flag: `--hailo_whisper_task` (`transcribe` or `translate`)
+- Other flags: `--hailo_whisper_repetition_penalty`, `--hailo_whisper_timeout_ms`,
+  `--hailo_whisper_download_timeout_s`
+- Supported languages: Whisper's own set, as listed for Faster-Whisper above
+- Behavior:
+  - Final turns only. Progressive windows are dropped: the NPU runs one turn at a time,
+    so transcribing partial windows would queue work ahead of the final transcription
+  - A forced language is passed to the model and reported as is
+  - With `--language auto` the model detects the language itself, but the Hailo
+    `Speech2Text` API exposes no detected language, so no code is forwarded to the LLM
+    and TTS. Pin a language when you rely on the LLM language prompt or per-turn TTS voices
+  - The model's audio window is 10 s; the runtime splits longer turns into sequential
+    windows, so a long utterance costs proportionally more
+
+Install and model files:
+
+- HailoRT is not on PyPI. Install the `hailort` wheel from your HailoRT release into this
+  environment, or create the virtualenv with `--system-site-packages`
+- Without `--hailo_whisper_hef_path`, the published HEF is downloaded once from the
+  [Hailo Model Zoo GenAI](https://github.com/hailo-ai/hailo_model_zoo_genai/blob/main/docs/MODELS.rst)
+  into `~/.cache/speech-to-speech/hailo` (override with `HAILO_HEF_CACHE`) and reused
+- `--num_pipelines N` creates N `Speech2Text` instances on one device; they share a single
+  `VDevice` group but still serialize on the hardware
+
+### 9) OpenAI-compatible endpoint (`--stt openai`)
 
 - Handler: `OpenAICompatibleSTTHandler`
 - Endpoint: `POST /v1/audio/transcriptions`
@@ -228,6 +260,16 @@ With live transcription (MLX or CUDA/nano-parakeet backend):
 speech-to-speech serve --stt parakeet-tdt \
   --enable_live_transcription \
   --live_transcription_update_interval 0.25
+```
+
+### Whisper on Hailo
+
+```bash
+speech-to-speech serve --stt hailo-whisper
+speech-to-speech serve --stt hailo-whisper --hailo_whisper_model_name base --language fr
+speech-to-speech serve --stt hailo-whisper \
+  --hailo_whisper_hef_path /opt/hailo/Whisper-Small.hef \
+  --hailo_whisper_task translate
 ```
 
 ### Paraformer

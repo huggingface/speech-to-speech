@@ -18,6 +18,9 @@ from speech_to_speech.arguments_classes.facebookmms_tts_arguments import Faceboo
 from speech_to_speech.arguments_classes.faster_whisper_stt_arguments import (
     FasterWhisperSTTHandlerArguments,
 )
+from speech_to_speech.arguments_classes.hailo_whisper_stt_arguments import (
+    HailoWhisperSTTHandlerArguments,
+)
 from speech_to_speech.arguments_classes.irodori_tts_arguments import IrodoriTTSHandlerArguments
 from speech_to_speech.arguments_classes.kitten_tts_arguments import KittenTTSHandlerArguments
 from speech_to_speech.arguments_classes.kokoro_tts_arguments import KokoroTTSHandlerArguments
@@ -423,6 +426,17 @@ STT_BACKENDS = build_backend_registry(
             required_extra="faster-whisper",
         ),
         BackendSpec(
+            "hailo-whisper",
+            "stt",
+            HailoWhisperSTTHandlerArguments,
+            _simple_handler_factory(
+                "speech_to_speech.STT.hailo_whisper_handler",
+                "HailoWhisperSTTHandler",
+                attach_speculative_turns=True,
+            ),
+            config_prefix="hailo_whisper",
+        ),
+        BackendSpec(
             "parakeet-tdt",
             "stt",
             ParakeetTDTSTTHandlerArguments,
@@ -567,6 +581,17 @@ LLM_BACKENDS = build_backend_registry(
             ),
             config_prefix="responses_api",
             capabilities=BackendCapabilities(supports_llm_proxy=True),
+        ),
+        BackendSpec(
+            "ollama",
+            "llm",
+            ChatCompletionsLanguageModelHandlerArguments,
+            _simple_handler_factory(
+                "speech_to_speech.LLM.ollama_language_model",
+                "OllamaApiModelHandler",
+                context_kwargs=True,
+            ),
+            config_prefix="responses_api",
         ),
         BackendSpec(
             "chat-completions",

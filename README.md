@@ -221,6 +221,103 @@ pip install "speech-to-speech[mlx-lm]"          # mlx-vlm support for vision mod
 
 Deprecated implementations, including MeloTTS, live in [`archive/`](./archive) and are no longer wired into the CLI.
 
+**Note on Whisper for Hailo:** the `hailo-whisper` STT backend runs a Whisper HEF on a Hailo-10H NPU through the HailoRT Python bindings (`hailo_platform`). HailoRT is not on PyPI, so there is no extra for it: install the `hailort` wheel that ships with your HailoRT release into this environment, or create the virtualenv with `--system-site-packages` so a system-wide install is visible. The HEF itself is downloaded on first use; see [`STT/README.md`](./src/speech_to_speech/STT/README.md).
+
+**Recommended Hailo-10H setup.** Run the LLM on the NPU through `hailo-ollama` and point the
+pipeline at it, so speech-to-text and text generation share one device. Start `hailo-ollama` with
+the shared VDevice group id first, or the second process to open the NPU fails with
+`HAILO_OUT_OF_PHYSICAL_DEVICES`:
+
+```bash
+HAILO_OLLAMA_VDEVICE_GROUP_ID=SHARED hailo-ollama
+```
+
+Then the server:
+
+```bash
+speech-to-speech serve \
+  --llm_backend chat-completions \
+  --chat_size 6 --no_compact_history \
+  --model_name qwen3:1.7b \
+  --responses_api_base_url http://localhost:8000/v1 \
+  --responses_api_api_key dummy \
+  --no_responses_api_stream \
+  --host 0.0.0.0 --port 8765 \
+  --tts pocket --pocket_tts_voice cosette --pocket_tts_device cpu \
+  --stt hailo-whisper
+```
+
+Turn latency is dominated by the language model, not by speech. Measured on a Hailo-10H with
+`qwen3:1.7b`, one spoken turn breaks down as:
+
+| Stage | Time |
+|---|---|
+| End-of-turn detection (Smart Turn model 38 ms, then an 800 ms reopen grace) | ~0.8 s |
+| Whisper-small transcription of a 1.4 s utterance | 0.77 s |
+| Language model: prefill of the system prompt | ~1.9 s |
+| Language model: generation, at 4.9 tokens/s | 0.2 s per token |
+| Pocket TTS, to first audio | 0.09 s |
+
+Generation rate is what decides the rest: a 12-token reply adds 2.4 s, a 30-token reply 6 s.
+Keeping replies short is therefore the largest single lever, and worth stating in
+`--init_chat_prompt` as well as relying on the voice rules. The ~1.9 s prefill is the cost of
+the assembled system prompt on a fresh context; `hailo-ollama` avoids paying it again while
+each request stays a prefix-extension of the last.
+
+`--stream_batch_sentences 1` matters once a reply runs to several sentences: speech then starts
+after the first sentence rather than after the third, which at 4.9 tokens/s is worth seconds.
+It changes nothing for a one-sentence reply. The Smart Turn flags below shorten the pause held
+after you stop speaking in case you were only drawing breath; they are worth about half a
+second, at the cost of a mid-sentence pause more readily being taken for the end of your turn.
+`--no_smart_turn` removes that stage entirely.
+
+```bash
+  --stream_batch_sentences 1 \
+  --smart_turn_incomplete_delay_ms 200 \
+  --speculative_reopen_ms 400 \
+  --smart_turn_max_wait_ms 1000
+```
+
+`--no_responses_api_stream` is required with `--llm_backend chat-completions`. `hailo-ollama`
+serves streaming only on its native `/api/chat` endpoint; the OpenAI-compatible
+`/v1/chat/completions` endpoint rejects it with `400 streaming not supported on this endpoint`.
+The whole reply must then finish generating before any audio plays, so a long answer adds its
+full generation time to the turn and can exceed the request timeout outright.
+
+To stream instead, swap the backend for `--llm_backend ollama`, which talks to `/api/chat`
+directly, and drop `--no_responses_api_stream`. The connection flags are unchanged --
+`--responses_api_base_url` still takes the `/v1` URL, and the native endpoint is derived from
+it. The backend is text and tool calls only; use `chat-completions` for a multimodal server.
+
+Streaming only shortens the turn if `--stream_batch_sentences 1` goes with it. The default is
+3: the language model buffers whole sentences and releases them to speech synthesis only once
+three have accumulated. The voice rules ask for replies of one or two sentences, so the batch
+never fills and nothing is spoken until the reply finishes, whatever the transport does.
+
+`--chat_size 6 --no_compact_history` keeps the conversation short on purpose. The LLM context
+lives on the NPU and is small, and `hailo-ollama` reuses it only while each request is a
+prefix-extension of the last one ("Continuation detected"). History compaction rewrites older
+turns into a summary, which breaks that prefix and forces a full re-ingest of the conversation
+on every turn. Keeping the chat short enough to never need compacting avoids both problems.
+
+And a client:
+
+```bash
+speech-to-speech talk --url ws://127.0.0.1:8765/v1/realtime --block-mic-during-playback
+```
+
+`--block-mic-during-playback` stops the microphone from picking up the assistant's own speech
+through the speakers, which VAD would otherwise transcribe as a new turn. It makes the exchange
+half-duplex, so barge-in no longer works; drop it if you use headphones or system-level echo
+cancellation.
+
+The server binds `0.0.0.0` above, which exposes it on every interface, and it performs no
+authentication of its own. Use `--host 127.0.0.1` unless another machine needs to connect.
+
+STT and the LLM share the NPU, so they serialize rather than overlap: expect their per-turn
+latencies to add up. The default `small` Whisper takes about 0.75 s for a short utterance on a
+Hailo-10H; `--hailo_whisper_model_name base` roughly halves that if turns feel sluggish.
+
 **Note on DeepFilterNet:** DeepFilterNet, used for optional audio enhancement in VAD, requires `numpy<2` and conflicts with Pocket TTS, which requires `numpy>=2`. Install it manually only in environments where you are not using Pocket TTS.
 
 ### From Source
@@ -253,12 +350,14 @@ This installs the package in editable mode. With the environment activated, use 
 | STT | [MLX Audio Whisper](https://github.com/huggingface/mlx-audio) | Apple Silicon | built-in on macOS |
 | STT | [Paraformer](https://github.com/modelscope/FunASR) | CUDA / CPU | `paraformer` |
 | STT | [Qwen3-ASR](https://huggingface.co/Qwen/Qwen3-ASR-0.6B-hf) through Transformers | CUDA / CPU, Apple Silicon | built-in |
+| STT | [Whisper on Hailo](https://github.com/hailo-ai/hailo_model_zoo_genai/blob/main/docs/MODELS.rst) | Hailo-10H NPU | HailoRT bindings (see below) |
 | STT | OpenAI-compatible `/v1/audio/transcriptions` endpoint | local or remote HTTP server | built-in |
 | STT | OpenAI Realtime transcription | hosted or compatible WebSocket server | built-in |
 | STT | vLLM Realtime transcription (experimental) | local or remote vLLM server | built-in |
 | LLM | [mlx-lm](https://github.com/ml-explore/mlx-lm) (default on macOS) | Apple Silicon | built-in on macOS |
 | LLM | [Transformers](https://huggingface.co/models?pipeline_tag=text-generation&sort=trending) (default elsewhere) | supported accelerators / CPU | built-in |
 | LLM | OpenAI-compatible API (`responses-api`, `chat-completions`) | optional hosted providers or self-hosted servers | built-in |
+| LLM | Ollama native `/api/chat` (`ollama`) | local or remote Ollama server, including `hailo-ollama` on a Hailo NPU | built-in |
 | TTS | [Qwen3-TTS](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) (default) | GGML / CUDA on Linux, mlx-audio on macOS | built-in |
 | TTS | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) | CUDA / CPU, Apple Silicon | `kokoro` (macOS: Python 3.11–3.12) |
 | TTS | [KittenTTS](https://github.com/KittenML/KittenTTS) | CPU | `kitten` |
@@ -352,6 +451,44 @@ docker compose up
 ```
 
 The compose file starts a llama.cpp server with Gemma 4 and the Realtime server, exposing ports `8080` and `8765`.
+
+### Transcription only
+
+`scripts/live_stt.py` runs VAD and an STT backend with no language model and no speech
+synthesis. It prints each completed transcript and appends it to a text file, so you can judge
+recognition quality and end-of-turn latency on their own. The server has no equivalent mode
+(it creates a language-model response for every transcript), so the script drives the handlers
+directly instead of going through the Realtime API.
+
+```bash
+python scripts/live_stt.py transcript.txt                     # microphone, hailo-whisper
+python scripts/live_stt.py transcript.txt --stt hailo-whisper --hailo_whisper_model_name base
+python scripts/live_stt.py transcript.txt --stt parakeet-tdt --parakeet_tdt_device cpu
+python scripts/live_stt.py transcript.txt -i speech.mp3       # transcribe a file
+python scripts/live_stt.py -i speech.wav                      # writes speech.txt next to the input
+python scripts/live_stt.py --list-devices                     # list microphones
+```
+
+| Option | Behavior |
+|---|---|
+| `transcript.txt` or `--output` | Text file to append transcripts to. It must be the first argument when given positionally. With `--input`, it defaults to the input path with a `.txt` extension. |
+| `--input`, `-i` | mp3 or wav file to transcribe instead of the microphone. Any sample rate or channel count; it is converted to 16 kHz mono. |
+| `--input_device` | sounddevice input device index, as shown by `--list-devices`. Default is the system default input. |
+| `--timestamps` | Prefix each line in the file with the local time the transcript was written. |
+| `--stt` | STT backend. Default is `hailo-whisper`. |
+| `--log_level` | Logging level for the pipeline handlers. Default is `warning`. |
+
+The [VAD parameters](#vad-parameters), [Smart Turn](#smart-turn-endpointing) flags and the
+selected backend's own STT flags are accepted too.
+
+An input file plays at real-time speed, as the microphone would deliver it, so a one-hour
+recording takes an hour. Faster would put the VAD ahead of transcription, and consecutive
+utterances would merge into one transcript. The session ends by itself once the file has played
+and its last utterance is transcribed. Where an utterance is split into lines can vary between
+runs of the same file, because some end-of-turn waits run on the wall clock.
+
+Press Ctrl+C to end a session early. Each transcript is written to the file as soon as it is
+printed, so the file is complete even if the process is killed.
 
 ## Realtime API
 
