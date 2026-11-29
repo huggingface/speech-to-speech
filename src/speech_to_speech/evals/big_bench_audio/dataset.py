@@ -240,7 +240,7 @@ def load_pcm16_mono(path: Path | BytesIO, rate: int = SAMPLE_RATE_HZ) -> bytes:
     import soundfile as sf
     from scipy.signal import resample_poly
 
-    data, source_rate = sf.read(str(path) if isinstance(path, Path) else path, always_2d=True, dtype="float32")
+    data, source_rate = sf.read(path, always_2d=True, dtype="float32")
     mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
     if source_rate != rate:
         mono = resample_poly(mono, rate, source_rate)
