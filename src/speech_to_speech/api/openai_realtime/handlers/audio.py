@@ -25,7 +25,7 @@ from speech_to_speech.api.openai_realtime.input_state import (
     PendingInputTerminal,
 )
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
-from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent
 from speech_to_speech.pipeline.speculative_turns import TurnGateAction
 
 if TYPE_CHECKING:
@@ -250,6 +250,14 @@ class AudioHandler(RealtimeBaseHandler):
                 if decision.action is not TurnGateAction.ACCEPT:
                     return None
                 turns.close(pending.turn_id, pending.turn_revision)
+            if pending.transcription is None:
+                # A segment the VAD dropped is never transcribed. Its item is
+                # closed like one whose transcript came back empty.
+                dropped = TranscriptionCompletedEvent(
+                    transcript="", turn_id=pending.turn_id, turn_revision=pending.turn_revision
+                )
+                completed = self._service.conversation.on_transcription_completed(conn_id, dropped)
+                pending.transcription = next((event for event in completed if event.item_id == item_id), None)
             pending.input_closed = True
             events.extend(self._publish_input_terminal(conn_id, item_id, pending))
         return events

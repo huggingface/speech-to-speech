@@ -1265,6 +1265,11 @@ class Chat:
             )
         return history
 
+    def continues_previous(self, item_id: str) -> bool:
+        """Whether *item_id* was added as the rest of the assistant message before it."""
+        with self._lock:
+            return item_id in self._continued_item_ids
+
     def _continuation_message_ids_locked(self) -> set[str]:
         """Return the buffer ids of the items in ``_continued_item_ids``; caller holds ``_lock``."""
         return set().union(

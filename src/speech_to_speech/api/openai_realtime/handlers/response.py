@@ -321,6 +321,9 @@ class ResponseHandler(RealtimeBaseHandler):
             st.tool_followup_prefetch_request is not None
             or st.deferred_items
             or st.runtime_config.chat.has_pending_tool_calls()
+            # A resumed reply's speech enters history when its response ends.
+            # A follow-up generated before then would not see it.
+            or st.carries_on_cut_item is not None
         ):
             return False
 
@@ -1455,6 +1458,7 @@ class ResponseHandler(RealtimeBaseHandler):
                 response_turn=turn,
                 response_params=st.current_response_params,
                 next_output_sequence=st.next_assistant_output_sequence,
+                continues_previous=bool(st.carries_on_cut_item),
             )
         )
 
@@ -1500,7 +1504,10 @@ class ResponseHandler(RealtimeBaseHandler):
         _heard, unheard = _split_transcript(st.assistant_audio_segments[audio.item_id], cut)
         if any(text for text, _start, _end in unheard):
             st.retained_audio = audio
-            st.suspended = self._suspend(SuspendedReply(event.turn_id, item_id=audio.item_id))
+            continues = st.runtime_config.chat.continues_previous(audio.item_id)
+            st.suspended = self._suspend(
+                SuspendedReply(event.turn_id, item_id=audio.item_id, continues_previous=continues)
+            )
 
     def note_interrupting_event(self, conn_id: str, event: PipelineEvent) -> bool:
         """Advance a suspended reply with an event of the turn that interrupted it.
@@ -1583,7 +1590,8 @@ class ResponseHandler(RealtimeBaseHandler):
         st.current_response_params = reply.response_params
         st.next_assistant_output_sequence = reply.next_output_sequence
         st.in_response = True
-        st.carries_on_cut_item = bool(heard)
+        # With nothing heard of the cut item, the new one takes its place.
+        st.carries_on_cut_item = bool(heard) or reply.continues_previous
         self._start_item(conn_id)
         created = ResponseCreatedEvent(
             type="response.created",

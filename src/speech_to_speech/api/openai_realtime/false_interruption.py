@@ -116,6 +116,8 @@ class SuspendedReply:
     response_turn: tuple[str | None, int | None] = (None, None)
     response_params: Any = None
     next_output_sequence: int = 0
+    # The cut item itself carried an earlier cut item on.
+    continues_previous: bool = False
     reissue: bool = False
     # Language of the speech a reissued reply answers, as its first request carried it.
     language_code: str | None = None

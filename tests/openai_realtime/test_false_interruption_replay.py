@@ -35,6 +35,7 @@ from speech_to_speech.pipeline.events import (
     AssistantResponseDoneEvent,
     AssistantToolCallReadyEvent,
     AudioInputCompletedEvent,
+    ResponseGenerationDoneEvent,
     SpeechStartedEvent,
     SpeechStoppedEvent,
     TranscriptionCompletedEvent,
@@ -502,7 +503,14 @@ def test_discarded_segment_and_failed_transcription_resume() -> None:
         _start_cough(unit, ws, sid, "turn_p", item_id=item_1, played_ms=1000)
         unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_p", turn_revision=0, discarded=True))
         resumed = _drain_until(ws, "response.done")
-        assert _types(resumed)[:4] == [*INPUT_LIFECYCLE, "response.created"]
+        # Its item is closed like an empty transcript, so the client can read it back.
+        assert _types(resumed)[:5] == [
+            *INPUT_LIFECYCLE,
+            "conversation.item.input_audio_transcription.completed",
+            "response.created",
+        ]
+        assert resumed[3]["transcript"] == ""
+        assert _retrieve(ws, resumed[3]["item_id"])["content"][0]["transcript"] == ""
         assert unit.service._state(sid).runtime_config.chat.to_transformers_chat()[-1]["content"] == full
 
     # A failed transcription is published as such, and the reply carries on.
@@ -952,6 +960,45 @@ def test_tool_call_generated_during_the_check_is_delivered_once_on_resume() -> N
         assert rendered[1]["content"] == "Checking your score." and len(rendered[1]["tool_calls"]) == 1
 
 
+def test_tool_output_during_a_resumed_reply_does_not_start_the_follow_up_early() -> None:
+    # A resumed reply's speech enters history when its response ends. A
+    # follow-up generated before then would not see what was just said.
+    with _ws_session(speculative=True) as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Check my score."))
+        turns = unit.service.speculative_turns
+        t0, r0 = turns.start_turn()
+        turns.segment_finalized(500, output_hold_ms=0)
+        _stream(unit, "rk", "Checking your score.", samples=RATE, turn=(t0, r0), seq=0)
+        item_1 = _added_id(_drain_until(ws, "response.output_audio.delta"))
+
+        t1, r1 = turns.start_turn()
+        _start_cough(unit, ws, sid, t1, rev=r1, item_id=item_1, played_ms=500)
+        _queue_tool_call(unit, "rk", turn=(t0, r0))
+        unit.text_output_queue.put(
+            ResponseGenerationDoneEvent(response_key="rk", call_ids=["call_score"], turn_id=t0, turn_revision=r0)
+        )
+        turns.segment_finalized(1000, output_hold_ms=0)
+        _finish_cough(unit, ws, t1, rev=r1, drain="response.function_call_arguments.done")
+        _wait_for(lambda: "rk" in st.generation_done_tool_calls)
+        # The client answers the call while the reply's audio is still going out.
+        ws.send_json(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": "call_score", "output": '{"score": 10}'},
+            }
+        )
+        _wait_for(lambda: any(item.type == "function_call_output" for item in chat.buffer))
+        assert st.tool_followup_prefetch_request is None and unit.text_prompt_queue.empty()
+
+        _finish_stream(unit, "rk", turn=(t0, r0))
+        _drain_until(ws, "response.done")
+        rendered = chat.to_transformers_chat()
+        assert [m["role"] for m in rendered] == ["user", "assistant", "tool"]
+        assert rendered[1]["content"] == "Checking your score." and len(rendered[1]["tool_calls"]) == 1
+
+
 def test_tool_call_generated_during_a_real_interruption_is_never_delivered() -> None:
     with _ws_session() as (unit, ws, sid):
         chat = unit.service._state(sid).runtime_config.chat
@@ -1034,6 +1081,35 @@ def test_second_cough_during_the_replay_resumes_again() -> None:
         ws.send_json({"type": "conversation.item.delete", "item_id": item_1})
         _drain_until(ws, "conversation.item.deleted")
         assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": "Middle sentence."}]
+
+
+def test_second_cough_before_the_new_item_plays_keeps_one_assistant_message() -> None:
+    # Nothing of the second item was heard, so the third carries on from the
+    # first: a model must still be shown one assistant message.
+    with _ws_session() as (unit, ws, sid):
+        chat = unit.service._state(sid).runtime_config.chat
+        chat.add_item(make_user_message("Count."))
+        full = _queue_reply(unit, sid, "rk", [("One two", _tone(RATE * 2)), ("three four.", _tone(RATE * 2))])
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=2000)
+        item_2 = _added_id(_finish_cough(unit, ws, "turn_a"))
+        _start_cough(unit, ws, sid, "turn_b", item_id=item_2, played_ms=0)
+        _finish_cough(unit, ws, "turn_b")
+        assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": full}]
+
+    # The same while the reply is still generating.
+    with _ws_session() as (unit, ws, sid):
+        chat = unit.service._state(sid).runtime_config.chat
+        chat.add_item(make_user_message("Count."))
+        _stream(unit, "rk", "One two", seq=0)
+        item_1 = _added_id(_drain_until(ws, "response.output_audio.delta"))
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=2000)
+        _stream(unit, "rk", "three four.", seq=1)
+        item_2 = _added_id(_finish_cough(unit, ws, "turn_a", drain="response.output_audio.delta"))
+        _start_cough(unit, ws, sid, "turn_b", item_id=item_2, played_ms=0)
+        _finish_stream(unit, "rk")
+        _finish_cough(unit, ws, "turn_b")
+        assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": "One two three four."}]
 
 
 def test_playback_report_for_the_cut_item_after_resume_is_ignored() -> None:
