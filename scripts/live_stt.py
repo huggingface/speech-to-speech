@@ -22,7 +22,11 @@ VAD's turn handling assumes each transcript is committed before much more audio 
 and feeding faster merges consecutive utterances into one. The session ends by itself once
 the file has played and its last utterance is transcribed.
 
-Press Ctrl+C to end the session. Every transcript is flushed as it is written, so the file
+Press Ctrl+C to end the session. With hailo-whisper it takes effect only once the utterance
+being transcribed is finished: the Hailo runtime holds the GIL for the whole transcription, so
+nothing else in the process runs until it returns, which on medium can be tens of seconds.
+Further Ctrl+C presses are ignored, because ending the process mid-transcription leaves the
+accelerator hung until it is reset. Every transcript is flushed as it is written, so the file
 is complete even if the process is killed.
 """
 
@@ -31,6 +35,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import signal
 import sys
 import time
 from dataclasses import dataclass, field, fields
@@ -50,7 +55,12 @@ from speech_to_speech.backend_registry import (
     select_backend,
 )
 from speech_to_speech.pipeline.cancel_scope import CancelScope
-from speech_to_speech.pipeline.messages import PIPELINE_END, PartialTranscription, Transcription
+from speech_to_speech.pipeline.messages import (
+    PIPELINE_END,
+    PartialTranscription,
+    Transcription,
+    TranscriptionFailure,
+)
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.VAD.vad_handler import VADHandler
 
@@ -160,6 +170,15 @@ def feed_input_audio(pcm: bytes, audio_queue: Queue[Any], stop_event: Event) -> 
     audio_queue.put(PIPELINE_END)
 
 
+def _explain_shutdown_wait(_signum: int, _frame: Any) -> None:
+    print(
+        "Still waiting for the current transcription. Exiting now would leave the accelerator "
+        "unusable until it is reset. To force it anyway, press Ctrl+\\.",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--list-devices" in argv:
@@ -237,6 +256,7 @@ def main(argv: list[str] | None = None) -> int:
         audio_queue.put(bytes(indata))
 
     transcripts = 0
+    failures = 0
     started = time.perf_counter()
     # Line-buffered append, so a transcript is on disk the moment it is printed.
     with open(script_args.output, "a", encoding="utf-8", buffering=1) as sink:
@@ -277,6 +297,13 @@ def main(argv: list[str] | None = None) -> int:
                         break
                     if isinstance(item, PartialTranscription):
                         continue
+                    if isinstance(item, TranscriptionFailure):
+                        # Committed like a transcript, or the next utterance would reopen
+                        # this turn and be retried together with it, longer each time.
+                        speculative_turns.commit(item.turn_id, item.turn_revision)
+                        print(f"[{item.message}]", file=sys.stderr, flush=True)
+                        failures += 1
+                        continue
                     if not isinstance(item, Transcription) or not item.text.strip():
                         continue
                     # A turn normally stays reopenable until an assistant response commits
@@ -295,6 +322,11 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             print("\nStopping...", flush=True)
         finally:
+            # The runtime cannot abort a transcription, and a second Ctrl+C would end the
+            # process in the middle of one (the STT thread can pick up a queued utterance
+            # before it sees the stop), which leaves the accelerator hung until it is reset.
+            # From here on Ctrl+C only explains the wait.
+            signal.signal(signal.SIGINT, _explain_shutdown_wait)
             stop_event.set()
             # Unblock both handler threads so each runs its own cleanup instead of being
             # killed mid-flight. Releasing an accelerator while an inference is still
@@ -317,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
 
     elapsed = time.perf_counter() - started
     print(f"Wrote {transcripts} transcript(s) to {script_args.output} in {elapsed:.1f}s.", flush=True)
+    if failures:
+        print(f"{failures} utterance(s) failed to transcribe and were skipped.", file=sys.stderr, flush=True)
     return 0
 
 

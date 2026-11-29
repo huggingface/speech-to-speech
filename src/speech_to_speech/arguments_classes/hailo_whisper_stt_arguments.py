@@ -7,9 +7,9 @@ class HailoWhisperSTTHandlerArguments:
     hailo_whisper_model_name: str = field(
         default="small",
         metadata={
-            "choices": ("tiny", "base", "small"),
+            "choices": ("tiny", "base", "small", "medium"),
             "help": (
-                "The Hailo Whisper model to run on the NPU. One of ('tiny', 'base', 'small').\n"
+                "The Hailo Whisper model to run on the NPU. One of ('tiny', 'base', 'small', 'medium').\n"
                 "            Selects which HEF is downloaded when --hailo_whisper_hef_path is not given.\n"
                 "            Default is 'small'."
             ),
@@ -38,7 +38,10 @@ class HailoWhisperSTTHandlerArguments:
     )
     hailo_whisper_timeout_ms: int = field(
         default=15000,
-        metadata={"help": "Per-turn inference timeout in milliseconds. Default is 15000."},
+        metadata={
+            "help": "Inference timeout in milliseconds per 10 s window of a turn; longer turns get "
+            "one such allowance per window. Default is 15000."
+        },
     )
     hailo_whisper_download_timeout_s: float = field(
         default=600.0,

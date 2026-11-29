@@ -31,7 +31,7 @@ from speech_to_speech.arguments_classes.hailo_whisper_stt_arguments import (
     HailoWhisperSTTHandlerArguments,
 )
 from speech_to_speech.backend_registry import STT_BACKENDS
-from speech_to_speech.pipeline.messages import VADAudio
+from speech_to_speech.pipeline.messages import TranscriptionFailure, VADAudio
 
 
 class FakeSegment:
@@ -144,7 +144,7 @@ def test_missing_explicit_hef_path_is_an_error(handler_module, tmp_path):
 
 
 def test_unknown_model_name_lists_the_known_ones(handler_module):
-    with pytest.raises(ValueError, match="tiny, base, small"):
+    with pytest.raises(ValueError, match="tiny, base, small, medium"):
         handler_module.resolve_hef_path("large-v3", None)
 
 
@@ -173,7 +173,8 @@ def test_hef_is_downloaded_once_and_reused(handler_module, tmp_path, monkeypatch
     first = handler_module.resolve_hef_path("base", None)
     second = handler_module.resolve_hef_path("base", None)
 
-    assert first == second == tmp_path / "Whisper-Base.hef"
+    # Cached under the release, so a later release's same-named HEF is not mistaken for it.
+    assert first == second == tmp_path / handler_module.HEF_RELEASE / "Whisper-Base.hef"
     assert first.read_bytes() == b"hef-bytes"
     assert downloads == [handler_module.HEF_URLS["base"]]
 
@@ -201,7 +202,7 @@ def test_interrupted_download_leaves_no_cached_hef(handler_module, tmp_path, mon
     with pytest.raises(OSError):
         handler_module.resolve_hef_path("base", None)
 
-    assert list(tmp_path.iterdir()) == []
+    assert [path for path in tmp_path.rglob("*") if path.is_file()] == []
 
 
 def test_cache_dir_honours_xdg_cache_home(handler_module, tmp_path, monkeypatch):
@@ -311,6 +312,33 @@ def test_empty_transcription_emits_nothing(handler_module, tmp_path):
     handler.model.segments = [FakeSegment("   ")]
 
     assert list(handler.process(vad_audio())) == []
+
+
+@pytest.mark.parametrize(("seconds", "windows"), [(1.0, 1), (10.0, 1), (16.9, 2), (39.9, 4)])
+def test_timeout_scales_with_the_number_of_windows(handler_module, tmp_path, seconds, windows):
+    """The runtime's timeout covers all windows, which it transcribes one after another."""
+    handler = make_handler(handler_module, tmp_path, timeout_ms=15000)
+
+    list(handler.process(vad_audio(seconds=seconds)))
+
+    assert handler.model.calls[0]["timeout_ms"] == 15000 * windows
+
+
+def test_runtime_failure_is_reported_for_the_turn(handler_module, tmp_path):
+    """A silent failure would leave the turn open to absorb the speech that follows."""
+    handler = make_handler(handler_module, tmp_path)
+
+    def timed_out(**kwargs):
+        raise RuntimeError("generation timed out")
+
+    handler.model.generate_all_segments = timed_out
+
+    outputs = list(handler.process(vad_audio()))
+
+    assert len(outputs) == 1
+    assert isinstance(outputs[0], TranscriptionFailure)
+    assert "generation timed out" in outputs[0].message
+    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
 
 
 def test_progressive_windows_are_dropped(handler_module, tmp_path):

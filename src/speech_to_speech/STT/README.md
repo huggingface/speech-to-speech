@@ -109,7 +109,11 @@ speech-to-speech local --stt whisper --language auto --stt_device cuda
 
 - Handler: `HailoWhisperSTTHandler`
 - Runs a Whisper HEF on a Hailo-10H NPU through the HailoRT bindings (`hailo_platform`)
-- Model flag: `--hailo_whisper_model_name` (`tiny`, `base`, `small`; default `small`)
+- Model flag: `--hailo_whisper_model_name` (`tiny`, `base`, `small`, `medium`; default `small`)
+- HEFs: the HailoRT 5.5.0 builds, downloaded on first use into
+  `~/.cache/speech-to-speech/hailo/v5.5.0/` (override the cache root with `HAILO_HEF_CACHE`).
+  They should match the installed HailoRT release; on another release, pass a matching
+  build with `--hailo_whisper_hef_path`
 - HEF flag: `--hailo_whisper_hef_path` (optional explicit path)
 - Language flag: shared `--language` (default `en`)
 - Task flag: `--hailo_whisper_task` (`transcribe` or `translate`)

@@ -12,7 +12,7 @@ import numpy as np
 from rich.console import Console
 
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
-from speech_to_speech.pipeline.messages import Transcription
+from speech_to_speech.pipeline.messages import Transcription, TranscriptionFailure
 from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
@@ -40,10 +40,14 @@ SUPPORTED_LANGUAGES = [
 
 # Published Hailo Model Zoo GenAI builds; see
 # https://github.com/hailo-ai/hailo_model_zoo_genai/blob/main/docs/MODELS.rst
+# The HEFs are built per HailoRT release and should match the installed runtime. Every
+# release publishes them under the same file names, so downloads are cached per release.
+HEF_RELEASE = "v5.5.0"
 HEF_URLS = {
-    "tiny": "https://dev-public.hailo.ai/v5.3.0/blob/Whisper-Tiny.hef",
-    "base": "https://dev-public.hailo.ai/v5.3.0/blob/Whisper-Base.hef",
-    "small": "https://dev-public.hailo.ai/v5.3.0/blob/Whisper-Small.hef",
+    "tiny": f"https://dev-public.hailo.ai/{HEF_RELEASE}/blob/Whisper-Tiny.hef",
+    "base": f"https://dev-public.hailo.ai/{HEF_RELEASE}/blob/Whisper-Base.hef",
+    "small": f"https://dev-public.hailo.ai/{HEF_RELEASE}/blob/Whisper-Small.hef",
+    "medium": f"https://dev-public.hailo.ai/{HEF_RELEASE}/blob/Whisper-Medium.hef",
 }
 
 # All Hailo runtimes in this process must join the same VDevice group, or the second one
@@ -91,7 +95,7 @@ def resolve_hef_path(model_name: str, hef_path: str | None, download_timeout_s: 
             "or pass an explicit --hailo_whisper_hef_path."
         ) from exc
 
-    cached = hef_cache_dir() / url.rsplit("/", 1)[-1]
+    cached = hef_cache_dir() / HEF_RELEASE / url.rsplit("/", 1)[-1]
     if cached.is_file():
         return cached
 
@@ -201,23 +205,44 @@ class HailoWhisperSTTHandler(BaseSTTHandler):
         # runtime wants; only the explicit little-endian view is still needed.
         audio = np.ascontiguousarray(vad_audio.audio, dtype="<f4")
         duration_s = len(audio) / SAMPLE_RATE
-        if duration_s > AUDIO_WINDOW_S:
+        windows = max(1, -(-len(audio) // int(AUDIO_WINDOW_S * SAMPLE_RATE)))
+        if windows > 1:
             logger.debug(
                 "Turn is %.2f s; the runtime will split it into %d %.0f s windows",
                 duration_s,
-                -(-len(audio) // int(AUDIO_WINDOW_S * SAMPLE_RATE)),
+                windows,
                 AUDIO_WINDOW_S,
             )
 
         start = perf_counter()
-        with self._inference_lock:
-            segments = self.model.generate_all_segments(
-                audio_data=audio,
-                task=self.task,
-                language=self.start_language,
-                repetition_penalty=self.repetition_penalty,
-                timeout_ms=self.timeout_ms,
+        try:
+            with self._inference_lock:
+                # The runtime's timeout covers the whole call, and the windows run one after
+                # another, so a fixed timeout would fail every turn past a model-dependent
+                # length (two windows already exceed 15 s on medium).
+                segments = self.model.generate_all_segments(
+                    audio_data=audio,
+                    task=self.task,
+                    language=self.start_language,
+                    repetition_penalty=self.repetition_penalty,
+                    timeout_ms=self.timeout_ms * windows,
+                )
+        except Exception as exc:
+            # Reported rather than only logged, so the turn is closed downstream instead of
+            # staying open and absorbing the following speech into an ever longer retry.
+            logger.error(
+                "Hailo Whisper failed on a %.2f s turn after %.1f s: %s",
+                duration_s,
+                perf_counter() - start,
+                exc,
             )
+            yield TranscriptionFailure(
+                message=f"Hailo Whisper transcription failed: {exc}",
+                turn_id=vad_audio.turn_id,
+                turn_revision=vad_audio.turn_revision,
+                speech_stopped_at_s=vad_audio.created_at_s,
+            )
+            return
         logger.debug(
             "Hailo Whisper transcription took %.3f s for %.2f s of audio",
             perf_counter() - start,
