@@ -41,12 +41,6 @@ METRICS = (
 )
 
 
-def _failed(status: Any) -> bool:
-    # A failed response is a server or provider error, and its text is the server's fallback
-    # apology, so scoring it would charge the model for an outage.
-    return status == "failed"
-
-
 def _reject_json_constant(token: str) -> None:
     raise ValueError(f"Invalid JSON constant: {token}")
 
@@ -103,7 +97,9 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
             statuses = (
                 [turn.get("status")] if turn["kind"] == "late_result" else [r.get("status") for r in turn["rounds"]]
             )
-            if any(_failed(status) for status in statuses):
+            # A failed response is a server or provider error whose text is the server's fallback
+            # apology; scoring it would charge the model for an outage.
+            if "failed" in statuses:
                 c["failed_turns"] += 1
                 continue
             if turn["kind"] == "late_result":
