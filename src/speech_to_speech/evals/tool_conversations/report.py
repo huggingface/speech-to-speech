@@ -86,10 +86,6 @@ def _count_arguments(turn: dict[str, Any], counts: dict[str, int]) -> None:
                 )
 
 
-def _has_long_running_call(turn: dict[str, Any]) -> bool:
-    return any(name in LONG_RUNNING_TOOLS for name in turn["calls"])
-
-
 def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
     """Count outcomes over all conversations."""
     c: dict[str, int] = {key: 0 for metric in METRICS for key in metric[2:]}
@@ -104,7 +100,7 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
             if turn["kind"] == "late_result":
                 c["late_results"] += 1
                 c["late_result_spoken"] += bool(turn["text"])
-                c["late_results_with_recall"] += _has_long_running_call(turn)
+                c["late_results_with_recall"] += any(name in LONG_RUNNING_TOOLS for name in turn["calls"])
                 continue
             c["user_turns"] += 1
             rounds = turn["rounds"]
@@ -136,25 +132,10 @@ def build_report(meta: dict[str, Any], results: list[dict[str, Any]]) -> dict[st
 
 
 def _late_recall_counts(report: dict[str, Any]) -> dict[str, int]:
-    summary = report["summary"]
-    if "late_results_with_recall" in summary:
-        return summary
-
-    # The historical numerator also counted calls from user turns.
-    results = report.get("results")
-    if results is None:
-        return {}
-    late_results = [
-        turn
-        for row in results
-        if "crash" not in row
-        for turn in row.get("turns") or []
-        if turn["kind"] == "late_result"
-    ]
-    return {
-        "late_results_with_recall": sum(_has_long_running_call(turn) for turn in late_results),
-        "late_results": len(late_results),
-    }
+    if "late_results_with_recall" in report["summary"]:
+        return report["summary"]
+    # The historical numerator also counted calls from user turns, so recount from the stored turns.
+    return summarize(report["results"]) if "results" in report else {}
 
 
 def _rate(summary: dict[str, int], num: str, den: str) -> str:
