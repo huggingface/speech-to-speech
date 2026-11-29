@@ -51,6 +51,35 @@ def test_remove_unspeechable_keeps_marks_that_start_a_streamed_delta() -> None:
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "അവന്\u200d പോയി",  # Malayalam legacy chillu: the ZWJ comes before a space
+        "ശ്\u200dരീ",  # Malayalam: ZWJ between the virama and the next consonant (kept before too)
+        "അവന്\u200d",  # the ZWJ ends the text
+    ],
+)
+def test_remove_unspeechable_keeps_joiners_that_end_a_word_part(text: str) -> None:
+    assert remove_unspeechable(text) == text
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        ["ශ්\u200d", "රී"],
+        ["ශ", "්\u200d", "රී"],
+        ["ශ්", "\u200dරී"],
+        ["ශ්\u200dරී"],
+    ],
+)
+def test_remove_unspeechable_keeps_joiners_when_the_word_is_streamed(deltas: list[str]) -> None:
+    assert "".join(remove_unspeechable(delta) for delta in deltas) == "ශ්\u200dරී"
+
+
+def test_remove_unspeechable_drops_joiners_that_follow_spaces_and_punctuation() -> None:
+    assert remove_unspeechable("a \u200d b.\u200d") == "a  b."
+
+
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("☀\ufe0f", ""),

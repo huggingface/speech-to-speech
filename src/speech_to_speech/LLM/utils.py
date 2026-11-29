@@ -157,10 +157,15 @@ def remove_unspeechable(text: str) -> str:
     for index, char in enumerate(text):
         keep = SPEECHABLE_PATTERN.match(char) is None
         if not keep and previous_kept:
-            if char in _JOINERS:
+            if char in _JOINERS and index:
+                # Inside a delta an emoji ZWJ follows a dropped emoji, so the joiner is
+                # only kept after a kept letter or mark that it joins.
+                keep = unicodedata.category(text[index - 1])[0] in "LM"
+            elif char in _JOINERS:
                 following = text[index + 1 : index + 2]
-                # Streamed emoji sequences arrive one code point per delta, so a ZWJ
-                # that ends a delta is dropped; a ZWNJ is kept for Persian.
+                # First in a delta: the previous character is not known. Streamed emoji
+                # sequences arrive one code point per delta, so a ZWJ that ends a delta
+                # is dropped; a ZWNJ is kept for Persian.
                 keep = unicodedata.category(following)[0] in "LM" if following else char == "\u200c"
             else:
                 keep = unicodedata.category(char) in ("Mn", "Mc") and ord(char) not in _VARIATION_SELECTORS
