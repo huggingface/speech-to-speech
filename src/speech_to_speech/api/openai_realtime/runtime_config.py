@@ -56,7 +56,7 @@ def _turn_detection_value(td: Any, name: str) -> Any:
     return td.get(name) if isinstance(td, dict) else getattr(td, name, None)
 
 
-def validate_false_interruption(params: Any) -> str | None:
+def validate_false_interruption(params: Any, *, transcribes_speech: bool = True) -> str | None:
     """Return an error message when per-session false-interruption options are invalid."""
     td = _turn_detection_of(params)
     if td is None:
@@ -64,6 +64,8 @@ def validate_false_interruption(params: Any) -> str | None:
     min_words = _turn_detection_value(td, "min_interruption_words")
     if min_words is not None and (isinstance(min_words, bool) or not isinstance(min_words, int) or min_words < 0):
         return "turn_detection.min_interruption_words must be a non-negative integer."
+    if min_words and not transcribes_speech:
+        return "turn_detection.min_interruption_words requires a server with speech-to-text."
     timeout_ms = _turn_detection_value(td, "false_interruption_timeout_ms")
     if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
         return "turn_detection.false_interruption_timeout_ms must be a positive integer."

@@ -406,9 +406,10 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
     task.add_done_callback(_release_tasks.discard)
 
 
-def _cancel_response_pipeline(unit: PipelineUnit) -> None:
-    """Cancel in-flight generation and drop its queued output."""
+def _cancel_response_pipeline(unit: PipelineUnit, session_id: str) -> None:
+    """Cancel in-flight and queued generation and drop its queued output."""
     unit.cancel_scope.cancel()
+    unit.service.close_pending_responses(session_id)
     _flush_queue(unit.text_prompt_queue, preserve=_keep_pipeline_control)
     _flush_queue(unit.output_queue, preserve=_keep_cancel_bookkeeping)
     _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
@@ -424,7 +425,7 @@ def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str) -> N
     if reply is None:
         return
     if reply.response_key is not None:
-        _cancel_response_pipeline(unit)
+        _cancel_response_pipeline(unit, session_id)
     logger.info("Pipeline %d: interruption stands (%s), suspended reply dropped", unit.index, reason)
 
 
@@ -440,20 +441,22 @@ async def _resume_suspended_reply(unit: PipelineUnit, session: SessionState, tra
     st = service._state(session_id)
     reply = st.suspended
     assert reply is not None
-    settled = service.audio.dismiss_input_turn(session_id, reply.turn_id, wait_for_grace=reply.spoken)
+    settled = service.audio.dismiss_input_turn(session_id, reply.turn_id)
     if settled is None:
-        return  # The turn may still reopen; the next pass tries again.
+        return  # Resumed speech is being checked; the next pass tries again.
     if settled:
         await transport.send_events(settled)
     if st.suspended is not reply or session.released_at is not None:
         return
     if reply.reissue:
         created = service.response.reissue_suspended(session_id)
-        if created is not None and created.type == "response.created":
-            unit.cancel_scope.new_response()
-            response_key = st.current_response_key
-            await transport.send_events([created])
-            service.response.mark_response_created_sent(session_id, response_key)
+        if created is None or created.type != "response.created":
+            logger.info("Pipeline %d: interruption dismissed, but its reply could not be requested again", unit.index)
+            return
+        unit.cancel_scope.new_response()
+        response_key = st.current_response_key
+        await transport.send_events([created])
+        service.response.mark_response_created_sent(session_id, response_key)
         logger.info("Pipeline %d: interruption dismissed, reply requested again", unit.index)
         return
     resumed = service.response.resume_suspended(session_id)
@@ -506,7 +509,7 @@ async def _settle_suspended_reply(
         return
     if reply.dismissed:
         await _resume_suspended_reply(unit, session, transport)
-    elif reply.deadline is not None and time.monotonic() >= reply.deadline:
+    elif time.monotonic() >= min(reply.give_up_at, reply.deadline or reply.give_up_at):
         _drop_suspended_reply(unit, session.session_id, "no transcript in time")
 
 
@@ -675,9 +678,10 @@ def _send_loop_wait_timeout(unit: PipelineUnit) -> float:
         return SEND_LOOP_WAIT_TIMEOUT_S
     if st.pending_input_terminals or (st.suspended is not None and st.suspended.dismissed):
         return SEND_LOOP_HOLD_RETRY_S
-    if st.suspended is not None and st.suspended.deadline is not None:
+    if st.suspended is not None:
         # A suspended reply is dropped at its deadline even if nothing else arrives.
-        return min(SEND_LOOP_WAIT_TIMEOUT_S, max(SEND_LOOP_HOLD_RETRY_S, st.suspended.deadline - time.monotonic()))
+        deadline = min(st.suspended.give_up_at, st.suspended.deadline or st.suspended.give_up_at)
+        return min(SEND_LOOP_WAIT_TIMEOUT_S, max(SEND_LOOP_HOLD_RETRY_S, deadline - time.monotonic()))
     return SEND_LOOP_WAIT_TIMEOUT_S
 
 
@@ -1142,6 +1146,10 @@ def create_app(
                             # skipped as in-progress output.
                             unplayed_ms = transport.discard_pending_audio()
                             unit.service.truncate_unplayed_audio(session_id, unplayed_ms)
+                            if not was_in_response:
+                                # Before speech_started goes out: the client's playback
+                                # report for it must find the reply already suspended.
+                                unit.service.response.suspend_idle_reply(session_id, text_msg, unplayed_ms)
 
                     if events and transport is not None:
                         await transport.send_events(events)
@@ -1149,8 +1157,6 @@ def create_app(
                     if isinstance(text_msg, SpeechStartedEvent) and session_id:
                         suspended = None
                         if interrupt_enabled and transport is not None:
-                            if not was_in_response:
-                                unit.service.response.suspend_idle_reply(session_id, text_msg, unplayed_ms)
                             suspended = unit.service._state(session_id).suspended
                         if was_in_response and suspended is not None and suspended.response_key is not None:
                             # Playback is cut like any barge-in, but the generation
@@ -1166,13 +1172,7 @@ def create_app(
                                 if suspended is not None and suspended.response_key is not None:
                                     # Cancelling the pipeline ends that generation too.
                                     _drop_suspended_reply(unit, session_id, "pipeline cancelled")
-                                unit.cancel_scope.cancel()
-                                unit.service.close_pending_responses(session_id)
-                                _flush_queue(unit.text_prompt_queue, preserve=_keep_pipeline_control)
-                                _flush_queue(unit.output_queue, preserve=_keep_cancel_bookkeeping)
-                                _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
-                                if unit.response_playing.is_set():
-                                    unit.response_playing.clear()
+                                _cancel_response_pipeline(unit, session_id)
                                 logger.info(
                                     "Pipeline %d: speech during %s: cancelled, queue flushed",
                                     unit.index,

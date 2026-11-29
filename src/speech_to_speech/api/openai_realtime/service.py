@@ -427,6 +427,8 @@ class RealtimeService:
         self._default_instructions = default_instructions
         self.min_interruption_words = max(0, min_interruption_words)
         self.false_interruption_timeout_ms = max(1, false_interruption_timeout_ms)
+        # False when the pipeline has no STT: nothing would settle an interruption.
+        self.transcribes_speech: bool = True
         # None means the active backend does not declare a complete language set.
         self.stt_supported_languages: set[str] | None = None
         self.tts_supported_languages: set[str] | None = None
@@ -498,6 +500,8 @@ class RealtimeService:
     # ── Connection lifecycle ─────────────────────
 
     def session_min_interruption_words(self, conn_id: str) -> int:
+        if not self.transcribes_speech:
+            return 0
         override = self._state(conn_id).runtime_config.min_interruption_words
         return self.min_interruption_words if override is None else override
 

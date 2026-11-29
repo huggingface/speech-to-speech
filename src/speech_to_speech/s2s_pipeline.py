@@ -697,6 +697,7 @@ def _build_pipeline_unit(
     stt_index = tts_index - (3 if stt_selection.spec.capabilities.bypasses_transcription_notifier else 4)
     stt_handler = handlers[stt_index]
     service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
+    service.transcribes_speech = module_kwargs.stt != "none"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())

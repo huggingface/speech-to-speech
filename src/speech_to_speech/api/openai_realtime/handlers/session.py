@@ -46,7 +46,7 @@ class SessionHandler(RealtimeBaseHandler):
         if reasoning_error is not None:
             return self.make_error(message=reasoning_error, _type="invalid_request_error")
 
-        fi_error = validate_false_interruption(s)
+        fi_error = validate_false_interruption(s, transcribes_speech=self._service.transcribes_speech)
         if fi_error is not None:
             return self.make_error(message=fi_error, _type="invalid_request_error")
 

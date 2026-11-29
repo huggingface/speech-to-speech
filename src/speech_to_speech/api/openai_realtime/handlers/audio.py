@@ -230,16 +230,14 @@ class AudioHandler(RealtimeBaseHandler):
             return "publish"
         return "hold"
 
-    def dismiss_input_turn(
-        self, conn_id: str, turn_id: str | None, *, wait_for_grace: bool = False
-    ) -> list[ServerEvent] | None:
+    def dismiss_input_turn(self, conn_id: str, turn_id: str | None) -> list[ServerEvent] | None:
         """Close a turn that only interrupted a reply and had too few words to answer.
 
-        Its input item is published like any unanswered turn's and the turn is
-        committed, so it cannot reopen under the reply that is about to carry
-        on. Returns ``None`` while the turn may still reopen or already has:
-        resumed speech is being checked, a later revision replaced this one,
-        or, with *wait_for_grace*, its reopen grace is running.
+        Its input item is published like any unanswered turn's, but without
+        waiting out the reopen grace: the turn is committed at once, so it
+        cannot reopen under the reply that is about to carry on. Returns
+        ``None`` while resumed speech is still being checked for this turn, or
+        has already replaced this revision.
         """
         st = self._state(conn_id)
         turns = self._service.speculative_turns
@@ -248,9 +246,7 @@ class AudioHandler(RealtimeBaseHandler):
             if pending.turn_id != turn_id:
                 continue
             if turns is not None and pending.turn_id is not None:
-                decision = turns.gate(
-                    pending.turn_id, pending.turn_revision, hold_for_grace=wait_for_grace, commit=True
-                )
+                decision = turns.gate(pending.turn_id, pending.turn_revision, hold_for_grace=False, commit=True)
                 if decision.action is not TurnGateAction.ACCEPT:
                     return None
                 turns.close(pending.turn_id, pending.turn_revision)

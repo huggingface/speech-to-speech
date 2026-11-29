@@ -34,6 +34,7 @@ from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
     AssistantToolCallReadyEvent,
+    AudioInputCompletedEvent,
     SpeechStartedEvent,
     SpeechStoppedEvent,
     TranscriptionCompletedEvent,
@@ -328,9 +329,12 @@ def test_chat_keeps_unrelated_consecutive_assistant_messages_apart() -> None:
 
 
 def test_cough_during_playback_resumes_with_a_standard_event_sequence() -> None:
-    with _ws_session() as (unit, ws, sid):
+    with _ws_session(speculative=True) as (unit, ws, sid):
+        tracker = unit.service.speculative_turns
         chat = unit.service._state(sid).runtime_config.chat
         chat.add_item(make_user_message("Explain photosynthesis."))
+        t1, r1 = tracker.start_turn()
+        tracker.segment_finalized(500, output_hold_ms=0)
         full = _queue_reply(
             unit,
             sid,
@@ -339,14 +343,18 @@ def test_cough_during_playback_resumes_with_a_standard_event_sequence() -> None:
                 ("Plants convert sunlight into energy.", _tone(RATE * 2) + _silence(RATE // 10)),
                 ("Chlorophyll absorbs light in the leaves.", _tone(RATE * 2)),
             ],
+            turn=(t1, r1),
         )
         item_1 = _added_id(_drain_until(ws, "response.done"))
 
-        started = _start_cough(unit, ws, sid, "turn_2", item_id=item_1, played_ms=2000)
+        t2, r2 = tracker.start_turn()
+        started = _start_cough(unit, ws, sid, t2, rev=r2, item_id=item_1, played_ms=2000)
         input_item = started[-1]["item_id"]
         assert _retrieve(ws, item_1)["content"][0]["transcript"] == "Plants convert sunlight into"
 
-        resumed = _finish_cough(unit, ws, "turn_2")
+        # Smart Turn judged the noise unfinished: its long reopen grace does not delay the reply.
+        tracker.segment_finalized(1500, output_hold_ms=60_000)
+        resumed = _finish_cough(unit, ws, t2, rev=r2)
         types = _types(resumed)
         # The noise is a normal, unanswered input item: started, stopped, committed, transcribed.
         assert types[:4] == [*INPUT_LIFECYCLE, "conversation.item.input_audio_transcription.completed"]
@@ -525,7 +533,8 @@ def test_backchannel_below_the_word_count_is_published_but_not_answered() -> Non
 
         t2, r2 = tracker.start_turn()
         started = _start_cough(unit, ws, sid, t2, rev=r2, item_id=item_1, played_ms=1500)
-        tracker.segment_finalized(1000, output_hold_ms=60)
+        # The reply carries on at once, without waiting out the turn's long reopen grace.
+        tracker.segment_finalized(1000, output_hold_ms=60_000)
         resumed = _finish_cough(unit, ws, t2, rev=r2, transcript="yeah")
         completed = next(ev for ev in resumed if ev["type"].endswith("input_audio_transcription.completed"))
         assert completed["transcript"] == "yeah" and completed["item_id"] == started[-1]["item_id"]
@@ -536,8 +545,8 @@ def test_backchannel_below_the_word_count_is_published_but_not_answered() -> Non
 
 
 def test_word_then_more_speech_decides_on_the_whole_sentence() -> None:
-    # "Wait" alone is below two words, but it may open a sentence: the reply
-    # only carries on once the turn's reopen grace has passed without speech.
+    # "Wait" alone is below two words. Speech that resumes before the turn is
+    # closed reopens it, and the whole sentence decides.
     with _ws_session(min_words=2, speculative=True) as (unit, ws, sid):
         tracker = unit.service.speculative_turns
         st = unit.service._state(sid)
@@ -551,6 +560,8 @@ def test_word_then_more_speech_decides_on_the_whole_sentence() -> None:
         t2, r2 = tracker.start_turn()
         _start_cough(unit, ws, sid, t2, rev=r2)
         tracker.segment_finalized(1000, output_hold_ms=1000)
+        # VAD is already checking resumed speech when the first transcript arrives.
+        assert tracker.speech_candidate_started(1100)
         _finish_cough(unit, ws, t2, rev=r2, transcript="Wait", drain=None)
         _wait_for(lambda: st.suspended is not None and st.suspended.dismissed)
         time.sleep(0.05)
@@ -564,6 +575,32 @@ def test_word_then_more_speech_decides_on_the_whole_sentence() -> None:
         _wait_for(lambda: not unit.text_prompt_queue.empty())
         assert unit.cancel_scope.generation == gen + 1 and st.suspended is None
         assert any(m.role == "user" and m.content[0].text == "Wait stop that" for m in chat.buffer)
+
+
+def test_speech_after_a_dismissed_word_interrupts_the_resumed_reply_anew() -> None:
+    with _ws_session(min_words=2, speculative=True) as (unit, ws, sid):
+        tracker = unit.service.speculative_turns
+        st = unit.service._state(sid)
+        t1, r1 = tracker.start_turn()
+        tracker.segment_finalized(500, output_hold_ms=0)
+        _stream(unit, "rk", "Long answer here.", turn=(t1, r1))
+        _drain_until(ws, "response.output_audio.delta")
+
+        t2, r2 = tracker.start_turn()
+        _start_cough(unit, ws, sid, t2, rev=r2)
+        tracker.segment_finalized(1000, output_hold_ms=1000)
+        _finish_cough(unit, ws, t2, rev=r2, transcript="Wait", drain="response.output_audio.delta")
+        assert st.in_response and st.suspended is None
+
+        # The dismissed turn is closed, so more speech is a new turn with its own speech_started.
+        t3, r3, reopened = tracker.speech_started(1500)
+        assert not reopened and t3 != t2
+        cut = _start_cough(unit, ws, sid, t3, rev=r3)
+        assert any(ev["type"] == "response.done" and ev["response"]["status"] == "cancelled" for ev in cut)
+        tracker.segment_finalized(2200, output_hold_ms=0)
+        _finish_cough(unit, ws, t3, rev=r3, transcript="stop that", drain=None)
+        _wait_for(lambda: not unit.text_prompt_queue.empty())
+        assert st.suspended is None and "rk" in st.closed_response_keys
 
 
 def test_interrupting_turn_is_transcribed_without_the_smart_turn_delay() -> None:
@@ -622,6 +659,104 @@ def test_client_action_during_the_check_lets_the_interruption_stand(client_event
             # The empty transcript that follows no longer brings the reply back.
             events = _finish_cough(unit, ws, "turn_c", drain="conversation.item.input_audio_transcription.completed")
             assert "response.created" not in _types(events)
+
+
+def test_speech_that_never_stops_does_not_hold_the_reply_for_good(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A microphone muted mid-noise sends no end of speech. The reply's generation
+    # must not stay suspended, with its output held, until the session ends.
+    monkeypatch.setattr(false_interruption, "MAX_SUSPENDED_S", 0.15)
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        _stream(unit, "rk", "Speaking.")
+        _drain_until(ws, "response.output_audio.delta")
+        gen = unit.cancel_scope.generation
+        _start_cough(unit, ws, sid, "turn_m")
+        assert st.suspended is not None and st.suspended.deadline is None
+        _wait_for(lambda: st.suspended is None)
+        assert unit.cancel_scope.generation == gen + 1 and "rk" in st.closed_response_keys
+
+
+def test_reply_the_client_stopped_itself_is_not_replayed_by_a_later_cough() -> None:
+    # An app's stop button: the client reports where it stopped, with no speech and no response to cancel.
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Explain."))
+        _queue_reply(unit, sid, "rk", [("First sentence here.", _tone(RATE * 2)), ("Second one.", _tone(RATE * 2))])
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        _truncate(ws, item_1, 1000)
+        _wait_for(lambda: st.retained_audio is None)
+
+        _start_cough(unit, ws, sid, "turn_s")
+        assert st.suspended is None
+        events = _finish_cough(unit, ws, "turn_s", drain="conversation.item.input_audio_transcription.completed")
+        assert "response.created" not in _types(events) and not st.in_response
+        # The server's stale playback estimate may trim history further, as before this feature.
+        assert all("Second" not in message["content"] for message in chat.to_transformers_chat())
+
+
+def test_reply_that_was_really_interrupted_never_comes_back() -> None:
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Explain."))
+        _queue_reply(
+            unit, sid, "rk", [("Old reply first part.", _tone(RATE * 2)), ("Old reply second part.", _tone(RATE * 2))]
+        )
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        _start_cough(unit, ws, sid, "turn_1", item_id=item_1, played_ms=1000)
+        assert st.suspended is not None
+        _finish_cough(
+            unit, ws, "turn_1", transcript="Stop please", drain="conversation.item.input_audio_transcription.completed"
+        )
+        assert st.suspended is None and st.retained_audio is None
+        unit.text_prompt_queue.get(timeout=1)
+        unit.service.close_pending_responses(sid)
+
+        # Audio outside the conversation plays, and a cough interrupts it.
+        ws.send_json({"type": "response.create", "response": {"conversation": "none", "instructions": "Say hi."}})
+        _drain_until(ws, "response.created")
+        request = unit.text_prompt_queue.get(timeout=1)
+        unit.output_queue.put(AssistantOutputEvent(text="Hi there, how are you?", response_key=request.response_key))
+        unit.output_queue.put(AudioOutput(audio=_tone(RATE * 3), response_key=request.response_key))
+        unit.output_queue.put(AssistantResponseDoneEvent(response_key=request.response_key))
+        unit.output_queue.put(AudioOutput(audio=AUDIO_RESPONSE_DONE, response_key=request.response_key))
+        _drain_until(ws, "response.done")
+        _start_cough(unit, ws, sid, "turn_2")
+        assert st.suspended is None
+        events = _finish_cough(unit, ws, "turn_2", drain="conversation.item.input_audio_transcription.completed")
+        assert "response.created" not in _types(events)
+        assert [m["content"] for m in chat.to_transformers_chat()[1:]] == ["Old reply", "Stop please"]
+
+
+def test_speech_answered_without_a_transcript_always_interrupts() -> None:
+    # With audio sent straight to the model there is no transcript to dismiss the turn with.
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        _stream(unit, "rk", "Speaking.")
+        _drain_until(ws, "response.output_audio.delta")
+        gen = unit.cancel_scope.generation
+        _start_cough(unit, ws, sid, "turn_a")
+        assert st.suspended is not None
+        unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_a", turn_revision=0, duration_s=0.5))
+        unit.text_output_queue.put(
+            AudioInputCompletedEvent(audio=np.zeros(RATE // 2, dtype=np.float32), turn_id="turn_a", turn_revision=0)
+        )
+        # The interruption stands, and the user's own request survives the cancellation.
+        request = unit.text_prompt_queue.get(timeout=2)
+        assert st.suspended is None and unit.cancel_scope.generation == gen + 1
+        assert st.pending_response_keys == {request.response_key} and "rk" in st.closed_response_keys
+
+
+def test_server_without_speech_to_text_does_not_offer_recovery() -> None:
+    unit = _make_unit(min_words=1)
+    unit.service.transcribes_speech = False
+    sid = unit.service.register()
+    assert unit.service.session_min_interruption_words(sid) == 0
+    enable = unit.service.parse_client_event(_td_update(min_interruption_words=1))
+    assert unit.service.handle_session_update(sid, enable).error.type == "invalid_request_error"
+    disable = unit.service.parse_client_event(_td_update(min_interruption_words=0))
+    assert unit.service.handle_session_update(sid, disable) is None
 
 
 def test_default_disabled_cancels_at_once_and_retains_nothing() -> None:
@@ -839,6 +974,19 @@ def test_reply_that_delivered_a_tool_call_is_interrupted_as_usual() -> None:
         _start_cough(unit, ws, sid, "turn_t")
         _wait_for(lambda: unit.cancel_scope.generation == gen + 1)
         assert st.suspended is None and "rk" in st.closed_response_keys
+
+
+def test_finished_reply_that_ended_in_a_tool_call_is_not_replayed() -> None:
+    # The client is running the call: its output, not a replay, carries the conversation on.
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        _stream(unit, "rk", "Checking your score right now.", samples=RATE * 3, seq=0)
+        _queue_tool_call(unit, "rk")
+        _finish_stream(unit, "rk")
+        _drain_until(ws, "response.done")
+        assert st.retained_audio is None
+        _start_cough(unit, ws, sid, "turn_t")
+        assert st.suspended is None
 
 
 # ── Repeated coughs, long replies, playback reports ────────────────────────

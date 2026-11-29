@@ -11,6 +11,7 @@ unanswered and the rest of the reply is sent again as a new response.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +22,9 @@ RESUME_REWIND_MAX_MS = 600
 RESUME_FADE_IN_MS = 10
 # Ten minutes of 16 kHz PCM16 (19 MB). A longer reply is replayed only from its newest part.
 MAX_RETAINED_AUDIO_SAMPLES = PIPELINE_SAMPLE_RATE * 600
+# A reply is never kept suspended longer than this. Input that never ends, such
+# as a microphone muted mid-noise, would otherwise hold it for good.
+MAX_SUSPENDED_S = 30.0
 
 _REWIND_WINDOW_MS = 20
 _REWIND_STEP_MS = 10
@@ -117,11 +121,11 @@ class SuspendedReply:
     language_code: str | None = None
     # Set when the interrupting speech stops: its transcript is due by then.
     deadline: float | None = None
-    # The turn had too few words. The reply carries on once the turn can no
-    # longer reopen: at once after noise, or after the reopen grace when
-    # ``spoken``, since a word or two may be the start of a longer sentence.
+    # The interruption stands at the latest by then, whatever the speech does.
+    give_up_at: float = field(default_factory=lambda: time.monotonic() + MAX_SUSPENDED_S)
+    # The turn had too few words. The reply carries on as soon as the turn is
+    # closed, which waits only for resumed speech that VAD is still checking.
     dismissed: bool = False
-    spoken: bool = False
 
 
 def replay_plan(
