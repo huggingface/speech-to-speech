@@ -9,16 +9,19 @@ Run with pytest, or standalone:  python tests/test_chat_completions_backend.py
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import queue
 import threading
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import httpx2
 import numpy as np
 import pytest
-from openai import APIConnectionError, InternalServerError, RateLimitError
+from openai import APIConnectionError, InternalServerError, NotFoundError, RateLimitError
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall,
     RealtimeConversationItemFunctionCallOutput,
@@ -32,7 +35,13 @@ from openai.types.responses import ResponseFunctionToolCall
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_mod
 import speech_to_speech.LLM.chat_completions_language_model as ccm
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-from speech_to_speech.LLM.chat import Chat, make_system_message, make_user_audio_message, make_user_message
+from speech_to_speech.LLM.chat import (
+    Chat,
+    make_assistant_message,
+    make_system_message,
+    make_user_audio_message,
+    make_user_message,
+)
 from speech_to_speech.LLM.chat_completions_language_model import (
     ChatCompletionsApiModelHandler,
     _to_chat_tool_choice,
@@ -104,7 +113,14 @@ class _FakeClient:
         return self
 
 
-def _make_handler(stream=True, *, base_url="http://fake/v1", reasoning_effort=None):
+def _make_handler(
+    stream=True,
+    *,
+    base_url="http://fake/v1",
+    reasoning_effort=None,
+    audio_input=False,
+    audio_content_type="input_audio",
+):
     """Build a handler whose warmup hits the fake client (no network)."""
     orig_openai = base_mod.OpenAI
     orig_async_client = ChatCompletionsApiModelHandler._make_async_client
@@ -124,6 +140,8 @@ def _make_handler(stream=True, *, base_url="http://fake/v1", reasoning_effort=No
                 disable_thinking=True,
                 reasoning_effort=reasoning_effort,
                 compact_history=False,
+                audio_input=audio_input,
+                audio_content_type=audio_content_type,
             ),
         )
     finally:
@@ -137,6 +155,32 @@ def test_warmup_uses_request_scoped_sdk_retries():
     handler = _make_handler()
 
     assert handler.client.last_options == {"max_retries": base_mod.WARMUP_MAX_RETRIES}
+
+
+@pytest.mark.parametrize(
+    "audio_input,audio_content_type", [(False, "input_audio"), (True, "input_audio"), (True, "audio_url")]
+)
+def test_warmup_uses_selected_input_format(audio_input, audio_content_type):
+    handler = _make_handler(audio_input=audio_input, audio_content_type=audio_content_type)
+
+    kwargs = handler.client.chat.completions.last_kwargs
+    user = kwargs["messages"][-1]
+    if not audio_input:
+        assert user["content"] == "Hello"
+        return
+
+    (part,) = user["content"]
+    assert part["type"] == audio_content_type
+    if audio_content_type == "input_audio":
+        assert part["input_audio"]["format"] == "wav"
+        data = part["input_audio"]["data"]
+    else:
+        prefix, data = part["audio_url"]["url"].split(",", 1)
+        assert prefix == "data:audio/wav;base64"
+
+    with wave.open(io.BytesIO(base64.b64decode(data))) as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (16000, 1, 2, 1600)
+        assert wav.readframes(1600) == bytes(3200)
 
 
 def _chunk(content=None, tool_calls=None, usage=None):
@@ -280,6 +324,91 @@ def test_build_extra_body_variants():
     assert f("http://x/v1", True, "") == {"chat_template_kwargs": {"enable_thinking": False}}  # empty effort ignored
     assert f("http://x/v1", False, None) is None
     assert f(None, True, None) is None
+
+
+def test_chat_completions_keeps_system_announcement_after_assistant():
+    chat = Chat(5)
+    chat.add_item(make_user_message("Weather?"))
+    chat.add_item(make_assistant_message("Sunny."))
+    chat.add_item(make_system_message("Run 21 finished."))
+
+    messages = ChatCompletionsApiModelHandler._chat_messages(chat)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "system"]
+    assert messages[-1]["content"] == "Run 21 finished."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_retry_when_provider_rejects_mid_history_system_role(stream):
+    handler = _make_handler(stream=stream)
+    chat = Chat(5)
+    chat.add_item(make_assistant_message("Sunny."))
+    announcement = chat.add_item(make_system_message("Run 21 finished."))
+    chat.add_item(
+        RealtimeConversationItemUserMessage(
+            type="message",
+            role="user",
+            content=[
+                UserContent(type="input_text", text="Which run?"),
+                UserContent(type="input_image", image_url="https://example.test/run.png"),
+            ],
+        )
+    )
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            raise NotFoundError(
+                "Error code: 404",
+                response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")),
+                body="System message must be at the beginning.",
+            )
+        if stream:
+            return _FakeStream([_chunk(content="Run 21."), _finish("stop")])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Run 21.", tool_calls=[]), finish_reason="stop")],
+            usage=None,
+        )
+
+    handler.client.chat.completions.create = create
+    text, _, _, _, end = _drive(handler, chat=chat, user=None, tool_choice="none")
+    assert end.error is None
+    assert text == "Run 21."
+    native, framed = requests
+    assert [m["role"] for m in native["messages"]] == ["system", "assistant", "system", "user"]
+    assert framed["messages"] == [
+        *native["messages"][:2],
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[System message]\nRun 21 finished.\n[/System message]\nWhich run?"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/run.png"}},
+            ],
+        },
+    ]
+    assert {k: v for k, v in framed.items() if k != "messages"} == {k: v for k, v in native.items() if k != "messages"}
+    assert chat.get_item(announcement.id).role == "system"
+
+
+@pytest.mark.parametrize("error,attempts", [("model not found", 1), ("System message must be at the beginning.", 2)])
+def test_template_fallback_propagates_provider_errors(error, attempts):
+    handler = _make_handler(stream=False)
+    chat = Chat(5)
+    chat.add_item(make_user_message("Hello"))
+    chat.add_item(make_system_message("Run 21 finished."))
+    requests = []
+
+    def reject(**kwargs):
+        requests.append(kwargs)
+        raise NotFoundError(
+            error, response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")), body=None
+        )
+
+    handler.client.chat.completions.create = reject
+    _, _, _, _, end = _drive(handler, chat=chat, user=None)
+    assert error in end.error
+    assert len(requests) == attempts
 
 
 def test_chat_messages_encodes_tool_arguments_as_string():

@@ -156,8 +156,10 @@ class Chat:
     """Manages conversation history with bounded size to avoid OOM issues.
 
     The buffer stores conversation messages, function calls/outputs, and opaque
-    Responses reasoning items. System messages are
-    stored separately in ``init_chat_message`` and never placed in the buffer.
+    Responses reasoning items. A system message that arrives before any
+    conversation item is the leading prompt in ``init_chat_message``. A system
+    message that arrives after conversation items stays in the buffer at that
+    position, so a later request does not fold it into the leading prompt.
 
     History bounding is decided per ``add_item`` call via the ``compactor``
     argument:
@@ -402,8 +404,16 @@ class Chat:
 
         if isinstance(item, RealtimeConversationItemSystemMessage):
             item.id = _ensure_id(item.id, "sys")
-            self.init_chat_message = item
-            logger.debug("Set system message via conversation item")
+            # Only a system item before any conversation content is the prompt.
+            # A later one, such as a task announcement after an assistant turn,
+            # stays where it arrived. Folding it into the prompt leaves the
+            # chat ending on that assistant turn, which llama.cpp continues.
+            if not self.buffer and insert_at in (None, 0):
+                self.init_chat_message = item
+                logger.debug("Set system message via conversation item")
+            else:
+                self._place_locked(item, insert_at)
+                logger.debug("Added system message to chat at its conversation position")
 
         elif isinstance(item, RealtimeConversationItemUserMessage):
             item.id = _ensure_id(item.id, "msg")
@@ -527,9 +537,18 @@ class Chat:
         that call no longer holds back a reply.
         """
         with self._lock:
-            # A message the user did not speak, such as a camera frame sent
-            # after the result, neither answers the batch nor ends the wait.
-            newest = next((item for item in reversed(self.buffer) if not _is_unspoken_user_message(item)), None)
+            # A message the user did not speak, such as a camera frame or a
+            # system item sent after the result, neither answers the batch nor
+            # ends the wait.
+            newest = next(
+                (
+                    item
+                    for item in reversed(self.buffer)
+                    if not _is_unspoken_user_message(item)
+                    and not isinstance(item, RealtimeConversationItemSystemMessage)
+                ),
+                None,
+            )
             if not isinstance(newest, RealtimeConversationItemFunctionCallOutput):
                 return False
             unanswered: set[str] = set()
@@ -1211,6 +1230,9 @@ class Chat:
         answered: set[str] = set()  # The model has replied to that input.
         seen: set[str] = set()  # Calls so far. A reply cannot be past a call that comes after it.
         for item in items:
+            if isinstance(item, RealtimeConversationItemSystemMessage):
+                # Not a user turn and not a model reply, so it leaves tool state alone.
+                continue
             if isinstance(item, RealtimeConversationItemFunctionCallOutput) and item.call_id in calls:
                 if (item.call_id in answered or item.call_id in replied_past) and item.call_id not in outputs:
                     late.add(item.call_id)
@@ -1284,22 +1306,22 @@ class Chat:
         """Serialize the chat (system prompt + buffer) for the OpenAI Responses API.
 
         If *items* is provided, serialize that slice instead of the live buffer
-        (used by the compaction snapshot).
+        along with the leading prompt.
         """
         with self._lock:
             return self._to_responses_api_chat_locked(items if items is not None else self.buffer)
 
     def _to_responses_api_chat_locked(
-        self, items: list[SupportedItem], *, running_status: bool = True
+        self, items: list[SupportedItem], *, for_compaction: bool = False
     ) -> ResponseInputParam:
         """Body of :meth:`to_responses_api_chat`. Caller must hold ``_lock``."""
-        buffer_items = self._model_history_locked(items, running_status=running_status)
+        buffer_items = self._model_history_locked(items, running_status=not for_compaction)
         replies = self._continued_reply_by_message_locked()
         provider_call_ids = {
             item.call_id: item.response_item.call_id for item in buffer_items if isinstance(item, ResponsesFunctionCall)
         }
         result: list[ResponseInputItemParam] = []
-        if self.init_chat_message:
+        if self.init_chat_message and not for_compaction:
             result.append(
                 ResponseMessage(
                     content=[
@@ -1377,6 +1399,12 @@ class Chat:
                 if item.status is not None:
                     function_call["status"] = item.status
                 result.append(function_call)
+            elif isinstance(item, RealtimeConversationItemSystemMessage):
+                content = [
+                    ResponseInputTextParam(text=part.text, type="input_text") for part in item.content if part.text
+                ]
+                if content:
+                    result.append(ResponseMessage(content=content, role="system", type="message"))
             elif isinstance(item, RealtimeConversationItemFunctionCallOutput):
                 function_call_output = FunctionCallOutput(
                     call_id=provider_call_ids.get(item.call_id, item.call_id),
@@ -1390,12 +1418,13 @@ class Chat:
                 result.append(function_call_output)
         return result
 
-    def to_transformers_chat(self) -> list[dict[str, Any]]:
+    def to_transformers_chat(self, *, allow_mid_history_system_role: bool = False) -> list[dict[str, Any]]:
         """Serialize the full chat for HuggingFace transformers ``apply_chat_template``.
 
         User messages with only text produce a plain string ``content`` value.
         User messages containing images keep ``content`` as a list of dicts so
-        VLM pipelines can process them.
+        VLM pipelines can process them. Local templates such as Qwen3.5 only
+        accept a leading system role. Chat Completions can request native roles.
         """
         with self._lock:
             messages: list[TransformersChatMessage] = []
@@ -1406,7 +1435,15 @@ class Chat:
             # Position in ``messages`` of the newest assistant message, with its reply.
             newest_reply: tuple[int, str | None] | None = None
             for item in self._model_history_locked(self.buffer):
-                if isinstance(item, RealtimeConversationItemUserMessage):
+                if isinstance(item, RealtimeConversationItemSystemMessage):
+                    text = " ".join(part.text for part in item.content if part.text)
+                    if not text:
+                        continue
+                    if allow_mid_history_system_role:
+                        messages.append(TransformersSystemMessage(content=text))
+                    else:
+                        _append_user_message(messages, frame_system_message(text))
+                elif isinstance(item, RealtimeConversationItemUserMessage):
                     has_media = any(p.type in {"input_image", "input_audio"} for p in item.content)
                     content: str | list[dict[str, Any]]
                     if has_media:
@@ -1678,7 +1715,7 @@ class Chat:
                 and entry.call_id in output_call_ids_after_snapshot
             )
         ]
-        snapshot = self._to_responses_api_chat_locked(items=serializable_items, running_status=False)
+        snapshot = self._to_responses_api_chat_locked(items=serializable_items, for_compaction=True)
         # Strip media parts so the summarizer doesn't have to handle them.
         for raw in snapshot:
             if not isinstance(raw, dict) or raw.get("role") != "user":
@@ -1886,6 +1923,11 @@ def _continued_output_message(result: list[ResponseInputItemParam]) -> ResponseO
     return message if all(part["type"] == "output_text" for part in message["content"]) else None
 
 
+def frame_system_message(text: str) -> str:
+    """Label system context for templates that only accept a leading system role."""
+    return f"[System message]\n{text}\n[/System message]"
+
+
 def _append_user_message(messages: list[TransformersChatMessage], content: str | list[dict[str, Any]]) -> None:
     """Append a user message, merging it into a directly preceding one.
 
@@ -1897,22 +1939,29 @@ def _append_user_message(messages: list[TransformersChatMessage], content: str |
     previous = messages[-1] if messages else None
     if not isinstance(previous, TransformersUserMessage):
         messages.append(TransformersUserMessage(content=content))
-    elif isinstance(previous.content, str) and isinstance(content, str):
-        previous.content = "\n".join(text for text in (previous.content, content) if text)
     else:
-        merged = list(_user_content_parts(previous.content))
-        parts = _user_content_parts(content)
-        last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
-        if last is not None and first is not None and last["type"] == "input_text" and first["type"] == "input_text":
-            merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
-            parts = parts[1:]
-        previous.content = merged + parts
+        previous.content = merge_user_content(previous.content, content, text_type="input_text")
 
 
-def _user_content_parts(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+def merge_user_content(
+    previous: str | list[dict[str, Any]], content: str | list[dict[str, Any]], *, text_type: str
+) -> str | list[dict[str, Any]]:
+    """Join adjacent user turns, preserving media and the serializer's text part type."""
+    if isinstance(previous, str) and isinstance(content, str):
+        return "\n".join(text for text in (previous, content) if text)
+    merged = list(_user_content_parts(previous, text_type))
+    parts = _user_content_parts(content, text_type)
+    last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
+    if last is not None and first is not None and last["type"] == text_type and first["type"] == text_type:
+        merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
+        parts = parts[1:]
+    return merged + parts
+
+
+def _user_content_parts(content: str | list[dict[str, Any]], text_type: str) -> list[dict[str, Any]]:
     if isinstance(content, list):
         return content
-    return [{"type": "input_text", "text": content}] if content else []
+    return [{"type": text_type, "text": content}] if content else []
 
 
 def _append_user_input(result: list[ResponseInputItemParam], content: ResponseInputMessageContentListParam) -> None:
