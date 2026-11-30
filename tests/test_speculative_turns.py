@@ -816,36 +816,18 @@ def _drive_final_segment(handler: VADHandler, active_chunks: int = 12, segment_c
     return list(handler.process(_audio_bytes()))
 
 
-def test_vad_complete_smart_turn_selects_shorter_speculative_grace():
+@pytest.mark.parametrize("complete,probability,delay,grace_s", [(True, 0.98, 0.0, 0.8), (False, 0.2, 0.6, 2.0)])
+def test_smart_turn_result_sets_processing_delay_and_reopen_grace(complete, probability, delay, grace_s):
     handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.smart_turn_analyzer = _StaticSmartTurnAnalyzer(
-        SmartTurnResult(complete=True, probability=0.98, inference_ms=12.5)
-    )
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert outputs[0].processing_delay_s == 0.0
-    grace = handler.speculative_turns._reopen_grace
-    assert grace is not None
-    assert grace.revision == 0
-    assert 0.6 < grace.deadline - time.monotonic() <= 0.8
-
-
-def test_vad_incomplete_smart_turn_selects_longer_speculative_grace():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    analyzer = _StaticSmartTurnAnalyzer(SmartTurnResult(complete=False, probability=0.2, inference_ms=12.5))
+    analyzer = _StaticSmartTurnAnalyzer(SmartTurnResult(complete=complete, probability=probability, inference_ms=12.5))
     handler.smart_turn_analyzer = analyzer
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert outputs[0].processing_delay_s == pytest.approx(0.6, abs=0.05)
+    (output,) = _drive_final_segment(handler)
+    assert output.processing_delay_s == pytest.approx(delay, abs=0.05)
     grace = handler.speculative_turns._reopen_grace
     assert grace is not None
     assert grace.revision == 0
-    assert 1.8 < grace.deadline - time.monotonic() <= 2.0
-    np.testing.assert_array_equal(analyzer.calls[0], outputs[0].audio)
+    assert grace_s - 0.2 < grace.deadline - time.monotonic() <= grace_s
+    np.testing.assert_array_equal(analyzer.calls[0], output.audio)
 
 
 def test_vad_incomplete_smart_turn_commits_after_longer_grace_without_resumed_speech():
@@ -1177,78 +1159,29 @@ def test_continuation_threshold_clamping():
     assert VADHandler._resolve_min_speech_continuation_ms(384, 192) == 192
 
 
-def test_vad_reopens_unanswered_turn_after_grace_window():
+@pytest.mark.parametrize("committed,elapsed_s,reopened", [(False, 3, True), (True, 3, False), (False, 12, False)])
+def test_vad_reopens_only_unanswered_turns_within_the_cap(committed, elapsed_s, reopened):
     handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
     handler.unanswered_reopen_ms = 8000
-    handler.speculative_turns.configure_reopen(8000)
     tracker = handler.speculative_turns
-
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
+    tracker.configure_reopen(8000)
+    (first,) = _drive_final_segment(handler)
+    assert (first.turn_id, first.turn_revision) == ("turn_1", 0)
     assert tracker.phase == TurnPhase.SOFT_ENDED
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
+    _drain_text_events(handler)
 
-    # Advance the audio clock so the resumed speech starts well past
-    # speculative_reopen_ms (800) but within unanswered_reopen_ms (8000).
-    handler._total_samples = 16000 * 3
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 1)
+    if committed:
+        tracker.wait_for_gate("turn_1", 0, commit=True)
+    handler._total_samples = 16000 * elapsed_s
+    (final,) = _drive_final_segment(handler)
+    expected = ("turn_1", 1) if reopened else ("turn_2", 0)
+    assert (final.turn_id, final.turn_revision) == expected
     started = handler.text_output_queue.get_nowait()
     assert isinstance(started, SpeechStartedEvent)
-    assert (started.turn_id, started.turn_revision, started.reopened) == ("turn_1", 1, True)
-    assert not tracker.is_latest("turn_1", 0)
-
-
-def test_vad_does_not_reopen_committed_turn():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.unanswered_reopen_ms = 8000
-    handler.speculative_turns.configure_reopen(8000)
-    tracker = handler.speculative_turns
-
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
-
-    tracker.wait_for_gate("turn_1", 0, commit=True)
-    handler._total_samples = 16000 * 3
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_2", 0)
-    started = handler.text_output_queue.get_nowait()
-    assert isinstance(started, SpeechStartedEvent)
-    assert started.reopened is False
-
-
-def test_vad_new_turn_after_unanswered_cap():
-    handler = _vad_handler_for_iterator(_StaticVADIterator(triggered=False, vad_output=None))
-    handler.unanswered_reopen_ms = 8000
-    handler.speculative_turns.configure_reopen(8000)
-
-    outputs = _drive_final_segment(handler)
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_1", 0)
-    while not handler.text_output_queue.empty():
-        handler.text_output_queue.get_nowait()
-
-    # Advance the audio clock so the resumed speech starts past the cap.
-    handler._total_samples = 16000 * 12
-
-    outputs = _drive_final_segment(handler)
-
-    assert len(outputs) == 1
-    assert (outputs[0].turn_id, outputs[0].turn_revision) == ("turn_2", 0)
-    started = handler.text_output_queue.get_nowait()
-    assert isinstance(started, SpeechStartedEvent)
-    assert started.reopened is False
+    assert (started.turn_id, started.turn_revision) == expected
+    assert started.reopened is reopened
+    if reopened:
+        assert not tracker.is_latest("turn_1", 0)
 
 
 def test_vad_does_not_hold_sub_floor_fragments():

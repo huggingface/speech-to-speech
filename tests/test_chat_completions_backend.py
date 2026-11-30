@@ -118,6 +118,7 @@ def _make_handler(
     *,
     base_url="http://fake/v1",
     reasoning_effort=None,
+    enable_lang_prompt=False,
     audio_input=False,
     audio_content_type="input_audio",
 ):
@@ -139,6 +140,7 @@ def _make_handler(
                 stream=stream,
                 disable_thinking=True,
                 reasoning_effort=reasoning_effort,
+                enable_lang_prompt=enable_lang_prompt,
                 compact_history=False,
                 audio_input=audio_input,
                 audio_content_type=audio_content_type,
@@ -204,6 +206,7 @@ def _drive(
     chat=None,
     response=None,
     instructions="Du bist ein Roboter.",
+    language_code="de",
 ):
     chat = chat or Chat(10)
     if user:
@@ -215,7 +218,7 @@ def _drive(
         session.tool_choice = tool_choice
     rc = RuntimeConfig(chat=chat, session=session)
     req = GenerateResponseRequest(
-        runtime_config=rc, response=response, language_code="de", turn_id="turn_1", turn_revision=0
+        runtime_config=rc, response=response, language_code=language_code, turn_id="turn_1", turn_revision=0
     )
     text, tools_out, usage, end = "", [], None, None
     for out in drive_llm(handler, req):
@@ -1398,9 +1401,6 @@ def test_out_of_band_does_not_commit_to_default_conversation():
     assert not any(getattr(i, "role", None) == "assistant" for i in chat.buffer)
 
 
-# ── Standalone runner (no pytest required) ────────────────────────────────────
-
-
 def test_chat_backend_keeps_injected_context_with_session_instructions():
     handler = _make_handler(stream=False)
     chat = Chat(10)
@@ -1416,15 +1416,20 @@ def test_chat_backend_keeps_injected_context_with_session_instructions():
         assert snapshot.content[0].text == "CURRENT CHAT SNAPSHOT"
 
 
+@pytest.mark.parametrize(
+    "enabled, code, expected", [(True, "sv-auto", "swedish"), (False, "sv-auto", None), (True, "xx-auto", None)]
+)
+def test_language_instruction_in_sent_system_prompt(enabled, code, expected):
+    handler = _make_handler(stream=False, enable_lang_prompt=enabled)
+    _drive(handler, language_code=code, user="Hej, hur mar du?", instructions="You are a robot.")
+    messages = handler.client.chat.completions.last_kwargs["messages"]
+    prefix = "Please reply to my message in "
+    instructions = [m["content"] for m in messages if m["role"] == "system" and isinstance(m["content"], str)]
+    if expected:
+        assert any(f"{prefix}{expected}." in content for content in instructions)
+    else:
+        assert all(prefix not in content for content in instructions)
+
+
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f"PASS  {t.__name__}")
-        except Exception as e:  # noqa: BLE001
-            failed += 1
-            print(f"FAIL  {t.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
-    raise SystemExit(1 if failed else 0)
+    raise SystemExit(pytest.main([__file__]))

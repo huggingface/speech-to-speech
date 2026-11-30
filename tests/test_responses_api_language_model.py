@@ -4,7 +4,7 @@ from queue import Queue
 from threading import BoundedSemaphore, Event, Lock, Thread
 from time import sleep
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import httpx2
 import numpy as np
@@ -25,10 +25,10 @@ from openai.types.responses import (
     ResponseFunctionToolCall,
     ResponseOutputItemDoneEvent,
     ResponseOutputMessage,
-    ResponseReasoningItem,
     ResponseTextDeltaEvent,
 )
 from openai.types.responses.response_output_text import ResponseOutputText
+from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_openai_compatible_language_model
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
@@ -79,6 +79,17 @@ def _make_output_item_done_event(role="assistant", content="Hello.", item_type="
     return evt
 
 
+class _LateStream:
+    def __init__(self, closed):
+        self.closed = closed
+
+    def __iter__(self):
+        return iter(())
+
+    def close(self):
+        self.closed.set()
+
+
 def _make_stream(events):
     stream = MagicMock(spec=Stream)
     stream.__iter__.return_value = iter(events)
@@ -104,6 +115,16 @@ def _make_response(output, usage=None):
     resp.usage = usage
     resp.output = output
     return resp
+
+
+def _response_message(message_id, text):
+    return ResponseOutputMessage(
+        id=message_id,
+        type="message",
+        role="assistant",
+        status="completed",
+        content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -168,6 +189,11 @@ def test_reasoning_tool_continuation_replays_original_provider_items(stream):
     continuation = list(drive_llm(handler, request))
     assert next(output for output in continuation if isinstance(output, EndOfResponse)).error is None
     assert [item.model_dump(exclude_unset=True, by_alias=True) for item in [reasoning, call]] == originals
+
+
+def _chat_completion(content=None, *, refusal=None, tools=None, usage=None):
+    message = SimpleNamespace(content=content, refusal=refusal, tool_calls=tools or [])
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
 
 
 def _make_runtime_config(chat_size=2, instructions="You are a helpful AI assistant."):
@@ -536,17 +562,10 @@ def test_discarded_prefetch_does_not_block_on_provider_connect():
     release_request = Event()
     response_closed = Event()
 
-    class LateStream:
-        def __iter__(self):
-            return iter(())
-
-        def close(self):
-            response_closed.set()
-
     def create(**kwargs):
         request_started.set()
         release_request.wait(timeout=2.0)
-        return LateStream()
+        return _LateStream(response_closed)
 
     cancel_scope = CancelScope()
     handler = _make_handler(stream=True, cancel_scope=cancel_scope, blocking_provider=True)
@@ -574,17 +593,10 @@ def test_claimed_prefetch_cancel_does_not_block_on_provider_connect():
     release_request = Event()
     response_closed = Event()
 
-    class LateStream:
-        def __iter__(self):
-            return iter(())
-
-        def close(self):
-            response_closed.set()
-
     def create(**kwargs):
         request_started.set()
         release_request.wait(timeout=2.0)
-        return LateStream()
+        return _LateStream(response_closed)
 
     cancel_scope = CancelScope()
     handler = _make_handler(stream=True, cancel_scope=cancel_scope, blocking_provider=True)
@@ -649,19 +661,12 @@ def test_repeated_prefetch_invalidation_bounds_provider_connect_workers():
     response_closed = Event()
     create_calls = 0
 
-    class LateStream:
-        def __iter__(self):
-            return iter(())
-
-        def close(self):
-            response_closed.set()
-
     def create(**kwargs):
         nonlocal create_calls
         create_calls += 1
         request_started.set()
         release_request.wait(timeout=2.0)
-        return LateStream()
+        return _LateStream(response_closed)
 
     handler = _make_handler(stream=True, cancel_scope=CancelScope())
     handler.client = SimpleNamespace(responses=SimpleNamespace(create=create))
@@ -741,7 +746,7 @@ def test_prefetch_uses_one_worker_and_one_bounded_queue(monkeypatch):
         return start_worker(target, name=name)
 
     monkeypatch.setattr(handler, "_start_prefetch_worker", track_worker)
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: _make_stream([])))
+    _capture_create(handler, [])
     request = _make_request()
     request.prefetch_transaction = ResponsePrefetchTransaction()
 
@@ -802,11 +807,7 @@ def test_process_streams_text_from_response_events():
         _make_output_item_done_event(content="Hello. How are you?"),
     ]
 
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(
-            create=lambda **kwargs: _make_stream(streamed_events),
-        )
-    )
+    _capture_create(handler, streamed_events)
 
     config = _make_request("Hi").runtime_config
     from openai.types.realtime import RealtimeSessionCreateRequest
@@ -927,19 +928,14 @@ def test_text_only_streams_raw_deltas_without_sentence_trimming():
     delta verbatim — no sent_tokenize (newlines / markdown survive) and no
     remove_unspeechable (emoji / symbols survive)."""
     handler = _make_handler(stream=True)
-    captured = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return _make_stream(
-            [
-                _make_text_delta_event("# Title 🎉\n"),
-                _make_text_delta_event("- one\n- two 😀\n"),
-                _make_output_item_done_event(content="# Title 🎉\n- one\n- two 😀\n"),
-            ]
-        )
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
+    captured = _capture_create(
+        handler,
+        [
+            _make_text_delta_event("# Title 🎉\n"),
+            _make_text_delta_event("- one\n- two 😀\n"),
+            _make_output_item_done_event(content="# Title 🎉\n- one\n- two 😀\n"),
+        ],
+    )
 
     cfg = _make_runtime_config()
     cfg.chat.add_item(make_user_message("Hi"))
@@ -960,13 +956,7 @@ def test_text_only_streams_raw_deltas_without_sentence_trimming():
 
 def test_audio_response_sentence_batches_streaming_call():
     handler = _make_handler(stream=True)
-    captured = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return _make_stream([_make_text_delta_event("Hi."), _make_output_item_done_event(content="Hi.")])
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
+    captured = _capture_create(handler, [_make_text_delta_event("Hi."), _make_output_item_done_event(content="Hi.")])
 
     # response=None defaults to audio, so streaming is preserved.
     list(handler.process(_make_request("Hi")))
@@ -983,11 +973,7 @@ def test_process_flushes_tool_lead_in_before_function_call_with_sentence_batchin
         _make_function_call_done_event(name="camera"),
     ]
 
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(
-            create=lambda **kwargs: _make_stream(streamed_events),
-        )
-    )
+    _capture_create(handler, streamed_events)
 
     request = _make_request("What do you see?")
     outputs = list(handler.process(request))
@@ -1009,11 +995,7 @@ def test_markdown_cleanup_does_not_modify_responses_api_tool_arguments():
         _make_text_delta_event("**Let me check.**"),
         _make_function_call_done_event(name="search_docs", arguments=json.dumps(arguments)),
     ]
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(
-            create=lambda **kwargs: _make_stream(streamed_events),
-        )
-    )
+    _capture_create(handler, streamed_events)
 
     request = _make_request("Find it")
     request.runtime_config.session.tools = [
@@ -1040,11 +1022,7 @@ def test_process_preserves_streamed_text_after_function_call_order():
         _make_text_delta_event("This may take a second."),
     ]
 
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(
-            create=lambda **kwargs: _make_stream(streamed_events),
-        )
-    )
+    _capture_create(handler, streamed_events)
 
     outputs = list(handler.process(_make_request("What do you see?")))
 
@@ -1065,18 +1043,13 @@ def test_audio_streaming_preserves_provider_whitespace_across_chunks():
     handler = _make_handler(stream=True)
     handler.stream_batch_sentences = 3
 
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(
-            create=lambda **kwargs: _make_stream(
-                [
-                    _make_text_delta_event("Mock brain is working. I heard you say: What is "),
-                    _make_text_delta_event("the weather today?"),
-                    _make_output_item_done_event(
-                        content="Mock brain is working. I heard you say: What is the weather today?"
-                    ),
-                ]
-            )
-        )
+    _capture_create(
+        handler,
+        [
+            _make_text_delta_event("Mock brain is working. I heard you say: What is "),
+            _make_text_delta_event("the weather today?"),
+            _make_output_item_done_event(content="Mock brain is working. I heard you say: What is the weather today?"),
+        ],
     )
 
     outputs = [o.text for o in handler.process(_make_request("Ask about weather")) if isinstance(o, LLMResponseChunk)]
@@ -1092,26 +1065,14 @@ def test_process_preserves_nonstreaming_text_tool_text_order():
 
     api_response = _make_response(
         output=[
-            ResponseOutputMessage(
-                id="msg_1",
-                type="message",
-                role="assistant",
-                status="completed",
-                content=[ResponseOutputText(type="output_text", text="Let me check.", annotations=[])],
-            ),
+            _response_message("msg_1", "Let me check."),
             ResponseFunctionToolCall(
                 type="function_call",
                 call_id="call_original",
                 name="camera",
                 arguments="{}",
             ),
-            ResponseOutputMessage(
-                id="msg_2",
-                type="message",
-                role="assistant",
-                status="completed",
-                content=[ResponseOutputText(type="output_text", text="This may take a second.", annotations=[])],
-            ),
+            _response_message("msg_2", "This may take a second."),
         ],
     )
 
@@ -1191,7 +1152,7 @@ def test_cancelled_stream_emits_provider_usage_and_rolls_back_history():
             Usage(input_tokens=11, output_tokens=7),
         ]
     )
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: _make_stream([])))
+    _capture_create(handler, [])
     request = _make_request("Use a tool")
     generation = handler.process(request)
 
@@ -1214,15 +1175,7 @@ def test_cancelled_nonstreaming_response_emits_provider_usage():
     def fake_create(**kwargs):
         scope.cancel()
         return _make_response(
-            [
-                ResponseOutputMessage(
-                    id="msg_1",
-                    type="message",
-                    role="assistant",
-                    status="completed",
-                    content=[ResponseOutputText(type="output_text", text="unseen", annotations=[])],
-                )
-            ],
+            [_response_message("msg_1", "unseen")],
             usage=SimpleNamespace(input_tokens=11, output_tokens=7),
         )
 
@@ -1241,9 +1194,7 @@ def test_cancelled_nonstreaming_response_emits_provider_usage():
 def test_cancelled_text_tool_turn_rolls_back_ordered_call():
     scope = CancelScope()
     handler = _make_handler(cancel_scope=scope)
-    handler.client = SimpleNamespace(
-        responses=SimpleNamespace(create=lambda **kwargs: _make_stream([_make_function_call_done_event()]))
-    )
+    _capture_create(handler, [_make_function_call_done_event()])
     request = _make_request("Use a tool")
     generation = drive_llm(handler, request)
 
@@ -1373,67 +1324,25 @@ def test_responses_api_timing_logs_only_text_chunks():
     assert not handler.should_log_timing(EndOfResponse())
 
 
-def test_setup_uses_dummy_api_key_for_custom_base_url(monkeypatch):
-    captured = {}
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-    class FakeOpenAI:
-        def __init__(self, *, api_key, base_url, http_client):
-            captured["api_key"] = api_key
-            captured["base_url"] = base_url
-
-    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
+@pytest.mark.parametrize(
+    "base_url,env_key,expected_key",
+    [
+        ("http://127.0.0.1:8080/v1", None, "none"),
+        ("http://127.0.0.1:8080/v1", "secret-from-environment", None),
+        ("https://provider.example/v1", None, None),
+    ],
+)
+def test_setup_api_key_for_custom_url(monkeypatch, base_url, env_key, expected_key):
+    if env_key is None:
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("OPENAI_API_KEY", env_key)
+    client = MagicMock()
+    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", client)
     monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
-
     handler = object.__new__(ResponsesApiModelHandler)
-    handler.setup(base_url="http://127.0.0.1:8080/v1", api_key=None, compact_history=False)
-
-    assert captured == {
-        "api_key": "none",
-        "base_url": "http://127.0.0.1:8080/v1",
-    }
-
-
-def test_setup_preserves_environment_api_key_for_custom_base_url(monkeypatch):
-    captured = {}
-    monkeypatch.setenv("OPENAI_API_KEY", "secret-from-environment")
-
-    class FakeOpenAI:
-        def __init__(self, *, api_key, base_url, http_client):
-            captured["api_key"] = api_key
-            captured["base_url"] = base_url
-
-    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
-    monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
-
-    handler = object.__new__(ResponsesApiModelHandler)
-    handler.setup(base_url="http://127.0.0.1:8080/v1", api_key=None, compact_history=False)
-
-    assert captured == {
-        "api_key": None,
-        "base_url": "http://127.0.0.1:8080/v1",
-    }
-
-
-def test_setup_does_not_inject_dummy_key_for_remote_custom_url(monkeypatch):
-    captured = {}
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-    class FakeOpenAI:
-        def __init__(self, *, api_key, base_url, http_client):
-            captured["api_key"] = api_key
-            captured["base_url"] = base_url
-
-    monkeypatch.setattr(base_openai_compatible_language_model, "OpenAI", FakeOpenAI)
-    monkeypatch.setattr(ResponsesApiModelHandler, "warmup", lambda self: None)
-
-    handler = object.__new__(ResponsesApiModelHandler)
-    handler.setup(base_url="https://provider.example/v1", api_key=None, compact_history=False)
-
-    assert captured == {
-        "api_key": None,
-        "base_url": "https://provider.example/v1",
-    }
+    handler.setup(base_url=base_url, api_key=None, compact_history=False)
+    client.assert_called_once_with(api_key=expected_key, base_url=base_url, http_client=ANY)
 
 
 def test_process_read_timeout_speaks_fallback_and_preserves_failure():
@@ -1481,7 +1390,8 @@ def test_read_timeout_after_partial_text_fails_without_apology_or_history_commit
     assert [item.type for item in request.runtime_config.chat.buffer] == ["message"]
 
 
-def test_read_timeout_after_tool_call_fails_and_rolls_back_call():
+@pytest.mark.parametrize("out_of_band", [False, True], ids=["default", "out_of_band"])
+def test_read_timeout_after_tool_call_fails_and_rolls_back_call(out_of_band):
     handler = _make_handler()
 
     class ToolThenTimeoutStream:
@@ -1493,7 +1403,9 @@ def test_read_timeout_after_tool_call_fails_and_rolls_back_call():
             pass
 
     handler.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: ToolThenTimeoutStream()))
-    request = _make_request("Use a tool")
+    request = (
+        _make_oob_request([make_user_message("OOB tool request")])[0] if out_of_band else _make_request("Use a tool")
+    )
 
     outputs = list(handler.process(request))
 
@@ -1564,65 +1476,19 @@ def test_empty_context_fails_with_clear_message_without_calling_provider():
     assert "input" in eors[0].error
 
 
-def test_disable_thinking_passes_extra_body():
-    handler = _make_handler(disable_thinking=True, reasoning_effort=None)
-    captured = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return _make_stream(
-            [
-                _make_text_delta_event("Ok"),
-                _make_output_item_done_event(content="Ok"),
-            ]
-        )
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
-
+@pytest.mark.parametrize(
+    "disable_thinking,effort,expected_extra",
+    [(True, None, {"chat_template_kwargs": {"enable_thinking": False}}), (False, "none", None), (False, None, None)],
+)
+def test_reasoning_request_options(disable_thinking, effort, expected_extra):
+    handler = _make_handler(disable_thinking=disable_thinking, reasoning_effort=effort)
+    captured = _capture_create(handler, [_make_text_delta_event("Ok"), _make_output_item_done_event(content="Ok")])
     list(handler.process(_make_request("Hi")))
-
-    assert captured["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
-
-
-def test_no_disable_thinking_omits_extra_body():
-    handler = _make_handler(disable_thinking=False)
-    captured = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return _make_stream(
-            [
-                _make_text_delta_event("Ok"),
-                _make_output_item_done_event(content="Ok"),
-            ]
-        )
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
-
-    list(handler.process(_make_request("Hi")))
-
-    assert captured.get("extra_body") is None
-    assert captured["reasoning"] == {"effort": "none"}
-
-
-def test_responses_reasoning_omitted_when_unset():
-    handler = _make_handler(reasoning_effort=None)
-    captured = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return _make_stream(
-            [
-                _make_text_delta_event("Ok"),
-                _make_output_item_done_event(content="Ok"),
-            ]
-        )
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
-
-    list(handler.process(_make_request("Hi")))
-
-    assert "reasoning" not in captured
+    assert captured.get("extra_body") == expected_extra
+    if effort is None:
+        assert "reasoning" not in captured
+    else:
+        assert captured["reasoning"] == {"effort": effort}
 
 
 def test_responses_extra_body_uses_provider_fallback_only_without_reasoning_effort():
@@ -1640,15 +1506,7 @@ def test_second_turn_flattens_assistant_history_for_responses():
     cfg = _make_runtime_config(chat_size=2)
 
     first_response = _make_response(
-        output=[
-            ResponseOutputMessage(
-                id="msg_1",
-                type="message",
-                role="assistant",
-                status="completed",
-                content=[ResponseOutputText(type="output_text", text="Hello.", annotations=[])],
-            )
-        ],
+        output=[_response_message("msg_1", "Hello.")],
     )
     second_response = _make_response(output=[])
     call_count = 0
@@ -1685,14 +1543,7 @@ def test_audio_request_uses_chat_completions_input_audio_payload():
 
     def fake_create(**kwargs):
         captured.update(kwargs)
-        return SimpleNamespace(
-            choices=[
-                SimpleNamespace(
-                    message=SimpleNamespace(content="Yes, I heard you.", refusal=None, tool_calls=[]),
-                )
-            ],
-            usage=SimpleNamespace(prompt_tokens=12, completion_tokens=5),
-        )
+        return _chat_completion("Yes, I heard you.", usage=SimpleNamespace(prompt_tokens=12, completion_tokens=5))
 
     handler.client = SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)),
@@ -1722,22 +1573,8 @@ def test_audio_second_turn_retains_recent_audio_then_compacts_older_turn():
     captured_calls = []
     responses = iter(
         [
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content="First answer.", refusal=None, tool_calls=[]),
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content="Second answer.", refusal=None, tool_calls=[]),
-                    )
-                ],
-                usage=None,
-            ),
+            _chat_completion("First answer."),
+            _chat_completion("Second answer."),
         ]
     )
 
@@ -1771,22 +1608,8 @@ def test_audio_nonstreaming_tool_call_uses_chat_protocol_and_survives_next_turn(
     )
     responses = iter(
         [
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content=None, refusal=None, tool_calls=[first_tool]),
-                    )
-                ],
-                usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3),
-            ),
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        message=SimpleNamespace(content="It is sunny.", refusal=None, tool_calls=[]),
-                    )
-                ],
-                usage=None,
-            ),
+            _chat_completion(tools=[first_tool], usage=SimpleNamespace(prompt_tokens=7, completion_tokens=3)),
+            _chat_completion("It is sunny."),
         ]
     )
 
@@ -1899,20 +1722,7 @@ def test_audio_nonstreaming_refusal_is_emitted_and_stored():
     handler = _make_handler(stream=False)
     handler.client = SimpleNamespace(
         chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=lambda **kwargs: SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            message=SimpleNamespace(
-                                content=None,
-                                refusal="I cannot help with that.",
-                                tool_calls=[],
-                            )
-                        )
-                    ],
-                    usage=None,
-                )
-            )
+            completions=SimpleNamespace(create=lambda **kwargs: _chat_completion(refusal="I cannot help with that."))
         )
     )
     cfg = _make_runtime_config(chat_size=5)
@@ -2046,30 +1856,6 @@ def test_empty_response_overrides_disable_session_instructions_and_tools():
     assert "SESSION INSTRUCTIONS" not in str(captured["input"])
 
 
-def test_out_of_band_timeout_after_tool_call_fails_without_apology():
-    handler = _make_handler()
-
-    class ToolThenTimeoutStream:
-        def __iter__(self):
-            yield _make_function_call_done_event()
-            raise httpx2.ReadTimeout("timed out")
-
-        def close(self):
-            pass
-
-    handler.client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: ToolThenTimeoutStream()))
-    request, cfg = _make_oob_request([make_user_message("OOB tool request")])
-
-    outputs = list(handler.process(request))
-
-    assert isinstance(outputs[0], LLMResponseChunk)
-    assert outputs[0].tools
-    assert not any(isinstance(output, LLMResponseChunk) and "slow today" in output.text for output in outputs)
-    end = next(output for output in outputs if isinstance(output, EndOfResponse))
-    assert end.error is not None and "timed out" in end.error
-    assert [item.type for item in cfg.chat.buffer] == ["message"]
-
-
 def test_out_of_band_input_builds_fresh_context():
     handler = _make_handler()
     req, _cfg = _make_oob_request([make_user_message("OOB question")])
@@ -2142,17 +1928,7 @@ def test_response_history_precedes_speech_that_arrived_during_generation():
 
     def create(**kwargs):
         chat.add_item(make_user_message("B"))
-        return _make_response(
-            [
-                ResponseOutputMessage(
-                    id="msg_a",
-                    type="message",
-                    role="assistant",
-                    status="completed",
-                    content=[ResponseOutputText(type="output_text", text="answer A", annotations=[])],
-                )
-            ]
-        )
+        return _make_response([_response_message("msg_a", "answer A")])
 
     handler.client = SimpleNamespace(responses=SimpleNamespace(create=create))
 
