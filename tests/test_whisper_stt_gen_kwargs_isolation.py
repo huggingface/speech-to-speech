@@ -98,3 +98,37 @@ def test_auto_language_is_not_written_into_gen_kwargs(stub_transformers: None, l
     assert handler.gen_kwargs == {}
     assert handler.start_language == "auto"
     assert handler.last_language is None
+
+
+def test_english_only_whisper_warms_up_and_transcribes_a_matching_session_hint(stub_transformers, monkeypatch, caplog):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from openai.types.realtime import RealtimeSessionCreateRequest
+
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+    from speech_to_speech.pipeline.messages import VADAudio
+
+    monkeypatch.setattr(_FakeModel, "generation_config", SimpleNamespace(is_multilingual=False), raising=False)
+    calls = []
+
+    def generate(self, features, **kwargs):
+        assert "language" not in kwargs and "task" not in kwargs
+        calls.append(kwargs)
+        return torch.zeros((1, 4), dtype=torch.long)
+
+    monkeypatch.setattr(_FakeModel, "generate", generate)
+    handler = _make_handler(language="en", gen_kwargs={"task": "transcribe", "max_new_tokens": 10})
+    handler.prepare_model_inputs = lambda audio: audio
+    handler.processor = SimpleNamespace(batch_decode=lambda *args, **kwargs: ["Hello"])
+    config = RuntimeConfig(
+        session=RealtimeSessionCreateRequest(
+            type="realtime",
+            audio={"input": {"transcription": {"language": "en"}}},
+        )
+    )
+    audio = VADAudio(audio=np.zeros(16000), turn_id="t", turn_revision=0, runtime_config=config)
+    (result,) = handler.process(audio)
+    assert (result.text, result.language_code) == ("Hello", "en")
+    assert "unsupported language" not in caplog.text
+    assert calls == [{"max_new_tokens": 10}] * 3  # Two warmup steps and the client request.
