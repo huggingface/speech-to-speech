@@ -66,18 +66,8 @@ class ParaformerSTTHandler(BaseSTTHandler):
         console.print(f"[yellow]USER: {pred_text}")
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
             return
 
         self._record_final_stt(vad_audio, perf_counter() - started_at_s)
-        yield Transcription(
-            text=pred_text,
-            language_code=self.language,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, pred_text, self.language)
