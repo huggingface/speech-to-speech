@@ -42,14 +42,14 @@ def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest
     monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
 
     def slow_resample(chunk, *, orig_sr, target_sr):
-        clock[0] = 100.40
+        clock[0] += 0.28
         return np.asarray(chunk, dtype=np.float32)
 
     # Avoid importing real librosa/numba in unit tests.
     monkeypatch.setattr(facebookmms_handler, "librosa", SimpleNamespace(resample=slow_resample))
 
     def generate(_text: str) -> torch.Tensor:
-        clock[0] = 100.12
+        clock[0] += provider_delay
         return _waveform()
 
     handler = _handler(waveform=_waveform())
@@ -57,77 +57,12 @@ def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest
     store = handler.turn_latency_store = TurnLatencyStore()
     tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)
 
-    outputs = list(
-        handler.process(
-            TTSInput(
-                text="hello",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=99.0,
-            )
-        )
-    )
-
-    assert outputs
-    assert tracker.tts_ttfa_s == pytest.approx(0.12)
-    assert tracker.e2e_s == pytest.approx(1.40)
-
-
-def test_preserves_first_audio_across_later_segments(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [50.0]
-    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
-    monkeypatch.setattr(
-        facebookmms_handler,
-        "librosa",
-        SimpleNamespace(resample=lambda chunk, *, orig_sr, target_sr: np.asarray(chunk, dtype=np.float32)),
-    )
-
-    def first_generate(_text: str) -> torch.Tensor:
-        clock[0] = 50.08
-        return _waveform()
-
-    handler = _handler()
-    handler.generate_audio = first_generate  # type: ignore[method-assign]
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)
-
-    list(
-        handler.process(
-            TTSInput(
-                text="one",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=49.5,
-            )
-        )
-    )
-    assert tracker.tts_ttfa_s == pytest.approx(0.08)
-    first_e2e = tracker.e2e_s
-    assert first_e2e is not None
-
-    clock[0] = 80.0
-
-    def later_generate(_text: str) -> torch.Tensor:
-        clock[0] = 80.50
-        return _waveform()
-
-    handler.generate_audio = later_generate  # type: ignore[method-assign]
-    list(
-        handler.process(
-            TTSInput(
-                text="two",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=49.5,
-            )
-        )
-    )
-
-    assert tracker.tts_ttfa_s == pytest.approx(0.08)
-    assert tracker.e2e_s == pytest.approx(first_e2e)
+    for text, provider_delay in [("hello", 0.12), ("later", 0.50)]:
+        item = TTSInput(text=text, response_key="resp-1", turn_id="turn_1", turn_revision=0, speech_stopped_at_s=99)
+        assert list(handler.process(item))
+        assert tracker.tts_ttfa_s == pytest.approx(0.12)
+        assert tracker.e2e_s == pytest.approx(1.40)
+        clock[0] += 30
 
 
 def test_language_reload_is_excluded_from_ttfa(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,7 +133,7 @@ def test_ttfa_waits_for_waveform_readiness_before_cpu_copy(
 
     def synchronize() -> None:
         synchronized_devices.append(device)
-        clock[0] = 100.40
+        clock[0] += 0.28
         if cancel_during_wait:
             scope.cancel()
 
@@ -234,7 +169,7 @@ def test_ttfa_waits_for_waveform_readiness_before_cpu_copy(
     tracker = store.get_or_create_response("resp-ready")
 
     def generate(_text):
-        clock[0] = 100.12
+        clock[0] += 0.12
         return DeferredWaveform()
 
     handler.generate_audio = generate  # type: ignore[method-assign]

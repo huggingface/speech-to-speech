@@ -1,7 +1,7 @@
 import io
 import logging
 import sys
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -107,11 +107,7 @@ def test_process_yields_partial_tagged_tuple(monkeypatch):
     handler.enable_live_transcription = True
     handler.processing_final = False
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._show_progressive_transcription = lambda audio: "partial text"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 
@@ -157,11 +153,7 @@ def test_process_yields_final_transcript(monkeypatch):
     handler.last_language = "en"
     handler.start_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "I am here."
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -186,11 +178,7 @@ def test_configured_language_does_not_relabel_decoded_text(monkeypatch, backend,
     handler.last_language = "es"
     handler._detect_language_from_text = lambda text: detected_language
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     text = "This is a complete English sentence."
     if backend == "nano_parakeet":
 
@@ -235,11 +223,7 @@ def test_mlx_live_final_detects_combined_text_without_using_configured_language(
     handler.streaming_handler = SimpleNamespace(fixed_sentences=["This is"], fixed_end_time=0.5, reset=lambda: None)
     handler._detect_language_from_text = lambda text: "en"
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
 
     def decode_chunk(audio, verbose=False):
         calls.append((len(audio), verbose))
@@ -273,11 +257,7 @@ def test_session_auto_reset_does_not_report_setup_language(
     handler.start_language = "fr"
     handler.last_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio: "This is a complete English sentence."
     handler._process_mlx_final = lambda audio: "This is a complete English sentence."
     handler._detect_language_from_text = lambda text: detected_language
@@ -308,11 +288,7 @@ def test_session_auto_reset_keeps_transcript_when_language_detection_fails(monke
     handler.start_language = "fr"
     handler.last_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio: "This is a complete English sentence."
 
     def failed_detection(text):
@@ -359,11 +335,7 @@ def test_final_transcription_resets_live_streaming_state(monkeypatch):
     reset_calls = []
     handler.streaming_handler = SimpleNamespace(reset=lambda: reset_calls.append(True))
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "I am here."
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -384,11 +356,7 @@ def test_turn_change_resets_live_streaming_state_before_progressive(monkeypatch)
     reset_calls = []
     handler.streaming_handler = SimpleNamespace(reset=lambda: reset_calls.append(True))
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._show_progressive_transcription = lambda audio: "new partial"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 
@@ -423,11 +391,7 @@ def test_mlx_final_ignores_fixed_text_that_exceeds_current_audio(monkeypatch):
         reset=lambda: None,
     )
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_mlx = lambda audio_input: "new short turn"
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -469,11 +433,7 @@ def test_final_transcription_prevents_stale_fixed_window_on_next_progressive(mon
     handler.streaming_handler.fixed_end_time = 10.0
     handler.streaming_handler.last_transcribed_length = 20 * 16000
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "previous final"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 

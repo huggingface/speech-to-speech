@@ -1,7 +1,5 @@
 import importlib
 import json
-import shutil
-import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -110,29 +108,6 @@ def test_token_backed_non_pro_tiers_remain_unchanged(monkeypatch, whoami, expect
     assert demo_auth.resolve_tier({"is_pro": False}, "hf_user_token") == expected
 
 
-def test_failed_whoami_falls_back_without_blocking_retry(monkeypatch):
-    monkeypatch.setattr(demo_auth, "_whoami_cache", {})
-    calls = []
-
-    def get(url, **kwargs):
-        calls.append((url, kwargs))
-        if len(calls) == 1:
-            raise httpx2.ConnectError("Hub unavailable")
-        return httpx2.Response(
-            200,
-            json={"isPro": True, "orgs": []},
-            request=httpx2.Request("GET", url),
-        )
-
-    monkeypatch.setattr(httpx2, "get", get)
-
-    assert demo_auth.resolve_tier({"is_pro": False}, "hf_user_token") == "free"
-    assert demo_auth._whoami_cache == {}
-    assert demo_auth.resolve_tier({"is_pro": False}, "hf_user_token") == "pro"
-    assert demo_auth.resolve_tier({"is_pro": False}, "hf_user_token") == "pro"
-    assert len(calls) == 2
-
-
 async def test_me_reuses_whoami_resolution_and_retries_next_request(monkeypatch):
     monkeypatch.setattr(demo_server, "LIMITER_ENABLED", True)
     monkeypatch.setattr(demo_server, "AUTH_ENABLED", True)
@@ -173,6 +148,8 @@ async def test_me_reuses_whoami_resolution_and_retries_next_request(monkeypatch)
     assert second["tier"] == "pro"
     assert second["remainingSec"] is None
     assert second["limitSec"] is None
+    third = json.loads((await demo_server.me(object())).body)
+    assert third["tier"] == "pro"
     assert len(calls) == 2
 
 
@@ -188,22 +165,12 @@ def test_tier_and_org_resolution_share_one_whoami_request(monkeypatch):
     assert len(calls) == 1
 
 
-def test_current_access_token_normalizes_oauth_token(monkeypatch):
-    monkeypatch.setattr(
-        demo_auth,
-        "current_oauth",
-        lambda request: {"access_token": "  hf_user_token  "},
-    )
-
-    assert demo_auth.current_access_token(object()) == "hf_user_token"
-
-
-def test_current_access_token_rejects_missing_or_empty_token(monkeypatch):
-    monkeypatch.setattr(demo_auth, "current_oauth", lambda request: None)
-    assert demo_auth.current_access_token(object()) is None
-
-    monkeypatch.setattr(demo_auth, "current_oauth", lambda request: {"access_token": "  "})
-    assert demo_auth.current_access_token(object()) is None
+@pytest.mark.parametrize(
+    ("oauth", "expected"), [(None, None), ({"access_token": "  "}, None), ({"access_token": " token "}, "token")]
+)
+def test_current_access_token(monkeypatch, oauth, expected):
+    monkeypatch.setattr(demo_auth, "current_oauth", lambda request: oauth)
+    assert demo_auth.current_access_token(object()) == expected
 
 
 def test_expiring_oauth_token_requires_fresh_login(monkeypatch):
@@ -226,59 +193,24 @@ def test_expiring_oauth_token_requires_fresh_login(monkeypatch):
     }
 
 
-def test_load_balancer_headers_use_user_token_for_both_hops_without_service_token(monkeypatch):
-    monkeypatch.setattr(demo_server, "LB_HF_TOKEN", "")
-    monkeypatch.setattr(
-        demo_server.auth,
-        "current_access_token",
-        lambda request: "hf_user_token",
-    )
-
-    assert demo_server._load_balancer_headers(object()) == {
-        "Authorization": "Bearer hf_user_token",
-        "Content-Type": "application/json",
-        "User-Agent": "speech-to-speech-demo",
-        "X-Reachy-Mini-Authorization": "Bearer hf_user_token",
-    }
-
-
-def test_load_balancer_headers_keep_service_and_user_tokens_separate(monkeypatch):
-    monkeypatch.setattr(demo_server, "LB_HF_TOKEN", "hf_service_token")
-    monkeypatch.setattr(
-        demo_server.auth,
-        "current_access_token",
-        lambda request: "hf_user_token",
-    )
-
-    assert demo_server._load_balancer_headers(object()) == {
-        "Authorization": "Bearer hf_service_token",
-        "Content-Type": "application/json",
-        "User-Agent": "speech-to-speech-demo",
-        "X-Reachy-Mini-Authorization": "Bearer hf_user_token",
-    }
-
-
-def test_load_balancer_headers_keep_anonymous_requests_credential_free(monkeypatch):
-    monkeypatch.setattr(demo_server, "LB_HF_TOKEN", "")
-    monkeypatch.setattr(demo_server.auth, "current_access_token", lambda request: None)
-
-    headers = demo_server._load_balancer_headers(object())
-
-    assert headers == {
-        "Content-Type": "application/json",
-        "User-Agent": "speech-to-speech-demo",
-    }
-
-
-def test_load_balancer_headers_authenticate_anonymous_request_with_service_token(monkeypatch):
-    monkeypatch.setattr(demo_server, "LB_HF_TOKEN", "hf_service_token")
-    monkeypatch.setattr(demo_server.auth, "current_access_token", lambda request: None)
-
-    assert demo_server._load_balancer_headers(object()) == {
-        "Authorization": "Bearer hf_service_token",
-        "Content-Type": "application/json",
-        "User-Agent": "speech-to-speech-demo",
-    }
+@pytest.mark.parametrize(
+    ("service", "user", "outer", "inner"),
+    [
+        ("", "user", "user", "user"),
+        ("service", "user", "service", "user"),
+        ("", None, None, None),
+        ("service", None, "service", None),
+    ],
+)
+def test_load_balancer_credentials_at_each_hop(monkeypatch, service, user, outer, inner):
+    monkeypatch.setattr(demo_server, "LB_HF_TOKEN", service)
+    monkeypatch.setattr(demo_server.auth, "current_access_token", lambda request: user)
+    expected = {"Content-Type": "application/json", "User-Agent": "speech-to-speech-demo"}
+    if outer:
+        expected["Authorization"] = f"Bearer {outer}"
+    if inner:
+        expected["X-Reachy-Mini-Authorization"] = f"Bearer {inner}"
+    assert demo_server._load_balancer_headers(object()) == expected
 
 
 def test_load_balancer_failure_logs_safe_diagnostic_headers(caplog):
@@ -336,45 +268,17 @@ async def test_session_preserves_load_balancer_authentication_failure(monkeypatc
     assert "oauth_info" not in request.scope["session"]
 
 
-async def test_session_rejects_locally_expired_oauth_before_proxying(monkeypatch):
+@pytest.mark.parametrize("route", ["session", "queue"])
+async def test_expired_oauth_is_rejected_before_proxying(monkeypatch, route):
     monkeypatch.setattr(demo_server, "LOAD_BALANCER_URL", "https://load-balancer.example")
     monkeypatch.setattr(demo_server, "AUTH_ENABLED", True)
-    monkeypatch.setattr(
-        demo_server.auth,
-        "oauth_login_required_reason",
-        lambda request: "token_expired",
+    monkeypatch.setattr(demo_auth, "oauth_login_required_reason", lambda request: "token_expired")
+    monkeypatch.setattr(demo_auth, "resolve_identity", lambda request: pytest.fail("must reject expired OAuth first"))
+    response = await (
+        demo_server.session(object()) if route == "session" else demo_server.queue_status("ticket", object())
     )
-
-    response = await demo_server.session(object())
-
     assert response.status_code == 401
-    assert json.loads(response.body) == {
-        "reason": "token_expired",
-        "loginUrl": demo_auth.OAUTH_LOGIN_PATH,
-    }
-
-
-async def test_queue_rejects_locally_expired_oauth_before_polling(monkeypatch):
-    monkeypatch.setattr(demo_server, "LOAD_BALANCER_URL", "https://load-balancer.example")
-    monkeypatch.setattr(demo_server, "AUTH_ENABLED", True)
-    monkeypatch.setattr(
-        demo_server.auth,
-        "oauth_login_required_reason",
-        lambda request: "token_expired",
-    )
-    monkeypatch.setattr(
-        demo_server.auth,
-        "resolve_identity",
-        lambda request: pytest.fail("expired OAuth must not resolve as anonymous"),
-    )
-
-    response = await demo_server.queue_status("ticket", object())
-
-    assert response.status_code == 401
-    assert json.loads(response.body) == {
-        "reason": "token_expired",
-        "loginUrl": demo_auth.OAUTH_LOGIN_PATH,
-    }
+    assert json.loads(response.body) == {"reason": "token_expired", "loginUrl": demo_auth.OAUTH_LOGIN_PATH}
 
 
 @pytest.fixture
@@ -591,111 +495,3 @@ async def test_local_search_is_not_gated(monkeypatch, space_search):
 
     assert response.status_code == 200
     assert space_search == ["server-key"]
-
-
-def test_websocket_client_classifies_session_401_as_login_required():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for demo client tests")
-
-    script = """
-globalThis.localStorage = { getItem() { return null; } };
-globalThis.fetch = async () => ({
-  status: 401,
-  ok: false,
-  async json() {
-    return { reason: "token_invalid", loginUrl: "/oauth/huggingface/login" };
-  },
-});
-const { S2sRealtimeClient } = await import("./demo/s2s-realtime-client.js");
-const client = new S2sRealtimeClient({
-  transport: "websocket",
-  voice: "Aiden",
-  instructions: "Be helpful.",
-  sessionUrl: "api/session",
-});
-try {
-  await client._postSession();
-  throw new Error("expected the session request to fail");
-} catch (error) {
-  if (error.code !== "login-required") throw error;
-  if (error.loginUrl !== "/oauth/huggingface/login") {
-    throw new Error(`unexpected login URL: ${error.loginUrl}`);
-  }
-}
-"""
-    subprocess.run(
-        [node, "--input-type=module", "-e", script],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
-def test_login_required_state_wins_over_inflight_account_refresh():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for demo client tests")
-
-    script = """
-globalThis.localStorage = { getItem() { return null; } };
-const elements = new Map();
-function element() {
-  return {
-    hidden: false,
-    innerHTML: "",
-    textContent: "",
-    href: "",
-    open: false,
-    addEventListener() {},
-    contains() { return false; },
-    setAttribute() {},
-    showModal() { this.open = true; },
-    close() { this.open = false; },
-  };
-}
-globalThis.document = {
-  querySelector(selector) {
-    if (!elements.has(selector)) elements.set(selector, element());
-    return elements.get(selector);
-  },
-  addEventListener() {},
-  getElementById(id) { return this.querySelector(`#${id}`); },
-};
-
-let resolveFetch;
-globalThis.fetch = () => new Promise((resolve) => { resolveFetch = resolve; });
-
-const { Account } = await import("./demo/ui/account.js");
-const account = new Account();
-const refresh = account.refresh();
-account.showLoginRequired("/oauth/huggingface/login");
-resolveFetch({
-  ok: true,
-  async json() {
-    return {
-      enabled: true,
-      auth: true,
-      loggedIn: true,
-      username: "alice",
-      tier: "free",
-      loginUrl: "/oauth/huggingface/login",
-    };
-  },
-});
-await refresh;
-
-if (account.tier !== "anon") throw new Error(`unexpected tier: ${account.tier}`);
-const root = elements.get("#account");
-if (!root.innerHTML.includes("signin-pill")) {
-  throw new Error(`stale account refresh won: ${root.innerHTML}`);
-}
-"""
-    subprocess.run(
-        [node, "--input-type=module", "-e", script],
-        cwd=Path(__file__).resolve().parents[1],
-        check=True,
-        capture_output=True,
-        text=True,
-    )

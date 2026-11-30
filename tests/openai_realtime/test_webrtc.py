@@ -1472,7 +1472,7 @@ class TestWebRTCLoopback:
             )
         assert resp.status_code == 415
 
-    async def test_rejects_when_pool_full(self, server_env):
+    async def test_full_pool_rejects_calls_until_the_owner_hangs_up(self, server_env):
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         try:
             pc.createDataChannel("oai-events")
@@ -1480,53 +1480,17 @@ class TestWebRTCLoopback:
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
 
-            async with httpx2.AsyncClient() as client:
-                first = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
+            async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server_env.port}", timeout=10.0) as client:
+                offer_request = {"content": pc.localDescription.sdp, "headers": {"Content-Type": "application/sdp"}}
+                first = await client.post("/v1/realtime/calls", **offer_request)
                 assert first.status_code == 201
+                second = await client.post("/v1/realtime/calls", **offer_request)
+                assert second.status_code == 503
+                assert second.json()["error"]["type"] == "session_limit_reached"
 
-                second = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
-            assert second.status_code == 503
-            assert second.json()["error"]["type"] == "session_limit_reached"
-        finally:
-            await pc.close()
-
-    async def test_delete_location_hangs_up(self, server_env):
-        """DELETE on the Location URL advertised by the 201 releases the unit;
-        an unknown call id answers 404."""
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        try:
-            pc.createDataChannel("oai-events")
-            pc.addTrack(AudioStreamTrack())
-            offer = await pc.createOffer()
-            await pc.setLocalDescription(offer)
-
-            async with httpx2.AsyncClient() as client:
-                resp = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
-                assert resp.status_code == 201
-                location = resp.headers["location"]
-
-                missing = await client.delete(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls/no-such-call",
-                    timeout=10.0,
-                )
+                missing = await client.delete("/v1/realtime/calls/no-such-call")
                 assert missing.status_code == 404
-
-                hangup = await client.delete(f"http://127.0.0.1:{server_env.port}{location}", timeout=10.0)
+                hangup = await client.delete(first.headers["location"])
                 assert hangup.status_code == 200
         finally:
             await pc.close()

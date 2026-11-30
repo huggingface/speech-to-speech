@@ -573,29 +573,18 @@ def test_openai_tts_vllm_stream_extension_is_opt_in(monkeypatch):
     assert payload["stream_format"] == "audio"
 
 
-def test_openai_tts_preserves_session_custom_voice_id(monkeypatch):
+@pytest.mark.parametrize("scope", ["session", "response"])
+def test_openai_tts_preserves_custom_voice_id(monkeypatch, scope):
     handler = _openai_tts_handler(monkeypatch)
-    runtime_config = RuntimeConfig(
-        session=RealtimeSessionCreateRequest(
-            type="realtime",
-            audio={"output": {"voice": {"id": "voice_session"}}},
-        )
-    )
-
-    assert list(handler.process(TTSInput(text="Hello", runtime_config=runtime_config)))
-
-    assert _FakeSpeechOperation.instances[0].payload["voice"] == {"id": "voice_session"}
-
-
-def test_openai_tts_preserves_per_response_custom_voice_id(monkeypatch):
-    handler = _openai_tts_handler(monkeypatch)
-    response = RealtimeResponseCreateParams(
-        audio={"output": {"voice": {"id": "voice_response"}}},
-    )
-
-    assert list(handler.process(TTSInput(text="Hello", response=response)))
-
-    assert _FakeSpeechOperation.instances[0].payload["voice"] == {"id": "voice_response"}
+    voice = {"id": f"voice_{scope}"}
+    audio = {"output": {"voice": voice}}
+    if scope == "session":
+        config = RuntimeConfig(session=RealtimeSessionCreateRequest(type="realtime", audio=audio))
+        item = TTSInput(text="Hello", runtime_config=config)
+    else:
+        item = TTSInput(text="Hello", response=RealtimeResponseCreateParams(audio=audio))
+    assert list(handler.process(item))
+    assert _FakeSpeechOperation.instances[0].payload["voice"] == voice
 
 
 def _voice_override_handler(monkeypatch, voice_override: str | None) -> OpenAICompatibleTTSHandler:
@@ -670,17 +659,36 @@ def test_openai_tts_invalid_custom_voice_emits_failure(monkeypatch):
     assert failure.response_key == "response-1"
 
 
-def test_openai_tts_standard_request_yields_audio_before_response_eof(monkeypatch):
+def _wav_payload(samples, *, unknown_length):
+    encoded = io.BytesIO()
+    wavfile.write(encoded, 24000, np.arange(samples, dtype=np.int16))
+    data = bytearray(encoded.getvalue())
+    if unknown_length:
+        data[4:8] = data[40:44] = bytes([255]) * 4
+    return bytes(data)
+
+
+@pytest.mark.parametrize("response_format", ["pcm", "wav"])
+def test_openai_tts_yields_audio_before_response_eof(monkeypatch, response_format):
     release_response = Event()
     response_finished = Event()
     received_payload: dict[str, object] = {}
-    encoded = np.arange(2400, dtype="<i2").tobytes()
+    setup = {"sample_rate": 24000, "blocksize": 512}
+    if response_format == "wav":
+        setup["response_format"] = "wav"
+        data = _wav_payload(4800, unknown_length=True)
+        boundary = 44 + 2400 * 2
+        first, rest = data[:boundary], data[boundary:]
+    else:
+        first, rest = np.arange(2400, dtype="<i2").tobytes(), b""
 
     class GatedAudioStream(tts_module.httpx2.AsyncByteStream):
         async def __aiter__(self):
-            yield encoded
+            yield first
             while not release_response.is_set():
                 await asyncio.sleep(0.01)
+            if rest:
+                yield rest
             response_finished.set()
 
         async def aclose(self) -> None:
@@ -690,7 +698,7 @@ def test_openai_tts_standard_request_yields_audio_before_response_eof(monkeypatc
         received_payload.update(json.loads(request.content))
         return tts_module.httpx2.Response(
             200,
-            headers={"Content-Type": "audio/pcm"},
+            headers={"Content-Type": f"audio/{response_format}"},
             stream=GatedAudioStream(),
             request=request,
         )
@@ -704,7 +712,7 @@ def test_openai_tts_standard_request_yields_audio_before_response_eof(monkeypatc
         queue_in=Queue(),
         queue_out=Queue(),
         setup_args=(Event(),),
-        setup_kwargs={"sample_rate": 24000, "blocksize": 512},
+        setup_kwargs=setup,
     )
 
     generation = handler.process(TTSInput(text="Hello"))
@@ -719,13 +727,15 @@ def test_openai_tts_standard_request_yields_audio_before_response_eof(monkeypatc
     assert remaining_audio
     assert finished_before_first_audio is False
     assert response_finished.is_set()
-    assert received_payload == {
+    expected_payload = {
         "model": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
         "input": "Hello",
         "voice": "aiden",
-        "response_format": "pcm",
-        "stream_format": "audio",
+        "response_format": response_format,
     }
+    if response_format == "pcm":
+        expected_payload["stream_format"] = "audio"
+    assert received_payload == expected_payload
 
 
 def test_openai_tts_http_failure_before_audio_does_not_commit(monkeypatch):
@@ -948,93 +958,19 @@ def test_openai_tts_empty_success_response_emits_failure(monkeypatch):
     assert failure.response_key == "response-1"
 
 
-def test_openai_tts_decodes_wav_stream(monkeypatch):
+@pytest.mark.parametrize("unknown_length", [False, True])
+def test_openai_tts_decodes_wav_stream(monkeypatch, unknown_length):
     handler = _openai_tts_handler(monkeypatch)
     handler.response_format = "wav"
     handler.stream = False
-    encoded = io.BytesIO()
-    wavfile.write(encoded, 24000, np.arange(2400, dtype=np.int16))
-    _FakeSpeechOperation.response_bytes = encoded.getvalue()
-
+    _FakeSpeechOperation.response_bytes = _wav_payload(2400, unknown_length=unknown_length)
     chunks = list(handler.process(TTSInput(text="Hello")))
-
     assert chunks
     assert all(chunk.dtype == np.int16 and chunk.ndim == 1 and 0 < chunk.size <= 512 for chunk in chunks)
     assert sum(chunk.size for chunk in chunks) == 1600
     payload = _FakeSpeechOperation.instances[0].payload
     assert payload["response_format"] == "wav"
     assert "stream" not in payload
-
-
-def test_openai_tts_wav_yields_audio_before_response_eof(monkeypatch):
-    release_response = Event()
-    response_finished = Event()
-    encoded = io.BytesIO()
-    wavfile.write(encoded, 24000, np.arange(4800, dtype=np.int16))
-    wav_bytes = bytearray(encoded.getvalue())
-    wav_bytes[4:8] = b"\xff\xff\xff\xff"
-    wav_bytes[40:44] = b"\xff\xff\xff\xff"
-    first_part_size = 44 + 2400 * 2
-
-    class GatedWavStream(tts_module.httpx2.AsyncByteStream):
-        async def __aiter__(self):
-            yield bytes(wav_bytes[:first_part_size])
-            while not release_response.is_set():
-                await asyncio.sleep(0.01)
-            yield bytes(wav_bytes[first_part_size:])
-            response_finished.set()
-
-        async def aclose(self) -> None:
-            pass
-
-    def respond(request):
-        return tts_module.httpx2.Response(
-            200,
-            headers={"Content-Type": "audio/wav"},
-            stream=GatedWavStream(),
-            request=request,
-        )
-
-    client = tts_module.httpx2.AsyncClient(transport=tts_module.httpx2.MockTransport(respond))
-    monkeypatch.setattr(tts_module.httpx2, "AsyncClient", lambda **kwargs: client)
-    monkeypatch.setattr(OpenAICompatibleTTSHandler, "warmup", lambda self: None)
-    handler = OpenAICompatibleTTSHandler(
-        Event(),
-        queue_in=Queue(),
-        queue_out=Queue(),
-        setup_args=(Event(),),
-        setup_kwargs={"response_format": "wav", "blocksize": 512},
-    )
-
-    generation = handler.process(TTSInput(text="Hello"))
-    try:
-        first_audio = next(generation)
-        finished_before_first_audio = response_finished.is_set()
-    finally:
-        release_response.set()
-    remaining_audio = list(generation)
-
-    assert isinstance(first_audio, np.ndarray)
-    assert remaining_audio
-    assert finished_before_first_audio is False
-    assert response_finished.is_set()
-
-
-def test_openai_tts_decodes_streaming_wav_with_unknown_data_length(monkeypatch):
-    handler = _openai_tts_handler(monkeypatch)
-    handler.response_format = "wav"
-    encoded = io.BytesIO()
-    wavfile.write(encoded, 24000, np.arange(2400, dtype=np.int16))
-    wav_bytes = bytearray(encoded.getvalue())
-    wav_bytes[4:8] = b"\xff\xff\xff\xff"
-    wav_bytes[40:44] = b"\xff\xff\xff\xff"
-    _FakeSpeechOperation.response_bytes = bytes(wav_bytes)
-
-    chunks = list(handler.process(TTSInput(text="Hello")))
-
-    assert chunks
-    assert all(chunk.dtype == np.int16 and chunk.ndim == 1 and 0 < chunk.size <= 512 for chunk in chunks)
-    assert sum(chunk.size for chunk in chunks) == 1600
 
 
 def test_openai_tts_cancellation_before_audio_does_not_commit(monkeypatch):
@@ -1109,31 +1045,19 @@ def test_openai_tts_reopened_during_startup_suppresses_old_revision(monkeypatch)
 
 
 @pytest.mark.parametrize(("backend", "sample_rate"), [("openai", 24000), ("openai", 44100), ("drama3", 44100)])
-def test_openai_tts_cancellation_stops_publication_and_closes_operation(monkeypatch, backend, sample_rate):
-    cancel_scope = CancelScope()
-    handler = _openai_tts_handler(monkeypatch, backend=backend, cancel_scope=cancel_scope)
-
+@pytest.mark.parametrize("action", ["cancel", "teardown"])
+def test_active_speech_operation_closes_on_interruption(monkeypatch, backend, sample_rate, action):
+    scope = CancelScope()
+    handler = _openai_tts_handler(monkeypatch, backend=backend, cancel_scope=scope if action == "cancel" else None)
     handler.sample_rate = sample_rate
-    generation = handler.process(TTSInput(text="Hello", cancel_generation=cancel_scope.generation))
-    first = next(generation)
-    cancel_scope.cancel()
-
-    assert isinstance(first, np.ndarray)
-    assert list(generation) == []
-    assert _FakeSpeechOperation.instances[0].cancelled is True
-
-
-@pytest.mark.parametrize(("backend", "sample_rate"), [("openai", 24000), ("openai", 44100), ("drama3", 44100)])
-def test_openai_tts_session_teardown_stops_publication_and_closes_operation(monkeypatch, backend, sample_rate):
-    handler = _openai_tts_handler(monkeypatch, backend=backend)
-    handler.sample_rate = sample_rate
-    generation = handler.process(TTSInput(text="Hello"))
-    first = next(generation)
+    item = TTSInput(text="Hello", cancel_generation=scope.generation if action == "cancel" else None)
+    generation = handler.process(item)
+    assert isinstance(next(generation), np.ndarray)
     operation = _FakeSpeechOperation.instances[0]
-
-    handler.on_session_end()
-
-    assert isinstance(first, np.ndarray)
+    if action == "cancel":
+        scope.cancel()
+    else:
+        handler.on_session_end()
     assert list(generation) == []
     assert operation.cancelled is True
     assert handler._active_operation is None
@@ -1273,15 +1197,20 @@ def test_http_speech_timeout_is_a_total_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "content_type",
-    ["application/json; charset=utf-8", "application/problem+json", "text/plain"],
+    "content_type,body,error",
+    [
+        ("application/json; charset=utf-8", b'{"error":"upstream failure"}', "a non-audio response"),
+        ("application/problem+json", b'{"error":"upstream failure"}', "a non-audio response"),
+        ("text/plain", b"upstream failure", "a non-audio response"),
+        ("audio/mpeg", b"ID3 invalid for raw PCM", "mp3 audio for requested pcm format"),
+    ],
 )
-def test_openai_tts_rejects_non_audio_success_responses(monkeypatch, content_type):
+def test_openai_tts_unexpected_content_emits_failure(monkeypatch, content_type, body, error):
     transport = tts_module.httpx2.MockTransport(
         lambda request: tts_module.httpx2.Response(
             200,
             headers={"Content-Type": content_type},
-            content=b'{"error":"upstream failure"}',
+            content=body,
             request=request,
         )
     )
@@ -1300,7 +1229,7 @@ def test_openai_tts_rejects_non_audio_success_responses(monkeypatch, content_typ
 
     failure = handler.queue_out.get_nowait()
     assert isinstance(failure, ResponseFailedEvent)
-    assert failure.message == "speech endpoint returned a non-audio response"
+    assert failure.message == f"speech endpoint returned {error}"
     assert failure.response_key == "response-1"
 
 
@@ -1365,33 +1294,6 @@ def test_http_speech_validates_against_decoder_format_when_payload_is_overridden
         match="speech endpoint returned mp3 audio for requested pcm format",
     ):
         operation._validate_content_type(tts_module.httpx2.Response(200, headers={"Content-Type": "audio/mpeg"}))
-
-
-def test_openai_tts_audio_format_mismatch_emits_failure_without_audio(monkeypatch):
-    transport = tts_module.httpx2.MockTransport(
-        lambda request: tts_module.httpx2.Response(
-            200,
-            headers={"Content-Type": "audio/mpeg"},
-            content=b"ID3 invalid for raw PCM",
-            request=request,
-        )
-    )
-    client = tts_module.httpx2.AsyncClient(transport=transport)
-    monkeypatch.setattr(tts_module.httpx2, "AsyncClient", lambda **kwargs: client)
-    monkeypatch.setattr(OpenAICompatibleTTSHandler, "warmup", lambda self: None)
-    handler = OpenAICompatibleTTSHandler(
-        Event(),
-        queue_in=Queue(),
-        queue_out=Queue(),
-        setup_args=(Event(),),
-        setup_kwargs={"sample_rate": 24000, "blocksize": 512},
-    )
-
-    assert list(handler.process(TTSInput(text="Hello", response_key="response-1"))) == []
-    failure = handler.queue_out.get_nowait()
-    assert isinstance(failure, ResponseFailedEvent)
-    assert failure.message == "speech endpoint returned mp3 audio for requested pcm format"
-    assert failure.response_key == "response-1"
 
 
 def test_http_speech_cancellation_closes_transport_before_response_headers():
