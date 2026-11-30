@@ -15,7 +15,8 @@ from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
 
 
 @pytest.mark.parametrize("tail", [". How are you?", ""])
-def test_local_ttft_precedes_sentence_batching_and_trailing_reply(monkeypatch, tail):
+@pytest.mark.parametrize("handler_type", [LanguageModelHandler, VisionLanguageModelHandler])
+def test_local_ttft_precedes_sentence_batching_and_trailing_reply(monkeypatch, tail, handler_type):
     clock = [10.0]
 
     def tokens(*args, **kwargs):
@@ -31,16 +32,23 @@ def test_local_ttft_precedes_sentence_batching_and_trailing_reply(monkeypatch, t
     monkeypatch.setattr(language_model, "perf_counter", lambda: clock[0])
     monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
     monkeypatch.setattr(language_model, "mlx_stream_generate", tokens, raising=False)
+    monkeypatch.setattr(language_model, "mlx_vlm_stream_generate", tokens, raising=False)
     monkeypatch.setattr(language_model, "MLXLockContext", lambda **kwargs: nullcontext(True), raising=False)
     monkeypatch.setattr(language_model, "mx", SimpleNamespace(clear_cache=lambda: None), raising=False)
-    monkeypatch.setattr(language_model.torch.mps, "empty_cache", lambda: None)
-    handler = object.__new__(LanguageModelHandler)
+
+    def unexpected_mps_cleanup():
+        pytest.fail("MLX generation called the PyTorch MPS allocator")
+
+    monkeypatch.setattr(language_model.torch.mps, "empty_cache", unexpected_mps_cleanup)
+    handler = object.__new__(handler_type)
     handler.backend = "mlx"
     handler.model = object()
     handler.tokenizer = SimpleNamespace(
         apply_chat_template=lambda messages, tokenize, **kwargs: [1] if tokenize else "prompt",
         encode=lambda text: [],
     )
+    handler.processor = handler.tokenizer
+    handler.enable_thinking = False
     handler.gen_kwargs = {"max_new_tokens": 16}
     handler.cancel_scope = None
     handler.speculative_turns = None
@@ -76,7 +84,7 @@ def test_local_ttft_precedes_sentence_batching_and_trailing_reply(monkeypatch, t
 
 @pytest.mark.parametrize("handler_type", [LanguageModelHandler, VisionLanguageModelHandler])
 @pytest.mark.parametrize("interrupt", [None, "cancel", "shutdown"])
-def test_transformers_cleanup_consumes_end_marker_once_and_reuses_streamer(monkeypatch, handler_type, interrupt):
+def test_transformers_generation_honors_settings_and_reuses_streamer(monkeypatch, handler_type, interrupt):
     handler = object.__new__(handler_type)
     handler.backend = "transformers"
     handler.device = "cpu"
@@ -93,7 +101,13 @@ def test_transformers_cleanup_consumes_end_marker_once_and_reuses_streamer(monke
     handler.enable_lang_prompt = False
     handler.compactor = None
     handler.stream_batch_sentences = 1
-    handler.gen_kwargs = {}
+    handler.gen_kwargs = {
+        "max_new_tokens": 16,
+        "min_new_tokens": 2,
+        "do_sample": True,
+        "temperature": 0.7,
+        "eos_token_id": 7,
+    }
     store = handler.turn_latency_store = TurnLatencyStore()
     reads_after_end = []
     consumed_end = [False]
@@ -109,8 +123,10 @@ def test_transformers_cleanup_consumes_end_marker_once_and_reuses_streamer(monke
 
     monkeypatch.setattr(handler.streamer.text_queue, "get", get)
     turns = [interrupt, None]
+    generation_calls = []
 
     def generate(*args, **kwargs):
+        generation_calls.append(kwargs)
         mode = turns.pop(0)
         if mode == "cancel":
             handler.cancel_scope.cancel()
@@ -134,6 +150,10 @@ def test_transformers_cleanup_consumes_end_marker_once_and_reuses_streamer(monke
         )
         tracker = store.get_or_create_response(request.response_key)
         outputs = list(handler.process(request))
+        assert {key: generation_calls[-1].get(key) for key in handler.gen_kwargs} == handler.gen_kwargs
+        if handler_type is VisionLanguageModelHandler:
+            assert generation_calls[-1]["streamer"] is handler.streamer
+            assert generation_calls[-1]["stopping_criteria"] == [handler._cancel_criteria]
         if turn == 0 and interrupt == "shutdown":
             assert not outputs
         else:
@@ -147,3 +167,69 @@ def test_transformers_cleanup_consumes_end_marker_once_and_reuses_streamer(monke
             assert tracker.llm_s is not None
         assert handler.streamer.text_queue.empty()
     assert not reads_after_end
+
+
+@pytest.mark.parametrize("temperature", [None, 0.7])
+def test_vision_sampling_requires_positive_temperature_before_loading(monkeypatch, temperature):
+    from speech_to_speech.arguments_classes.language_model_arguments import LanguageModelHandlerArguments
+    from speech_to_speech.backend_registry import normalize_dataclass_config
+
+    args = LanguageModelHandlerArguments(llm_gen_do_sample=True)
+    if temperature is not None:
+        args.llm_gen_temperature = temperature
+    gen_kwargs = normalize_dataclass_config(args, "llm")["gen_kwargs"]
+
+    class Loaded(Exception):
+        pass
+
+    def from_pretrained(*args, **kwargs):
+        raise Loaded
+
+    monkeypatch.setattr(language_model.AutoProcessor, "from_pretrained", from_pretrained)
+    handler = object.__new__(VisionLanguageModelHandler)
+    handler.backend = "transformers"
+
+    expected = Loaded if temperature else ValueError
+    with pytest.raises(expected):
+        handler._load_model("model", "cpu", "float32", gen_kwargs)
+
+
+def test_transformers_stops_at_chat_end_before_generating_another_role(monkeypatch, tmp_path):
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+
+    vocab = {"prompt": 0, "chat_end": 1, "doc_end": 2, "answer": 3, "user": 4, "pad": 5}
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel(vocab)), eos_token="chat_end", pad_token="pad"
+    )
+    model = GPT2LMHeadModel(
+        GPT2Config(vocab_size=len(vocab), n_embd=8, n_layer=1, n_head=1, bos_token_id=0, eos_token_id=2, pad_token_id=5)
+    ).eval()
+    # A completed assistant turn (3, 1), then an invented user turn (4, 2).
+    continuation = [3, 1, 4, 2]
+    kwargs = dict(
+        max_new_tokens=4,
+        do_sample=False,
+        prefix_allowed_tokens_fn=lambda _, ids: [continuation[len(ids) - 1]],
+    )
+    tokenizer.save_pretrained(tmp_path)
+    model.save_pretrained(tmp_path)
+    text = object.__new__(LanguageModelHandler)
+    text.backend = "transformers"
+    text._load_model(str(tmp_path), "cpu", "float32", {})
+    assert text.pipe("prompt", return_tensors=True, **kwargs)[0]["generated_token_ids"] == [0, 3, 1]
+
+    handler = object.__new__(VisionLanguageModelHandler)
+    handler.backend = "transformers"
+    processor = SimpleNamespace(tokenizer=tokenizer)
+    monkeypatch.setattr(language_model.AutoProcessor, "from_pretrained", lambda *args, **kwargs: processor)
+    monkeypatch.setattr(language_model.AutoModelForImageTextToText, "from_pretrained", lambda *args, **kwargs: model)
+    handler._load_model("model", "cpu", "float32", {})
+    prompt = torch.tensor([[0]])
+    assert model.generate(prompt, **kwargs).tolist() == [[0, 3, 1]]
+    # Explicit generation overrides still take precedence.
+    assert model.generate(prompt, eos_token_id=2, **kwargs).tolist() == [[0, 3, 1, 4, 2]]
+    continuation[1] = 2
+    assert model.generate(prompt, **kwargs).tolist() == [[0, 3, 2]]

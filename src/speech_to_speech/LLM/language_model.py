@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator, Sized
+from collections.abc import Callable, Iterable, Iterator, Sized
 from queue import Empty
 from threading import Lock, Thread
 from time import perf_counter
 from typing import Any, Literal, Optional, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
 
 import torch
 from nltk import sent_tokenize
@@ -53,8 +54,10 @@ from speech_to_speech.LLM.tool_call.function_call import (
 from speech_to_speech.LLM.tool_call.function_tool import FunctionTool
 from speech_to_speech.LLM.tool_call.tool_prompt import END_CODE, ENTER_CODE, build_block_regex, build_tool_system_prompt
 from speech_to_speech.LLM.utils import (
+    current_date_for_prompt,
     image_url_to_pil,
     language_name_for_prompt,
+    prompt_timezone,
     remove_markdown,
     remove_unspeechable,
     resolve_auto_language,
@@ -102,6 +105,23 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _add_chat_eos(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> None:
+    """Keep model stop tokens and also stop at the tokenizer's chat boundary."""
+    # Qwen3.5-4B and -9B end chat turns with <|im_end|>, but their model configs
+    # only stop on <|endoftext|>, so generation can continue into the user's next turn.
+    chat_eos = tokenizer.eos_token_id
+    if chat_eos is None:
+        return
+    eos = model.generation_config.eos_token_id
+    if eos is None:
+        model.generation_config.eos_token_id = chat_eos
+    elif isinstance(eos, int):
+        if eos != chat_eos:
+            model.generation_config.eos_token_id = [eos, chat_eos]
+    elif chat_eos not in eos:
+        model.generation_config.eos_token_id = [*eos, chat_eos]
+
+
 @runtime_checkable
 class _Tokenizer(Protocol):
     """Minimal interface the base class needs from any tokenizer."""
@@ -133,6 +153,15 @@ class _CancelCriteria(StoppingCriteria):
 
     def __call__(self, input_ids: Any, scores: Any, **kwargs: Any) -> bool:
         return self._cancelled
+
+
+class _GenerationWorker:
+    """A Transformers generation thread and the error it raised, if any."""
+
+    def __init__(self, streamer: TextIteratorStreamer) -> None:
+        self.streamer = streamer
+        self.thread: Thread | None = None
+        self.error: Exception | None = None
 
 
 class StreamContext(BaseModel):
@@ -179,6 +208,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
     _cancel_criteria: _CancelCriteria
     streamer: Iterable[str]
     tokenizer: _Tokenizer
+    current_date: bool = False
+    current_date_tz: ZoneInfo | None = None
 
     def setup(
         self,
@@ -194,6 +225,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         stream_batch_sentences: int = 3,
         enable_lang_prompt: bool = False,
         compact_history: bool = False,
+        current_date: bool = False,
+        timezone: Optional[str] = None,
         **_kwargs: Any,
     ) -> None:
         if backend == "transformers":
@@ -206,6 +239,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self.enable_thinking = enable_thinking
         self.stream_batch_sentences = max(1, stream_batch_sentences)
         self.enable_lang_prompt = enable_lang_prompt
+        self.current_date = current_date
+        self.current_date_tz = prompt_timezone(timezone)
 
         self._load_model(model_name, device, torch_dtype, gen_kwargs)
 
@@ -219,10 +254,12 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
     def _turn_is_latest(self, turn_id: str | None, turn_revision: int | None) -> bool:
         return self.speculative_turns is None or self.speculative_turns.is_latest(turn_id, turn_revision)
 
-    def _turn_output_allowed(self, turn_id: str | None, turn_revision: int | None) -> bool:
-        if self.speculative_turns is None:
-            return True
-        return self.speculative_turns.wait_for_gate(turn_id, turn_revision)
+    def _turn_output_allowed(
+        self, turn_id: str | None, turn_revision: int | None, *, hold_for_grace: bool = True
+    ) -> bool:
+        return self.speculative_turns is None or self.speculative_turns.wait_for_gate(
+            turn_id, turn_revision, hold_for_grace=hold_for_grace
+        )
 
     @abstractmethod
     def _load_model(
@@ -264,18 +301,72 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         """Close the MLX generator to release resources immediately."""
         token_iter.close()
 
-    def _finish_transformers_generation(self, thread: Thread, ctx: StreamContext) -> None:
-        """Stop generation, drain unfinished output, and join the thread."""
+    def _start_transformers_generation(
+        self, streamer: TextIteratorStreamer, generate: Callable[[], object]
+    ) -> _GenerationWorker:
+        """Run *generate* on a thread under the Transformers lock.
+
+        ``generate()`` feeds *streamer*, which only ends when generation finishes. If it
+        raises, the streamer would never end and the reader would wait forever, so the
+        error is stored and the streamer is ended here.
+        """
+        lock = self._transformers_lock
+        tracker = active_turn_latency_tracker()
+        worker = _GenerationWorker(streamer)
+
+        def run() -> None:
+            try:
+                with lock:
+                    if tracker is not None:
+                        tracker.start_llm()
+                    generate()
+            except Exception as exc:
+                worker.error = exc
+                # Discard unfinalized cached tokens before ending the streamer so a
+                # failed turn neither decodes broken tokens nor emits a tail.
+                streamer.token_cache = []
+                streamer.print_len = 0
+                try:
+                    streamer.end()
+                except Exception:
+                    # Fallback if a streamer still raises inside end(); reset its
+                    # state and queue the stop marker directly so the reader wakes up.
+                    streamer.token_cache = []
+                    streamer.print_len = 0
+                    streamer.next_tokens_are_prompt = True
+                    streamer.on_finalized_text("", stream_end=True)
+
+        worker.thread = Thread(target=run)
+        worker.thread.start()
+        return worker
+
+    def _finish_transformers_generation(self, worker: _GenerationWorker, ctx: StreamContext) -> None:
+        """Stop generation, drain unfinished output, join the thread, and surface its error."""
         self._cancel_criteria.cancel()
         # TextIteratorStreamer consumes its end marker once; reading again waits
         # for its queue timeout even though generation has already finished.
         if not ctx.stream_exhausted:
             try:
-                for _ in self.streamer:
+                for _ in worker.streamer:
                     pass
             except Empty:
                 pass
-        thread.join(timeout=5.0)
+        if worker.thread is not None:
+            worker.thread.join(timeout=5.0)
+        if worker.error is None:
+            return
+        # A failure after generation already ended the streamer queues a second end
+        # marker that nobody reads. Remove it, or the next turn would stop on it.
+        try:
+            while True:
+                worker.streamer.text_queue.get_nowait()
+        except Empty:
+            pass
+        if ctx.interrupted:
+            # The response is ending anyway, so the error is only logged.
+            log_exception(logger, "Transformers generation failed after the response was interrupted", worker.error)
+            return
+        raise RuntimeError(f"Transformers generation failed: {worker.error}") from worker.error
 
     # ------------------------------------------------------------------
     # Shared helpers
@@ -291,11 +382,12 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         wants_audio: bool = True,
         *,
         language_name: str | None = None,
+        current_date: str | None = None,
     ) -> None:
         raw_tools = raw_tools or []
 
         function_tools = [FunctionTool(**t.model_dump()) for t in raw_tools if t.type == "function"]
-        if not instructions and not language_name and not function_tools:
+        if not instructions and not language_name and not function_tools and not current_date:
             return
 
         build_system_prompt = build_voice_system_prompt if wants_audio else build_text_system_prompt
@@ -306,6 +398,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 instructions or "",
                 tool_section=tool_section,
                 language_name=language_name,
+                current_date=current_date,
             )
             block_regex = build_block_regex()
             enter_code = ENTER_CODE
@@ -315,13 +408,17 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
             # Models that saw earlier tool calls may still emit one; keep detecting
             # tool blocks so they are stripped from speech, but expose no tools so
             # nothing gets executed.
-            full_instructions = build_system_prompt(instructions or "", language_name=language_name)
+            full_instructions = build_system_prompt(
+                instructions or "", language_name=language_name, current_date=current_date
+            )
             block_regex = build_block_regex()
             enter_code = ENTER_CODE
             end_code = END_CODE
             function_tools = []
         else:
-            full_instructions = build_system_prompt(instructions or "", language_name=language_name)
+            full_instructions = build_system_prompt(
+                instructions or "", language_name=language_name, current_date=current_date
+            )
             block_regex = None
             enter_code = None
             end_code = None
@@ -526,6 +623,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         ctx: StreamContext,
         runtime_config: RuntimeConfig | None = None,
         response: RealtimeResponseCreateParams | None = None,
+        *,
+        generation_failed: Callable[[], bool] | None = None,
     ) -> Iterator[LLMResponseChunk]:
         """Consume *token_iter*, accumulate text in *ctx*, yield sentence chunks."""
         # Keep the parsing buffer raw: speech filtering can invalidate JSON or
@@ -562,13 +661,14 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 runtime_config,
                 response,
             )
-            if chunks and not self._turn_output_allowed(ctx.turn_id, ctx.turn_revision):
+            if chunks and not self._turn_output_allowed(ctx.turn_id, ctx.turn_revision, hold_for_grace=not wants_audio):
                 ctx.cancelled = True
                 logger.info("LLM generation cancelled (stale speculative turn)")
                 break
             yield from chunks
 
-        if ctx.enter_code and ctx.end_code and not ctx.interrupted:
+        failed = generation_failed is not None and generation_failed()
+        if ctx.enter_code and ctx.end_code and not ctx.interrupted and not failed:
             # Pending tool syntax must not reach either the sentence-batch flush
             # below or process()'s final text chunk when generation ends early.
             for marker in (ctx.enter_code, JSON_TOOL_CALL_ENTER):
@@ -580,12 +680,12 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                         ctx.printable_text = ctx.printable_text[:-length]
                         break
 
-        if ctx.sentence_batch and not ctx.interrupted:
+        if ctx.sentence_batch and not ctx.interrupted and not failed:
             if ctx.printable_text.strip():
                 leftover = ctx.printable_text.strip()
                 ctx.sentence_batch.append(remove_markdown(leftover) if wants_audio else leftover)
                 ctx.printable_text = ""
-            if not self._turn_output_allowed(ctx.turn_id, ctx.turn_revision):
+            if not self._turn_output_allowed(ctx.turn_id, ctx.turn_revision, hold_for_grace=not wants_audio):
                 ctx.cancelled = True
                 logger.info("LLM generation cancelled (stale speculative turn)")
                 return
@@ -636,15 +736,6 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         # speech appends a newer user message while the model is still running.
         active_chat = original_chat.copy(deep=True)
         history_anchor_id = active_chat.history_anchor_id()
-        if not out_of_band and active_chat.has_pending_tool_calls():
-            yield EndOfResponse(
-                turn_id=ctx.turn_id,
-                turn_revision=ctx.turn_revision,
-                cancel_generation=gen,
-                response_key=request.response_key,
-                error="Cannot generate a response while function call outputs are pending.",
-            )
-            return
         if out_of_band:
             try:
                 active_chat = build_active_chat(active_chat, response)
@@ -676,6 +767,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
             ctx,
             response_wants_audio(response),
             language_name=lang_name,
+            current_date=current_date_for_prompt(enable=self.current_date, timezone=self.current_date_tz),
         )
 
         # Images the model sees this turn; only these are stripped on write-back,
@@ -718,7 +810,9 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
             if ctx.stopped:
                 return
 
-            turn_output_allowed = not ctx.cancelled and self._turn_output_allowed(ctx.turn_id, ctx.turn_revision)
+            turn_output_allowed = not ctx.cancelled and self._turn_output_allowed(
+                ctx.turn_id, ctx.turn_revision, hold_for_grace=not response_wants_audio(response)
+            )
             # Out-of-band responses still emit output, but never write back to the default
             # conversation (their context was a throwaway chat).
             commit_allowed = turn_output_allowed and not out_of_band
@@ -836,6 +930,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
             self.model = AutoModelForCausalLM.from_pretrained(
                 model_name, torch_dtype=torch_dtype, trust_remote_code=True
             ).to(device)  # type: ignore[arg-type]
+            _add_chat_eos(self.model, self.tokenizer)
             self.pipe = pipeline(  # type: ignore[call-overload]
                 "text-generation", model=self.model, tokenizer=self.tokenizer, device=device
             )
@@ -863,7 +958,10 @@ class LanguageModelHandler(BaseLanguageModelHandler):
         response: RealtimeResponseCreateParams | None = None,
     ) -> Iterator[LLMResponseChunk]:
         chat_messages = chat.to_transformers_chat()
-        chat_input = self.tokenizer.apply_chat_template(chat_messages, tokenize=True)
+        # Count the same prompt the model receives, generation prompt included.
+        chat_input = self.tokenizer.apply_chat_template(
+            chat_messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
+        )
         ctx.input_tokens += len(chat_input if isinstance(chat_input, list) else chat_input["input_ids"])  # type: ignore[index]
         logger.debug("Prompt token count: %d", ctx.input_tokens)
 
@@ -900,34 +998,23 @@ class LanguageModelHandler(BaseLanguageModelHandler):
                 mx.clear_cache()
             except Exception:
                 pass
-            torch.mps.empty_cache()
         else:
             self._cancel_criteria.reset()
             if ctx.prefetch_transaction is not None:
                 ctx.prefetch_transaction.register_abort(self._cancel_criteria.cancel)
-            lock = self._transformers_lock
-            tracker = active_turn_latency_tracker()
-
-            worker_error: list[Exception] = []
-
-            def _locked_pipe() -> None:
-                with lock:
-                    if tracker is not None:
-                        tracker.start_llm()
-                    try:
-                        self.pipe(chat_prompt, **self.gen_kwargs)
-                    except Exception as exc:
-                        worker_error.append(exc)
-                        # The reader is waiting on the streamer, not on this
-                        # thread. Without an end marker it would loop forever.
-                        self.streamer.end()
-
-            thread = Thread(target=_locked_pipe)
-            thread.start()
-            yield from self._stream_tokens(self.streamer, gen, language_code, ctx, runtime_config, response)
-            self._finish_transformers_generation(thread, ctx)
-            if worker_error:
-                raise worker_error[0]
+            worker = self._start_transformers_generation(
+                self.streamer, lambda: self.pipe(chat_prompt, **self.gen_kwargs)
+            )
+            yield from self._stream_tokens(
+                self.streamer,
+                gen,
+                language_code,
+                ctx,
+                runtime_config,
+                response,
+                generation_failed=lambda: worker.error is not None,
+            )
+            self._finish_transformers_generation(worker, ctx)
             if self.device == "mps":
                 torch.mps.empty_cache()
 
@@ -1044,12 +1131,18 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             self.tokenizer = self.processor.tokenizer  # type: ignore[assignment]
             self.gen_kwargs = gen_kwargs
         else:
+            # Unlike the text handler, this one has no warmup, so an invalid
+            # sampling setting would otherwise first fail inside a turn.
+            temperature = gen_kwargs.get("temperature")
+            if gen_kwargs.get("do_sample") and temperature is not None and temperature <= 0:
+                raise ValueError("Sampling requires a temperature above 0; set --llm_gen_temperature.")
             self.torch_dtype = getattr(torch, torch_dtype)
             self.processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)  # type: ignore[assignment]
             self.tokenizer = self.processor.tokenizer  # type: ignore[assignment]
             self.model = AutoModelForImageTextToText.from_pretrained(
                 model_name, torch_dtype=self.torch_dtype, trust_remote_code=True
             ).to(device)  # type: ignore[arg-type]
+            _add_chat_eos(self.model, self.tokenizer)
             self.streamer = TextIteratorStreamer(
                 self.tokenizer,  # type: ignore[arg-type]
                 skip_prompt=True,
@@ -1101,7 +1194,6 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                 mx.clear_cache()
             except Exception:
                 pass
-            torch.mps.empty_cache()
         else:
             inputs, input_tokens = self._prepare_vlm_inputs(prepared)
             ctx.input_tokens += input_tokens
@@ -1112,31 +1204,25 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                 ctx.prefetch_transaction.register_abort(self._cancel_criteria.cancel)
             generate_kwargs = {
                 **inputs,
+                **self.gen_kwargs,
                 "max_new_tokens": self.gen_kwargs.get("max_new_tokens", 1024),
                 "streamer": self.streamer,
                 "stopping_criteria": StoppingCriteriaList([self._cancel_criteria]),
             }
-            lock = self._transformers_lock
-            tracker = active_turn_latency_tracker()
-
-            worker_error: list[Exception] = []
-
-            def _locked_generate() -> None:
-                with lock:
-                    if tracker is not None:
-                        tracker.start_llm()
-                    try:
-                        self.model.generate(**generate_kwargs)  # type: ignore[union-attr,operator]
-                    except Exception as exc:
-                        worker_error.append(exc)
-                        self.streamer.end()
-
-            thread = Thread(target=_locked_generate)
-            thread.start()
-            yield from self._stream_tokens(self.streamer, gen, language_code, ctx, runtime_config, response)
-            self._finish_transformers_generation(thread, ctx)
-            if worker_error:
-                raise worker_error[0]
+            worker = self._start_transformers_generation(
+                self.streamer,
+                lambda: self.model.generate(**generate_kwargs),  # type: ignore[union-attr,operator]
+            )
+            yield from self._stream_tokens(
+                self.streamer,
+                gen,
+                language_code,
+                ctx,
+                runtime_config,
+                response,
+                generation_failed=lambda: worker.error is not None,
+            )
+            self._finish_transformers_generation(worker, ctx)
             if self.device == "mps":
                 torch.mps.empty_cache()
 
@@ -1208,6 +1294,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             converted_messages,
             tokenize=False,
             add_generation_prompt=True,
+            enable_thinking=self.enable_thinking,
         )
         inputs = self.processor(
             text=[text_prompt],
@@ -1246,5 +1333,6 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             converted_messages,
             tokenize=False,
             add_generation_prompt=True,
+            enable_thinking=self.enable_thinking,
         )
         return images, formatted_prompt
