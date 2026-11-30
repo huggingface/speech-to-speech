@@ -106,20 +106,25 @@ def test_parakeet_session_language_selection_remains_unsupported():
 
 
 @pytest.mark.parametrize(
-    ("cli", "language", "backend", "selectable"),
+    ("cli", "language", "expected_error"),
     [
-        # Parakeet TDT v3 transcribes Spanish but its decoder accepts no hint.
-        (["--tts", "openai"], "es", "STT", False),
-        (["--tts", "openai"], "zh", "STT", None),
-        (["--stt", "openai", "--tts", "pocket"], "en", "TTS", False),
-        (["--stt", "openai", "--tts", "pocket"], "es", "TTS", None),
-        (["--stt", "openai-realtime", "--tts", "openai"], "es", "STT", False),
-        (["--stt", "openai-realtime", "--openai_realtime_stt_language", "en", "--tts", "openai"], "es", "STT", True),
+        (["--tts", "openai"], "es", None),
+        (["--tts", "openai"], "mt", None),
+        (["--tts", "openai"], "no", "not supported by the active STT"),
+        (["--tts", "openai"], "zh", "not supported by the active STT"),
+        (["--stt", "openai", "--tts", "pocket"], "en", None),
+        (["--stt", "openai", "--tts", "pocket"], "es", "not supported by the active TTS"),
+        (["--stt", "openai", "--tts", "chatTTS"], "zh", None),
+        (["--stt", "openai-realtime", "--tts", "openai"], "es", 'send "auto"'),
+        (["--stt", "openai-realtime", "--openai_realtime_stt_language", "en", "--tts", "openai"], "en", None),
+        (["--stt", "openai-realtime", "--openai_realtime_stt_language", "en", "--tts", "openai"], "es", "startup"),
+        (["--stt", "vllm-realtime", "--stt_supported_languages", "en", "es", "--tts", "openai"], "en", None),
     ],
 )
-def test_session_language_rejection_separates_coverage_from_hint_support(
-    monkeypatch, cli, language, backend, selectable
-):
+def test_session_language_hint_keeps_bundled_settings_atomic(monkeypatch, cli, language, expected_error):
+    from starlette.testclient import TestClient
+
+    from speech_to_speech.api.openai_realtime.websocket_router import create_app
     from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
 
@@ -142,29 +147,35 @@ def test_session_language_rejection_separates_coverage_from_hint_support(
         llm_backend=args.llm_backend,
         tts_backend=args.tts_backend,
     )
-    conn_id = unit.service.register()
-    update = SessionUpdateEvent.model_validate(
-        {
-            "type": "session.update",
-            "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": language}}}},
-        }
-    )
-
-    error = unit.service.handle_session_update(conn_id, update)
-
-    assert isinstance(error, RealtimeErrorEvent)
-    assert unit.service._state(conn_id).runtime_config.selected_language is None
-    if selectable is None:
-        assert error.error.message == f"Language {language!r} is not supported by the active {backend} backend."
-    else:
-        assert f"The active {backend} backend cannot accept a per-session language hint" in error.error.message
-        assert "not supported" not in error.error.message
-        # "auto" is only useful advice when the session accepts it.
-        assert ('"auto"' in error.error.message) is not selectable
+    with TestClient(create_app(pool=[unit], stop_event=Event())) as client:
+        pipeline = client.get("/v1/realtime/capabilities").json()["pipelines"][0]
+        assert pipeline["conversation"]["selectable_languages"] == []
+        with client.websocket_connect("/v1/realtime") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {
+                    "type": "session.update",
+                    "session": {
+                        "type": "realtime",
+                        "instructions": "Keep replies short.",
+                        "audio": {"input": {"transcription": {"language": language}}},
+                    },
+                }
+            )
+            result = ws.receive_json()
+            if expected_error is None:
+                assert result["type"] == "session.updated"
+                assert result["session"]["instructions"] == "Keep replies short."
+                assert result["session"]["audio"]["input"]["transcription"]["language"] == language
+            else:
+                assert result["type"] == "error"
+                assert expected_error in result["error"]["message"]
+                ws.send_json({"type": "session.update", "session": {"type": "realtime"}})
+                assert ws.receive_json()["session"]["instructions"] != "Keep replies short."
 
 
 def test_language_coverage_uses_loaded_metadata_and_native_language_tables():
-    from speech_to_speech.STT.parakeet_tdt_handler import SUPPORTED_LANGUAGES, ParakeetTDTSTTHandler
+    from speech_to_speech.STT.parakeet_tdt_handler import ParakeetTDTSTTHandler
     from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES, KokoroTTSHandler
     from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
     from speech_to_speech.TTS.pocket_tts_handler import PocketTTSHandler
@@ -183,7 +194,11 @@ def test_language_coverage_uses_loaded_metadata_and_native_language_tables():
 
     parakeet = ParakeetTDTSTTHandler.__new__(ParakeetTDTSTTHandler)
     for model, languages, auto in (
-        ("nvidia/parakeet-tdt-0.6b-v3", set(SUPPORTED_LANGUAGES), True),
+        (
+            "nvidia/parakeet-tdt-0.6b-v3",
+            set("bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro sk sl es sv ru uk".split()),
+            True,
+        ),
         ("nvidia/parakeet-tdt-0.6b-v2", {"en"}, False),
         ("/models/custom-parakeet", None, None),
     ):
@@ -299,15 +314,24 @@ def test_language_coverage_declarations_reject_sentinels_before_loading_models(i
         prepare_all_args(args)
 
 
-@pytest.mark.parametrize(
-    "declarations",
-    [
-        ["--stt_supported_languages", "en", "fr"],
-        ["--stt_auto_language_supported", "true"],
-    ],
-)
-def test_language_declarations_cannot_contradict_loaded_model_metadata(monkeypatch, declarations):
-    args = parse_arguments(["--stt", "faster-whisper", "--tts", "openai", *declarations])
+def test_language_overrides_replace_inferred_metadata_and_preserve_decoder_limits(monkeypatch, caplog):
+    args = parse_arguments(
+        [
+            "--stt",
+            "faster-whisper",
+            "--tts",
+            "chatTTS",
+            "--stt_supported_languages",
+            "en",
+            "fr",
+            "--stt_auto_language_supported",
+            "true",
+            "--tts_supported_languages",
+            "English",
+            "--tts_auto_language_supported",
+            "false",
+        ]
+    )
     prepare_all_args(args)
     stt = SimpleNamespace(model=SimpleNamespace(supported_languages=["en"]))
     monkeypatch.setattr(
@@ -315,16 +339,31 @@ def test_language_declarations_cannot_contradict_loaded_model_metadata(monkeypat
         "_build_handlers",
         lambda **kwargs: [SimpleNamespace(), stt, *[SimpleNamespace() for _ in range(4)]],
     )
-    with pytest.raises(ValueError, match="conflicts with the active backend"):
-        s2s_pipeline._build_pipeline_unit(
-            index=0,
-            stop_event=Event(),
-            module_kwargs=args.module_kwargs,
-            vad_handler_kwargs=args.vad_handler_kwargs,
-            stt_backend=args.stt_backend,
-            llm_backend=args.llm_backend,
-            tts_backend=args.tts_backend,
-        )
+    unit = s2s_pipeline._build_pipeline_unit(
+        index=0,
+        stop_event=Event(),
+        module_kwargs=args.module_kwargs,
+        vad_handler_kwargs=args.vad_handler_kwargs,
+        stt_backend=args.stt_backend,
+        llm_backend=args.llm_backend,
+        tts_backend=args.tts_backend,
+    )
+    assert stt.language_capabilities.languages == {"en"}
+    assert unit.service.stt_language_capabilities == SpeechLanguageCapabilities(frozenset({"en", "fr"}), True, True)
+    assert unit.service.tts_language_capabilities == SpeechLanguageCapabilities(frozenset({"en"}), False, False)
+    assert unit.service.stt_supported_languages == unit.service.tts_supported_languages == {"en"}
+    for kind in ("stt", "tts"):
+        for flag in ("supported_languages", "auto_language_supported"):
+            assert f"--{kind}_{flag}" in caplog.text
+
+
+def test_local_checkpoint_advertises_its_own_languages(tmp_path):
+    (tmp_path / "README.md").write_text("---\nlanguage: [de, eo]\n---\n# Custom checkpoint\n")
+    capabilities = backend_language_capabilities("stt", "parakeet-tdt", {}, SimpleNamespace(model_name=str(tmp_path)))
+    expected = SpeechLanguageCapabilities(frozenset({"de", "eo"}), False, True)
+    assert capabilities == expected
+    paraformer = SimpleNamespace(model=SimpleNamespace(model_path=tmp_path))
+    assert backend_language_capabilities("stt", "paraformer", {"model_name": "alias"}, paraformer) == expected
 
 
 @pytest.mark.parametrize(
@@ -379,7 +418,7 @@ def test_faster_whisper_loaded_languages_control_session_update(
 
 @pytest.mark.parametrize(
     ("is_multilingual", "language", "accepted"),
-    [(False, "en", False), (False, "es", False), (True, "es", True), (None, "es", True)],
+    [(False, "en", True), (False, "es", False), (True, "es", True), (None, "es", True)],
 )
 def test_transformers_whisper_session_language_uses_loaded_generation_config(
     monkeypatch, is_multilingual, language, accepted

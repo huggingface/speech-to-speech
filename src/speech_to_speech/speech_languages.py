@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from sys import modules
 from typing import Any
+
+from huggingface_hub import metadata_load, try_to_load_from_cache
+from yaml import YAMLError
 
 from speech_to_speech.LLM.utils import WHISPER_LANGUAGE_TO_LLM_LANGUAGE
 
@@ -30,6 +35,37 @@ class SpeechLanguageCapabilities:
             if "" in languages or "auto" in languages:
                 raise ValueError("Language coverage must contain language codes, not empty values or 'auto'.")
             object.__setattr__(self, "languages", languages)
+
+
+def _checkpoint_languages(model_name: str | Path | None, revision: str | None = None) -> set[str] | None:
+    """Read a local or already-cached model card without fetching anything from the Hub."""
+    if not isinstance(model_name, (str, Path)) or not model_name:
+        return None
+    try:
+        path = Path(model_name)
+        if path.is_dir():
+            card = path / "README.md"
+        else:
+            cached = try_to_load_from_cache(str(model_name), "README.md", revision=revision)
+            if not isinstance(cached, str):
+                return None
+            card = Path(cached)
+        metadata = metadata_load(card)
+    except (OSError, ValueError, YAMLError):
+        return None
+    languages = (metadata or {}).get("language")
+    if isinstance(languages, str):
+        languages = [languages]
+    if not isinstance(languages, list) or not languages or not all(isinstance(code, str) for code in languages):
+        return None
+    codes = {normalize_language(code) for code in languages}
+    # Model cards also allow collection labels such as "multilingual" and "other".
+    if any(
+        not re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{2,8})*", code) or code in {"mul", "und", "zxx", "mis"}
+        for code in codes
+    ):
+        return None
+    return codes
 
 
 def backend_language_capabilities(
@@ -73,10 +109,15 @@ def backend_language_capabilities(
             auto = True
         elif name == "parakeet-tdt":
             model_name = getattr(handler, "model_name", config.get("model_name"))
-            if model_name in {"nvidia/parakeet-tdt-0.6b-v2", "mlx-community/parakeet-tdt-0.6b-v2"}:
+            languages = _checkpoint_languages(model_name)
+            if languages is not None:
+                auto = len(languages) > 1
+            elif model_name in {"nvidia/parakeet-tdt-0.6b-v2", "mlx-community/parakeet-tdt-0.6b-v2"}:
                 languages, auto = {"en"}, False
             elif model_name in {"nvidia/parakeet-tdt-0.6b-v3", "mlx-community/parakeet-tdt-0.6b-v3"}:
-                languages, auto = getattr(module, "SUPPORTED_LANGUAGES", None), True
+                # The checkpoint's published coverage differs from the text language detector's candidates.
+                languages = set("bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro sk sl es sv ru uk".split())
+                auto = True
         elif name in {"parakeet-unified", "nemotron-streaming", "orukeet"}:
             model_name = getattr(handler, "model_name", config.get("model_name"))
             if getattr(handler, "_is_farsi", False):
@@ -87,8 +128,15 @@ def backend_language_capabilities(
                 handler, "_detect_language_from_text", False
             ):
                 auto = True
-        elif name == "paraformer" and config.get("model_name") == "paraformer-zh":
-            languages, auto = {"zh"}, False
+            if languages is None:
+                languages = _checkpoint_languages(model_name, config.get("checkpoint_revision"))
+        elif name == "paraformer":
+            # FunASR exposes the resolved checkpoint directory after expanding its model alias.
+            languages = _checkpoint_languages(getattr(model, "model_path", None))
+            if languages is not None:
+                auto = len(languages) > 1
+            elif config.get("model_name") == "paraformer-zh":
+                languages, auto = {"zh"}, False
         elif name == "sense-voice":
             auto = str(getattr(handler, "language", config.get("language", ""))).strip().lower() == "auto"
     elif kind == "tts":
@@ -142,7 +190,8 @@ def backend_language_capabilities(
         elif name == "phonon":
             languages, auto = getattr(model, "languages", None), False
         elif name == "kitten":
-            if config.get("model_name") == "KittenML/kitten-tts-mini-0.8":
+            languages = _checkpoint_languages(config.get("model_name"))
+            if languages is None and config.get("model_name") == "KittenML/kitten-tts-mini-0.8":
                 languages = {"en"}
             auto = False
         elif name == "drama3":
