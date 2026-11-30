@@ -785,6 +785,7 @@ def build_pipeline(
     stop_event: Event,
     *,
     host: str | None = None,
+    warm_auto_language_detector: bool = True,
 ) -> ThreadManager:
     """Build a pool of pipeline units behind one server."""
     from speech_to_speech.api.openai_realtime.server import RealtimeServer
@@ -811,6 +812,7 @@ def build_pipeline(
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
+        warm_auto_language_detector=warm_auto_language_detector,
     )
 
     handlers: list[Any] = []
@@ -856,7 +858,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         tool_executor=tool_executor,
         tool_response_create=tool_response_create,
     )
-    server_manager = build_pipeline(args, stop_event, host="127.0.0.1")
+    server_manager = build_pipeline(args, stop_event, host="127.0.0.1", warm_auto_language_detector=False)
     if args.tts_backend.name == "phonon":
         from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
 
