@@ -82,6 +82,9 @@ SEND_LOOP_WAIT_TIMEOUT_S = 1.0
 # write (response announcement, speculative reopen grace), so re-check them at
 # the old poll cadence instead of the idle safety net (#692).
 SEND_LOOP_HOLD_RETRY_S = 0.01
+# How often the WebSocket receive loop stops waiting for the client to check
+# whether the server is shutting down.
+CLIENT_RECEIVE_POLL_S = 0.1
 # How long the release path waits for SESSION_END to propagate through the
 # handler chain back to output_queue before warning that the unit is stuck.
 # Tests monkeypatch this to a small value since their fixtures usually skip
@@ -690,13 +693,26 @@ def create_app(
 
             await send_ws_event(ws, unit.service.build_session_created(session_id))
 
-            while not stop_event.is_set():
-                try:
-                    raw = await asyncio.wait_for(ws.receive_json(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    continue
+            # One receive stays pending across polls of stop_event. Cancelling it
+            # on every poll timeout (asyncio.wait_for) can drop a client event:
+            # a transport that hands the message straight to the waiting receive
+            # (the anyio memory stream under Starlette's TestClient) loses it when
+            # the cancellation lands before the receive runs again.
+            receive_task: asyncio.Future[Any] | None = None
+            try:
+                while not stop_event.is_set():
+                    if receive_task is None:
+                        receive_task = asyncio.ensure_future(ws.receive_json())
+                    done, _ = await asyncio.wait({receive_task}, timeout=CLIENT_RECEIVE_POLL_S)
+                    if not done:
+                        continue
+                    raw = receive_task.result()
+                    receive_task = None
 
-                await _dispatch_client_event(unit, session_id, raw, transport)
+                    await _dispatch_client_event(unit, session_id, raw, transport)
+            finally:
+                if receive_task is not None:
+                    receive_task.cancel()
 
         except WebSocketDisconnect:
             logger.info(f"Client {session_id} disconnected from pipeline {unit.index}")
