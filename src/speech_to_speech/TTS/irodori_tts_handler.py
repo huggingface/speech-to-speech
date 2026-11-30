@@ -4,13 +4,9 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from math import gcd
 from pathlib import Path
 from threading import Event
 from typing import Any, Iterator
-
-import numpy as np
-import scipy.signal
 
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.handler_types import TTSOut
@@ -18,11 +14,11 @@ from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.speech_languages import SpeechLanguageCapabilities
 from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.pcm_blocks import padded_waveform_blocks
 from speech_to_speech.utils.utils import resolve_device
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_SAMPLE_RATE = 16000
 IRODORI_DEVICES = ("cuda", "xpu", "mps", "cpu")
 
 # With neither a caption nor a reference clip the model draws a new voice for every sentence.
@@ -124,26 +120,8 @@ class IrodoriTTSHandler(BaseTTSHandler):
         timer.first_provider_audio()
 
         source_sample_rate = int(result.sample_rate)
-        if source_sample_rate != PIPELINE_SAMPLE_RATE:
-            divisor = gcd(source_sample_rate, PIPELINE_SAMPLE_RATE)
-            audio = scipy.signal.resample_poly(
-                audio,
-                PIPELINE_SAMPLE_RATE // divisor,
-                source_sample_rate // divisor,
-            )
-
-        audio_int16 = np.clip(audio * 32768, -32768, 32767).astype(np.int16)
-
-        full_block_samples = (len(audio_int16) // self.blocksize) * self.blocksize
-        for offset in range(0, full_block_samples, self.blocksize):
+        for block in padded_waveform_blocks(audio, source_sample_rate, self.blocksize):
             if self._is_stale(cancel_generation):
                 logger.info("Irodori TTS output cancelled (interruption)")
                 return
-            yield audio_int16[offset : offset + self.blocksize]
-
-        if full_block_samples < len(audio_int16):
-            if self._is_stale(cancel_generation):
-                logger.info("Irodori TTS output cancelled (interruption)")
-                return
-            tail = audio_int16[full_block_samples:]
-            yield np.pad(tail, (0, self.blocksize - len(tail)))
+            yield block

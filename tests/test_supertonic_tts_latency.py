@@ -8,7 +8,6 @@ import pytest
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
-from speech_to_speech.TTS import supertonic_tts_handler as supertonic_module
 from speech_to_speech.TTS.supertonic_tts_handler import SupertonicTTSHandler
 
 
@@ -43,7 +42,7 @@ def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest
         clock[0] = 100.40
         return np.asarray(chunk, dtype=np.float32)
 
-    monkeypatch.setattr(supertonic_module.scipy.signal, "resample_poly", slow_resample)
+    monkeypatch.setattr("scipy.signal.resample_poly", slow_resample)
 
     handler = _handler()
     handler.tts.sample_rate = 44100

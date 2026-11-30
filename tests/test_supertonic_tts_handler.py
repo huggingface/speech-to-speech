@@ -9,7 +9,6 @@ import pytest
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, AudioOutput, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
-from speech_to_speech.TTS import supertonic_tts_handler as supertonic_module
 from speech_to_speech.TTS.supertonic_tts_handler import SupertonicTTSHandler
 from tests.turns import reopen
 
@@ -74,7 +73,7 @@ def test_process_normalizes_or_falls_back_from_pipeline_language_codes(
         languages.append(kwargs["lang"])
         return np.zeros((1, 4), dtype=np.float32), np.array([0.1])
 
-    monkeypatch.setattr(supertonic_module.scipy.signal, "resample_poly", lambda *_args: np.zeros(4))
+    monkeypatch.setattr("scipy.signal.resample_poly", lambda *_args: np.zeros(4))
     handler = make_handler(synthesize)
 
     list(handler.process(TTSInput(text="Hello", language_code=pipeline_code)))
@@ -92,7 +91,7 @@ def test_process_keeps_session_language_for_unsupported_detected_language(
         languages.append(kwargs["lang"])
         return np.zeros((1, 4), dtype=np.float32), np.array([0.1])
 
-    monkeypatch.setattr(supertonic_module.scipy.signal, "resample_poly", lambda *_args: np.zeros(4))
+    monkeypatch.setattr("scipy.signal.resample_poly", lambda *_args: np.zeros(4))
     handler = make_handler(synthesize)
 
     list(handler.process(TTSInput(text="Hello", selected_language="es", tts_language_code=detected)))
@@ -105,8 +104,7 @@ def test_process_clips_int16_audio_and_pads_the_tail(monkeypatch: pytest.MonkeyP
         return np.zeros((1, 3), dtype=np.float32), np.array([0.1])
 
     monkeypatch.setattr(
-        supertonic_module.scipy.signal,
-        "resample_poly",
+        "scipy.signal.resample_poly",
         lambda *_args: np.array([2.0, -2.0, 0.5], dtype=np.float32),
     )
     handler = make_handler(synthesize)
@@ -160,7 +158,7 @@ def test_process_checks_cancellation_before_padded_tail(monkeypatch: pytest.Monk
     def synthesize(**_kwargs):
         return np.zeros((1, 5), dtype=np.float32), np.array([0.1])
 
-    monkeypatch.setattr(supertonic_module.scipy.signal, "resample_poly", lambda *_args: np.zeros(5))
+    monkeypatch.setattr("scipy.signal.resample_poly", lambda *_args: np.zeros(5))
     handler = make_handler(synthesize, cancel_scope=cancel_scope)
     chunks = handler.process(TTSInput(text="Hello", language_code="en"))
 
