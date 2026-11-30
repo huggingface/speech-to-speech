@@ -44,6 +44,7 @@ from speech_to_speech.LLM.chat import (
     make_user_audio_message,
     make_user_message,
 )
+from speech_to_speech.LLM.compaction_prompt import build_compactor
 
 # ===================================================================
 # Helpers
@@ -182,6 +183,74 @@ class TestSystemMessages:
         chat.add_item(_system("first"))
         chat.add_item(_system("second"))
         assert chat.init_chat_message.content[0].text == "second"
+
+    def test_system_item_after_conversation_stays_in_order(self):
+        """A system item after a turn is not folded into the leading prompt.
+
+        llama.cpp continues a chat that ends on an assistant message, so hoisting
+        the item leaves the previous reply as a prefill and drops the new text.
+        """
+        chat = Chat(size=5)
+        chat.add_item(_system("You are helpful."))
+        chat.add_item(_user("check the weather"))
+        chat.add_ordered_function_call(_fc("c1", "get_weather", "{}"))
+        chat.add_item(_fco("c1", "sunny"))
+        chat.add_item(_assistant("It is sunny."))
+        announcement = "run #21 finished, tell the operator briefly"
+        chat.add_item(_system(announcement))
+
+        assert chat.init_chat_message is not None
+        assert chat.init_chat_message.content[0].text == "You are helpful."
+        assert [item.content[0].text for item in chat.buffer if item.type == "message" and item.role == "system"] == [
+            announcement
+        ]
+
+        chat.prepend_instructions("Speak briefly.")
+        transformers = chat.to_transformers_chat()
+        responses = chat.to_responses_api_chat()
+
+        assert [message["role"] for message in transformers] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "user",
+        ]
+        assert transformers[0]["content"] == "Speak briefly.\n\nYou are helpful."
+        assert announcement not in transformers[0]["content"]
+        assert transformers[-1] == {"role": "user", "content": f"[System message]\n{announcement}\n[/System message]"}
+        assert transformers[-2] == {"role": "assistant", "content": "It is sunny."}
+        assert responses[0]["role"] == "system"
+        assert announcement not in responses[0]["content"][0]["text"]
+        assert responses[-1]["role"] == "system"
+        assert responses[-1]["content"][0]["text"] == announcement
+
+    def test_system_item_does_not_make_an_open_tool_result_late(self):
+        chat = Chat(size=5)
+        chat.add_item(_user("do it"))
+        chat.add_ordered_function_call(_fc("c1", "lookup", "{}"))
+        chat.add_item(_user("anything else?"))
+        chat.add_item(_system("background note"))
+        chat.add_item(_fco("c1", "42"))
+
+        messages = chat.to_transformers_chat()
+
+        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "user"]
+        assert messages[2]["content"] == "42"
+        assert messages[-1]["content"] == "anything else?\n[System message]\nbackground note\n[/System message]"
+
+    def test_system_item_does_not_close_an_incomplete_tool_batch(self):
+        chat = Chat(size=5)
+        chat.add_item(_user("do both"))
+        chat.add_ordered_function_call(_fc("c1"))
+        chat.add_ordered_function_call(_fc("c2"))
+        chat.add_item(_fco("c1", "first"))
+        assert chat.has_incomplete_tool_batch()
+
+        chat.add_item(_system("note"))
+
+        assert chat.has_incomplete_tool_batch()
 
 
 # ===================================================================
@@ -1514,6 +1583,36 @@ class TestCompaction:
         _wait_thread(chat)
 
         assert chat.init_chat_message is sys_msg
+
+    def test_compaction_summarizes_mid_conversation_system_messages_once(self):
+        chat = Chat(size=2)
+        prompts = []
+
+        def summarize(system_prompt, user_prompt):
+            prompts.append(user_prompt)
+            return json.dumps({"user_summary": "User summary", "assistant_summary": "Assistant summary"})
+
+        compactor = build_compactor(summarize)
+        chat.add_item(_system("Leading instructions"))
+        for i in range(6):
+            chat.add_item(_user(f"question {i}"))
+            chat.add_item(_assistant(f"answer {i}"))
+            chat.add_item(_system(f"announcement {i}"))
+            chat.trim_if_needed(compactor)
+            _wait_thread(chat)
+
+        assert len(prompts) > 1
+        transcript = "\n".join(prompts)
+        for i in range(5):
+            assert transcript.count(f"System: announcement {i}") == 1
+            assert f"Assistant: answer {i}\n\nSystem: announcement {i}" in transcript
+        assert "Leading instructions" not in transcript
+        assert "announcement 5" not in transcript
+        messages = chat.to_responses_api_chat()
+        assert [m["content"][0]["text"] for m in messages if m.get("role") == "system"] == [
+            "Leading instructions",
+            "announcement 5",
+        ]
 
     def test_snapshot_strips_images(self):
         chat = Chat(size=2)

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import httpx2
 import numpy as np
 import pytest
-from openai import APIConnectionError, InternalServerError, RateLimitError
+from openai import APIConnectionError, InternalServerError, NotFoundError, RateLimitError
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall,
     RealtimeConversationItemFunctionCallOutput,
@@ -35,7 +35,13 @@ from openai.types.responses import ResponseFunctionToolCall
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_mod
 import speech_to_speech.LLM.chat_completions_language_model as ccm
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-from speech_to_speech.LLM.chat import Chat, make_system_message, make_user_audio_message, make_user_message
+from speech_to_speech.LLM.chat import (
+    Chat,
+    make_assistant_message,
+    make_system_message,
+    make_user_audio_message,
+    make_user_message,
+)
 from speech_to_speech.LLM.chat_completions_language_model import (
     ChatCompletionsApiModelHandler,
     _to_chat_tool_choice,
@@ -318,6 +324,91 @@ def test_build_extra_body_variants():
     assert f("http://x/v1", True, "") == {"chat_template_kwargs": {"enable_thinking": False}}  # empty effort ignored
     assert f("http://x/v1", False, None) is None
     assert f(None, True, None) is None
+
+
+def test_chat_completions_keeps_system_announcement_after_assistant():
+    chat = Chat(5)
+    chat.add_item(make_user_message("Weather?"))
+    chat.add_item(make_assistant_message("Sunny."))
+    chat.add_item(make_system_message("Run 21 finished."))
+
+    messages = ChatCompletionsApiModelHandler._chat_messages(chat)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "system"]
+    assert messages[-1]["content"] == "Run 21 finished."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_retry_when_provider_rejects_mid_history_system_role(stream):
+    handler = _make_handler(stream=stream)
+    chat = Chat(5)
+    chat.add_item(make_assistant_message("Sunny."))
+    announcement = chat.add_item(make_system_message("Run 21 finished."))
+    chat.add_item(
+        RealtimeConversationItemUserMessage(
+            type="message",
+            role="user",
+            content=[
+                UserContent(type="input_text", text="Which run?"),
+                UserContent(type="input_image", image_url="https://example.test/run.png"),
+            ],
+        )
+    )
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            raise NotFoundError(
+                "Error code: 404",
+                response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")),
+                body="System message must be at the beginning.",
+            )
+        if stream:
+            return _FakeStream([_chunk(content="Run 21."), _finish("stop")])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Run 21.", tool_calls=[]), finish_reason="stop")],
+            usage=None,
+        )
+
+    handler.client.chat.completions.create = create
+    text, _, _, _, end = _drive(handler, chat=chat, user=None, tool_choice="none")
+    assert end.error is None
+    assert text == "Run 21."
+    native, framed = requests
+    assert [m["role"] for m in native["messages"]] == ["system", "assistant", "system", "user"]
+    assert framed["messages"] == [
+        *native["messages"][:2],
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[System message]\nRun 21 finished.\n[/System message]\nWhich run?"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/run.png"}},
+            ],
+        },
+    ]
+    assert {k: v for k, v in framed.items() if k != "messages"} == {k: v for k, v in native.items() if k != "messages"}
+    assert chat.get_item(announcement.id).role == "system"
+
+
+@pytest.mark.parametrize("error,attempts", [("model not found", 1), ("System message must be at the beginning.", 2)])
+def test_template_fallback_propagates_provider_errors(error, attempts):
+    handler = _make_handler(stream=False)
+    chat = Chat(5)
+    chat.add_item(make_user_message("Hello"))
+    chat.add_item(make_system_message("Run 21 finished."))
+    requests = []
+
+    def reject(**kwargs):
+        requests.append(kwargs)
+        raise NotFoundError(
+            error, response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")), body=None
+        )
+
+    handler.client.chat.completions.create = reject
+    _, _, _, _, end = _drive(handler, chat=chat, user=None)
+    assert error in end.error
+    assert len(requests) == attempts
 
 
 def test_chat_messages_encodes_tool_arguments_as_string():
