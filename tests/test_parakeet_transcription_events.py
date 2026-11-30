@@ -122,23 +122,25 @@ def test_process_yields_partial_tagged_tuple(monkeypatch):
     assert result[0].text == "partial text"
 
 
-def test_progressive_update_skips_busy_mlx_lock_without_warning(monkeypatch, caplog):
-    from threading import Lock
+def test_progressive_update_skips_busy_mlx_lock_without_warning(caplog):
+    from concurrent.futures import ThreadPoolExecutor
 
     from speech_to_speech.utils import mlx_lock
 
-    lock = Lock()
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", lock)
     handler = object.__new__(ParakeetTDTSTTHandler)
     handler.enable_live_transcription = True
     handler.processing_final = False
     handler.backend = "mlx"
     handler._show_progressive_transcription = lambda audio: pytest.fail("progressive STT ran without the lock")
 
-    with lock, caplog.at_level(logging.DEBUG):
+    def transcribe():
         result = list(handler.process(VADAudio(audio=np.zeros(16000, dtype=np.float32), mode="progressive")))
         with mlx_lock.MLXLockContext(handler_name="ParakeetSTT-Final", timeout=0.01) as acquired:
             assert not acquired
+        return result
+
+    with ThreadPoolExecutor(1) as worker, mlx_lock.MLXLockContext(), caplog.at_level(logging.DEBUG):
+        result = worker.submit(transcribe).result(2)
 
     assert result == []
     assert "ParakeetSTT-Progressive: Failed to acquire MLX lock" in caplog.text
@@ -504,8 +506,8 @@ def test_on_session_end_resets_streaming_state():
 
 @pytest.mark.parametrize("outcome", ["timeout", "empty", "partial", "error"])
 def test_superseded_progressive_attempt_cleans_recreated_latency(monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
-    from threading import Lock
 
     import speech_to_speech.utils.mlx_lock as mlx_lock
     from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -547,15 +549,11 @@ def test_superseded_progressive_attempt_cleans_recreated_latency(monkeypatch, ou
         return "old partial" if outcome == "partial" else ""
 
     monkeypatch.setattr(handler, "_show_progressive_transcription", transcribe)
-    lock = Lock()
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", lock)
     if outcome == "timeout":
-        lock.acquire()
-    try:
+        with ThreadPoolExecutor(1) as worker, mlx_lock.MLXLockContext():
+            outputs = worker.submit(list, handler.process(old)).result(2)
+    else:
         outputs = list(handler.process(old))
-    finally:
-        if lock.locked():
-            lock.release()
 
     for output in outputs:
         assert not handler.should_emit_output(output)

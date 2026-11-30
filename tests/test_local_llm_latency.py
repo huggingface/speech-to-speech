@@ -1,5 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from threading import Event, Lock
+from threading import Event, Lock, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -10,8 +11,36 @@ from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.LLM.chat import Chat, make_user_message
 from speech_to_speech.LLM.language_model import LanguageModelHandler, VisionLanguageModelHandler
 from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
-from speech_to_speech.pipeline.messages import EndOfResponse, GenerateResponseRequest, LLMResponseChunk
+from speech_to_speech.pipeline.messages import (
+    EndOfResponse,
+    GenerateResponseRequest,
+    LLMResponseChunk,
+    ResponsePrefetchTransaction,
+)
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
+from speech_to_speech.utils.mlx_lock import MLXLockContext
+
+
+def _mlx_handler(handler_type):
+    handler = object.__new__(handler_type)
+    handler.backend = "mlx"
+    handler._generation_lock = Lock()
+    handler.model = object()
+    handler.tokenizer = SimpleNamespace(
+        apply_chat_template=lambda messages, tokenize, **kwargs: [1] if tokenize else "prompt",
+        encode=lambda text: [],
+    )
+    handler.processor = handler.tokenizer
+    handler.enable_thinking = False
+    handler.gen_kwargs = {"max_new_tokens": 16}
+    handler.cancel_scope = None
+    handler.speculative_turns = None
+    handler.stop_event = Event()
+    handler.enable_lang_prompt = False
+    handler.compactor = None
+    handler.stream_batch_sentences = 1
+    return handler
 
 
 @pytest.mark.parametrize("tail", [". How are you?", ""])
@@ -40,22 +69,7 @@ def test_local_ttft_precedes_sentence_batching_and_trailing_reply(monkeypatch, t
         pytest.fail("MLX generation called the PyTorch MPS allocator")
 
     monkeypatch.setattr(language_model.torch.mps, "empty_cache", unexpected_mps_cleanup)
-    handler = object.__new__(handler_type)
-    handler.backend = "mlx"
-    handler.model = object()
-    handler.tokenizer = SimpleNamespace(
-        apply_chat_template=lambda messages, tokenize, **kwargs: [1] if tokenize else "prompt",
-        encode=lambda text: [],
-    )
-    handler.processor = handler.tokenizer
-    handler.enable_thinking = False
-    handler.gen_kwargs = {"max_new_tokens": 16}
-    handler.cancel_scope = None
-    handler.speculative_turns = None
-    handler.stop_event = Event()
-    handler.enable_lang_prompt = False
-    handler.compactor = None
-    handler.stream_batch_sentences = 1
+    handler = _mlx_handler(handler_type)
     store = handler.turn_latency_store = TurnLatencyStore()
     chat = Chat(10)
     chat.add_item(make_user_message("Hi"))
@@ -94,7 +108,7 @@ def test_transformers_generation_honors_settings_and_reuses_streamer(monkeypatch
     )
     handler.streamer = language_model.TextIteratorStreamer(handler.tokenizer, timeout=0.01)
     handler._cancel_criteria = language_model._CancelCriteria()
-    handler._transformers_lock = Lock()
+    handler._generation_lock = Lock()
     handler.cancel_scope = language_model.CancelScope()
     handler.speculative_turns = None
     handler.stop_event = Event()
@@ -233,3 +247,72 @@ def test_transformers_stops_at_chat_end_before_generating_another_role(monkeypat
     assert model.generate(prompt, eos_token_id=2, **kwargs).tolist() == [[0, 3, 1, 4, 2]]
     continuation[1] = 2
     assert model.generate(prompt, **kwargs).tolist() == [[0, 3, 2]]
+
+
+@pytest.mark.parametrize("handler_type", [LanguageModelHandler, VisionLanguageModelHandler])
+@pytest.mark.parametrize("discard", [False, True])
+def test_mlx_generation_releases_lock_at_held_gate_and_owns_it_through_cleanup(monkeypatch, handler_type, discard):
+    handler = _mlx_handler(handler_type)
+    tracker = handler.speculative_turns = SpeculativeTurnTracker()
+    turn_id, revision = tracker.start_turn()
+    tracker._PENDING_REOPEN_HOLD_S = 10
+    tracker.begin_reopen_candidate(turn_id, revision)
+    waiting = Event()
+    wait_for_gate = tracker.wait_for_gate
+
+    def wait(*args, **kwargs):
+        waiting.set()
+        return wait_for_gate(*args, **kwargs)
+
+    monkeypatch.setattr(tracker, "wait_for_gate", wait)
+    monkeypatch.setattr(language_model, "MLXLockContext", MLXLockContext, raising=False)
+    stream = handler._mlx_generation_stream = object()
+    synchronized = []
+    cache_ownership = []
+
+    def other_can_acquire():
+        with MLXLockContext(timeout=0.05) as acquired:
+            return acquired
+
+    def clear_cache():
+        cache_ownership.append(not probe.submit(other_can_acquire).result(2))
+
+    monkeypatch.setattr("speech_to_speech.utils.mlx_lock._synchronize_mlx", synchronized.append)
+    mx = SimpleNamespace(clear_cache=clear_cache)
+    monkeypatch.setattr(language_model, "mx", mx, raising=False)
+
+    stream_threads = []
+
+    def tokens(*args, **kwargs):
+        stream_threads.append(get_ident())
+        try:
+            yield SimpleNamespace(text="First. ")
+            yield SimpleNamespace(text="Second. ")
+            if discard:
+                pytest.fail("advanced a discarded MLX prefetch")
+        finally:
+            stream_threads.append(get_ident())
+
+    monkeypatch.setattr(language_model, "mlx_stream_generate", tokens, raising=False)
+    monkeypatch.setattr(language_model, "mlx_vlm_stream_generate", tokens, raising=False)
+    chat = Chat(10)
+    chat.add_item(make_user_message("Hi"))
+    transaction = ResponsePrefetchTransaction()
+    ctx = language_model.StreamContext(turn_id=turn_id, turn_revision=revision, prefetch_transaction=transaction)
+    with ThreadPoolExecutor(1) as probe, ThreadPoolExecutor(1) as worker:
+        output = worker.submit(list, handler._generate(chat, None, None, ctx))
+        try:
+            assert waiting.wait(2)
+            assert other_can_acquire()
+            if discard:
+                transaction.discard()
+                assert len(stream_threads) == 1
+            assert handler._generation_lock.locked()  # Compaction shares the suspended generator's model.
+        finally:
+            tracker.cancel_reopen_candidate(turn_id)
+        assert [chunk.text for chunk in output.result(2)] == ["First."]
+        assert ctx.printable_text.strip() == "Second."
+    assert ctx.cancelled == discard
+    assert len(stream_threads) == 2 and stream_threads[0] == stream_threads[1]
+    assert synchronized == [stream]
+    assert cache_ownership == [True]
