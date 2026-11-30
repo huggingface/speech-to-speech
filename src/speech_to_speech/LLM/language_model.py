@@ -107,6 +107,8 @@ logger = logging.getLogger(__name__)
 
 def _add_chat_eos(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> None:
     """Keep model stop tokens and also stop at the tokenizer's chat boundary."""
+    # Qwen3.5-4B and -9B end chat turns with <|im_end|>, but their model configs
+    # only stop on <|endoftext|>, so generation can continue into the user's next turn.
     chat_eos = tokenizer.eos_token_id
     if chat_eos is None:
         return
