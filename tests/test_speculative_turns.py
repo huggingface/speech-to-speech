@@ -822,7 +822,7 @@ def test_smart_turn_result_sets_processing_delay_and_reopen_grace(complete, prob
     analyzer = _StaticSmartTurnAnalyzer(SmartTurnResult(complete=complete, probability=probability, inference_ms=12.5))
     handler.smart_turn_analyzer = analyzer
     (output,) = _drive_final_segment(handler)
-    assert output.processing_delay_s == pytest.approx(delay, abs=0.05)
+    assert output.processing_delay_s == (0.0 if delay == 0.0 else pytest.approx(delay, abs=0.05))
     grace = handler.speculative_turns._reopen_grace
     assert grace is not None
     assert grace.revision == 0
