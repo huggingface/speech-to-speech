@@ -154,6 +154,7 @@ def _make_handler(
 def test_warmup_uses_request_scoped_sdk_retries():
     handler = _make_handler()
 
+    assert handler.client.chat.completions.last_kwargs["max_completion_tokens"] == 64
     assert handler.client.last_options == {"max_retries": base_mod.WARMUP_MAX_RETRIES}
 
 
