@@ -294,13 +294,15 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     generate()
             except Exception as exc:
                 worker.error = exc
+                # Discard unfinalized cached tokens before ending the streamer so a
+                # failed turn neither decodes broken tokens nor emits a tail.
+                streamer.token_cache = []
+                streamer.print_len = 0
                 try:
                     streamer.end()
                 except Exception:
-                    # end() decodes the cached tokens, which can be what failed.
-                    # It raises before resetting, so reset here or the bad tokens are
-                    # decoded again with the next prompt. Then queue the stop marker
-                    # directly so the reader still wakes up.
+                    # Fallback if a streamer still raises inside end(); reset its
+                    # state and queue the stop marker directly so the reader wakes up.
                     streamer.token_cache = []
                     streamer.print_len = 0
                     streamer.next_tokens_are_prompt = True
@@ -317,7 +319,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         # for its queue timeout even though generation has already finished.
         if not ctx.stream_exhausted:
             try:
-                for _ in self.streamer:
+                for _ in worker.streamer:
                     pass
             except Empty:
                 pass
@@ -587,6 +589,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         ctx: StreamContext,
         runtime_config: RuntimeConfig | None = None,
         response: RealtimeResponseCreateParams | None = None,
+        *,
+        generation_failed: Callable[[], bool] | None = None,
     ) -> Iterator[LLMResponseChunk]:
         """Consume *token_iter*, accumulate text in *ctx*, yield sentence chunks."""
         # Keep the parsing buffer raw: speech filtering can invalidate JSON or
@@ -629,7 +633,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 break
             yield from chunks
 
-        if ctx.enter_code and ctx.end_code and not ctx.interrupted:
+        failed = generation_failed is not None and generation_failed()
+        if ctx.enter_code and ctx.end_code and not ctx.interrupted and not failed:
             # Pending tool syntax must not reach either the sentence-batch flush
             # below or process()'s final text chunk when generation ends early.
             for marker in (ctx.enter_code, JSON_TOOL_CALL_ENTER):
@@ -641,7 +646,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
                         ctx.printable_text = ctx.printable_text[:-length]
                         break
 
-        if ctx.sentence_batch and not ctx.interrupted:
+        if ctx.sentence_batch and not ctx.interrupted and not failed:
             if ctx.printable_text.strip():
                 leftover = ctx.printable_text.strip()
                 ctx.sentence_batch.append(remove_markdown(leftover) if wants_audio else leftover)
@@ -960,7 +965,15 @@ class LanguageModelHandler(BaseLanguageModelHandler):
             worker = self._start_transformers_generation(
                 self.streamer, lambda: self.pipe(chat_prompt, **self.gen_kwargs)
             )
-            yield from self._stream_tokens(self.streamer, gen, language_code, ctx, runtime_config, response)
+            yield from self._stream_tokens(
+                self.streamer,
+                gen,
+                language_code,
+                ctx,
+                runtime_config,
+                response,
+                generation_failed=lambda: worker.error is not None,
+            )
             self._finish_transformers_generation(worker, ctx)
             if self.device == "mps":
                 torch.mps.empty_cache()
@@ -1160,7 +1173,15 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                 self.streamer,
                 lambda: self.model.generate(**generate_kwargs),  # type: ignore[union-attr,operator]
             )
-            yield from self._stream_tokens(self.streamer, gen, language_code, ctx, runtime_config, response)
+            yield from self._stream_tokens(
+                self.streamer,
+                gen,
+                language_code,
+                ctx,
+                runtime_config,
+                response,
+                generation_failed=lambda: worker.error is not None,
+            )
             self._finish_transformers_generation(worker, ctx)
             if self.device == "mps":
                 torch.mps.empty_cache()

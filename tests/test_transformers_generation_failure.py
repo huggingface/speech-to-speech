@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from openai.types.realtime import RealtimeSessionCreateRequest
+from openai.types.realtime import RealtimeResponseCreateParams, RealtimeSessionCreateRequest
 
 import speech_to_speech.LLM.language_model as language_model
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
@@ -15,7 +15,7 @@ from speech_to_speech.pipeline.messages import EndOfResponse, GenerateResponseRe
 HANDLERS = [LanguageModelHandler, VisionLanguageModelHandler]
 
 
-def build_handler(handler_type, generate):
+def build_handler(handler_type, generate, *, stream_batch_sentences=1):
     handler = object.__new__(handler_type)
     handler.backend = "transformers"
     handler.device = "cpu"
@@ -32,7 +32,7 @@ def build_handler(handler_type, generate):
     handler.stop_event = Event()
     handler.enable_lang_prompt = False
     handler.compactor = None
-    handler.stream_batch_sentences = 1
+    handler.stream_batch_sentences = stream_batch_sentences
     handler.gen_kwargs = {"max_new_tokens": 16}
     handler.pipe = generate
     handler.model = SimpleNamespace(generate=generate)
@@ -41,12 +41,13 @@ def build_handler(handler_type, generate):
     return handler
 
 
-def run_turn(handler, timeout=5.0):
+def run_turn(handler, *, response=None, timeout=5.0):
     """Run one response on a thread so a hang fails the test instead of blocking it."""
     chat = Chat(10)
     chat.add_item(make_user_message("Hi"))
     request = GenerateResponseRequest(
         runtime_config=RuntimeConfig(chat=chat, session=RealtimeSessionCreateRequest(type="realtime")),
+        response=response,
     )
     outputs = []
     thread = threading.Thread(target=lambda: outputs.extend(handler.process(request)), daemon=True)
@@ -186,3 +187,60 @@ def test_failure_after_the_stream_ended_does_not_leak_into_the_next_turn(handler
     assert recovered[-1].error is None
     assert text_of(recovered) == "Second."
     assert handler.streamer.text_queue.empty()
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+@pytest.mark.parametrize(
+    ("emitted", "expected_text"),
+    [
+        ("Hello. Wor", ""),
+        ("One. Two. Three. Four. Wor", "One. Two. Three."),
+    ],
+)
+def test_mid_stream_failure_does_not_flush_buffered_sentence_batch(handler_type, emitted, expected_text):
+    """With the default sentence batch size (3), buffered sentences and partial words are dropped on failure."""
+
+    def generate(*args, **kwargs):
+        handler.streamer.on_finalized_text(emitted)
+        raise RuntimeError("CUDA out of memory")
+
+    handler = build_handler(handler_type, generate, stream_batch_sentences=3)
+
+    outputs = run_turn(handler)
+    assert text_of(outputs) == expected_text
+    assert isinstance(outputs[-1], EndOfResponse)
+    assert "CUDA out of memory" in outputs[-1].error
+    assert handler.streamer.text_queue.empty()
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+def test_mid_stream_failure_drops_unfinalized_token_cache_in_text_only_mode(handler_type):
+    """Unfinalized tokens sitting in token_cache must not be decoded and emitted when generation fails."""
+    turns = []
+
+    def generate(*args, **kwargs):
+        turns.append(1)
+        handler.streamer.put(torch.tensor([[1, 2]]))
+        if len(turns) == 1:
+            handler.streamer.put(torch.tensor([3]))
+            handler.streamer.put(torch.tensor([4]))
+            raise RuntimeError("CUDA out of memory")
+        handler.streamer.put(torch.tensor([5]))
+        handler.streamer.end()
+
+    handler = build_handler(handler_type, generate, stream_batch_sentences=3)
+    words = {1: "prompt", 2: " ", 3: "Hello.", 4: " Part", 5: "Recovered."}
+    handler.tokenizer.decode = lambda tokens, **kwargs: "".join(words[token] for token in tokens)
+    text_only = RealtimeResponseCreateParams(output_modalities=["text"])
+
+    failed = run_turn(handler, response=text_only)
+    assert text_of(failed) == "Hello. "
+    assert isinstance(failed[-1], EndOfResponse)
+    assert "CUDA out of memory" in failed[-1].error
+    assert handler.streamer.token_cache == []
+    assert handler.streamer.next_tokens_are_prompt is True
+
+    recovered = run_turn(handler, response=text_only)
+    assert text_of(recovered) == "Recovered."
+    assert isinstance(recovered[-1], EndOfResponse)
+    assert recovered[-1].error is None
