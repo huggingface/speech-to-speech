@@ -19,6 +19,7 @@ def build_handler(handler_type, generate, *, stream_batch_sentences=1):
     handler = object.__new__(handler_type)
     handler.backend = "transformers"
     handler.device = "cpu"
+    handler.enable_thinking = False
     handler.tokenizer = SimpleNamespace(
         apply_chat_template=lambda messages, tokenize, **kwargs: [1] if tokenize else "prompt",
         encode=lambda text: [1],

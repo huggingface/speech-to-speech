@@ -984,13 +984,13 @@ class LanguageModelHandler(BaseLanguageModelHandler):
         chat_messages = chat.to_transformers_chat()
         # Count the same prompt the model receives, generation prompt included.
         chat_input = self.tokenizer.apply_chat_template(
-            chat_messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
+            chat_messages, tokenize=True, add_generation_prompt=True, enable_thinking=self.enable_thinking
         )
         ctx.input_tokens += len(chat_input if isinstance(chat_input, list) else chat_input["input_ids"])  # type: ignore[index]
         logger.debug("Prompt token count: %d", ctx.input_tokens)
 
         chat_prompt = self.tokenizer.apply_chat_template(
-            chat_messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            chat_messages, tokenize=False, add_generation_prompt=True, enable_thinking=self.enable_thinking
         )
 
         if self.backend == "mlx":
