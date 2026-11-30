@@ -247,6 +247,7 @@ def _make_handler(
     )
     handler._prefetch_workers_lock = Lock()
     handler._prefetch_workers = set()
+    handler._detached_streaming = {}
     handler.stop_event = Event()
     handler._async_runner = None
     handler._async_client = None
@@ -567,6 +568,67 @@ def test_discarded_prefetch_does_not_block_on_provider_connect():
 
     release_request.set()
     assert response_closed.wait(timeout=1.0)
+
+
+def test_prefetch_worker_that_outlives_its_turn_closes_the_abandoned_streaming_client():
+    request_started = Event()
+    release_request = Event()
+
+    class LateStream:
+        def __iter__(self):
+            return iter(())
+
+        def close(self):
+            pass
+
+    def create(**kwargs):
+        request_started.set()
+        release_request.wait(timeout=5.0)
+        return LateStream()
+
+    handler = _make_handler(stream=True, cancel_scope=CancelScope())
+    handler.client = SimpleNamespace(responses=SimpleNamespace(create=create))
+    request = _make_request()
+    transaction = ResponsePrefetchTransaction()
+    request.prefetch_transaction = transaction
+    turn = Thread(target=lambda: list(handler.process(request)))
+
+    turn.start()
+    assert request_started.wait(timeout=1.0)
+    runner, client = handler._async_runner, handler._async_client
+    transaction.discard()
+    turn.join(timeout=base_openai_compatible_language_model.PREFETCH_WORKER_RELEASE_TIMEOUT_S + 2.0)
+    assert not turn.is_alive()
+    assert handler._async_runner is None
+    assert handler._async_client is None
+    client.close.assert_not_awaited()
+
+    release_request.set()
+    with handler._prefetch_workers_lock:
+        workers = list(handler._prefetch_workers)
+    for worker in workers:
+        worker.join(timeout=2.0)
+
+    client.close.assert_awaited_once()
+    with pytest.raises(RuntimeError):
+        runner.get_loop()
+
+
+def test_streaming_client_left_to_an_exited_worker_is_closed_at_once():
+    handler = _make_handler(stream=True)
+    handler._async_loop()
+    runner, client = handler._async_runner, handler._streaming_client()
+    worker = handler._start_prefetch_worker(lambda: None, name="test-worker")
+    worker.join(timeout=1.0)
+
+    handler._replace_streaming_client(worker)
+
+    assert handler._async_runner is None
+    assert handler._async_client is None
+    assert not handler._detached_streaming
+    client.close.assert_awaited_once()
+    with pytest.raises(RuntimeError):
+        runner.get_loop()
 
 
 def test_claimed_prefetch_cancel_does_not_block_on_provider_connect():
