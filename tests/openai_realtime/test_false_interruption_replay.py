@@ -774,6 +774,32 @@ def test_reply_the_client_stopped_itself_is_not_replayed_by_a_later_cough() -> N
         assert all("Second" not in message["content"] for message in chat.to_transformers_chat())
 
 
+@pytest.mark.parametrize(("min_words", "transcript"), [(1, ""), (2, "Okay.")])
+def test_reply_the_client_cancelled_while_it_played_is_not_sent_again(min_words: int, transcript: str) -> None:
+    # The reply had finished generating. The user presses stop: response.cancel with no response open.
+    with _ws_session(min_words=min_words) as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Count."))
+        _queue_reply(unit, sid, "rk", [("One two three", _tone(RATE * 2)), ("four five six.", _tone(RATE * 2))])
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        unit.session.transport._playback_end -= 1.0  # The client has played 1 s of the 4 s.
+        ws.send_json({"type": "response.cancel"})
+        _retrieve(ws, item_1)
+        assert st.retained_audio is None
+
+        _start_cough(unit, ws, sid, "turn_k")
+        assert st.suspended is None
+        events = _finish_cough(
+            unit, ws, "turn_k", transcript=transcript, drain="conversation.item.input_audio_transcription.completed"
+        )
+        assert "response.created" not in _types(events) and not st.in_response
+        if transcript:
+            _wait_for(lambda: not unit.text_prompt_queue.empty())
+            assert unit.text_prompt_queue.get(timeout=1).turn_id == "turn_k"
+            assert _history(chat)[-1] == ("user", None, transcript)
+
+
 def test_reply_that_was_really_interrupted_never_comes_back() -> None:
     with _ws_session() as (unit, ws, sid):
         st = unit.service._state(sid)
@@ -1313,6 +1339,33 @@ def test_replay_is_cancelled_like_live_output(monkeypatch: pytest.MonkeyPatch, h
         assert "The long rest." not in " ".join(str(message["content"]) for message in chat.to_transformers_chat())
 
 
+def test_noise_before_the_resumed_reply_has_new_output_keeps_its_generation() -> None:
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Tell me a story."))
+        _stream(unit, "rk", "Once upon a time.", seq=0)
+        item_1 = _added_id(_drain_until(ws, "response.output_audio.delta"))
+        gen = unit.cancel_scope.generation
+        # Noise in a gap of the speech synthesis: the client had played all that was delivered,
+        # so the resumed response opens with nothing to send yet.
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=2000)
+        _finish_cough(unit, ws, "turn_a", drain="response.created")
+
+        # More noise before the next sentence arrives: the generation is kept, not started over.
+        _start_cough(unit, ws, sid, "turn_b")
+        assert st.suspended is not None and st.suspended.response_key == "rk" and not st.suspended.reissue
+        assert unit.cancel_scope.generation == gen
+        _stream(unit, "rk", "There was a fox.", samples=RATE, seq=1)
+        _finish_stream(unit, "rk")
+        resumed = _finish_cough(unit, ws, "turn_b")
+        assert _transcript(resumed) == "There was a fox." and resumed[-1]["response"]["status"] == "completed"
+        assert unit.text_prompt_queue.empty()
+        assert chat.to_transformers_chat()[1:] == [
+            {"role": "assistant", "content": "Once upon a time. There was a fox."}
+        ]
+
+
 def test_playback_report_for_the_cut_item_after_resume_is_ignored() -> None:
     # Playback carried on in the new item, so the old one's cut is final:
     # a late report must not open a gap or an overlap between the two.
@@ -1510,6 +1563,41 @@ def test_disconnect_during_the_check_releases_the_pipeline() -> None:
             _wait_for(lambda: unit.session is None)
     finally:
         stop_event.set()
+
+
+@pytest.mark.asyncio
+async def test_webrtc_audio_the_client_cleared_is_not_sent_again() -> None:
+    from speech_to_speech.api.openai_realtime.webrtc_session import WEBRTC_SAMPLE_RATE, WebRTCSession
+
+    unit = _make_unit(min_words=2)
+    sid = unit.service.register()
+    st = unit.service._state(sid)
+    pc = Mock(sctp=None, close=AsyncMock())
+    pc.getTransceivers.return_value = []
+    rtc = WebRTCSession(pc, on_client_event=AsyncMock(), on_audio=Mock(), on_open=AsyncMock(), on_closed=Mock())
+    unit.session = SessionState(transport=rtc, session_id=sid)
+    chat = st.runtime_config.chat
+    chat.add_item(make_user_message("Count."))
+    stop_event = ThreadingEvent()
+    app = router_module.create_app(pool=[unit], stop_event=stop_event)
+    async with app.router.lifespan_context(app):
+        _queue_reply(unit, sid, "rk", [("One two three", _tone(RATE * 2)), ("four five six.", _tone(RATE * 2))])
+        await _await_for(lambda: "rk" in st.closed_response_keys)
+        del rtc._track._buffer[: WEBRTC_SAMPLE_RATE * 2]  # The peer has played 1 s of the 4 s.
+        # The user presses stop: the sequence the Realtime reference gives for cutting off audio.
+        for event in ({"type": "response.cancel"}, {"type": "output_audio_buffer.clear"}):
+            await router_module._dispatch_client_event(unit, sid, event, rtc, transport_kind="webrtc")
+        assert rtc._track.buffered_bytes == 0 and st.retained_audio is None
+
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_k", turn_revision=0))
+        unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_k", turn_revision=0, duration_s=0.3))
+        unit.text_output_queue.put(TranscriptionCompletedEvent(transcript="Thanks.", turn_id="turn_k", turn_revision=0))
+        await _await_for(lambda: not unit.text_prompt_queue.empty())
+        assert unit.text_prompt_queue.get(timeout=1).turn_id == "turn_k"
+        assert rtc._track.buffered_bytes == 0 and st.suspended is None and not st.in_response
+        assert _history(chat)[-1] == ("user", None, "Thanks.")
+        stop_event.set()
+    await rtc.close()
 
 
 @pytest.mark.asyncio

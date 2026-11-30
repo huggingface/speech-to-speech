@@ -1446,7 +1446,7 @@ class ResponseHandler(RealtimeBaseHandler):
             or st.pending_function_calls
         ):
             return None
-        if not st.pending_text_outputs:
+        if not st.pending_text_outputs and not st.carries_on_reply:
             # Nothing was delivered yet: the generation is cancelled as usual
             # and requested again if the turn is dismissed.
             return self._suspend(SuspendedReply(turn_id, reissue=True, response_params=st.current_response_params))
@@ -1457,7 +1457,9 @@ class ResponseHandler(RealtimeBaseHandler):
         return self._suspend(
             SuspendedReply(
                 turn_id,
-                item_id=str(st.pending_text_outputs[-1]["item_id"]),
+                # A response that carries a reply on may have sent nothing of
+                # its own yet. Its generation is kept all the same.
+                item_id=str(st.pending_text_outputs[-1]["item_id"]) if st.pending_text_outputs else None,
                 response_key=st.current_response_key,
                 response_turn=turn,
                 response_params=st.current_response_params,
@@ -1533,7 +1535,8 @@ class ResponseHandler(RealtimeBaseHandler):
 
     def _replay_parts(self, st: ConnState, reply: SuspendedReply) -> tuple[str, list[tuple[str, bytes]] | None]:
         """Return what was heard of the cut item and the parts that carry it on (see ``replay_plan``)."""
-        assert reply.item_id is not None
+        if reply.item_id is None:
+            return "", []  # Nothing had been delivered when it was suspended.
         heard, unheard, cut = self._split_at_cut(st, reply.item_id)
         audio = st.retained_audio
         return heard, replay_plan(unheard, cut, audio if audio is not None and audio.item_id == reply.item_id else None)
@@ -1595,14 +1598,20 @@ class ResponseHandler(RealtimeBaseHandler):
         reply.dismissed = self._can_carry_on(st, reply)
         return not reply.dismissed
 
-    def drop_suspended(self, conn_id: str) -> SuspendedReply | None:
-        """Let an interruption stand: forget the suspended reply and close its generation."""
+    def drop_suspended(self, conn_id: str, *, playback_stopped: bool = False) -> SuspendedReply | None:
+        """Let an interruption stand: forget the suspended reply and close its generation.
+
+        With *playback_stopped* the client cut the newest reply's audio off
+        itself, so that audio is forgotten even when no reply is suspended.
+        """
         st = self._state(conn_id)
         reply, st.suspended = st.suspended, None
+        if reply is not None or playback_stopped:
+            # A reply that was really interrupted, or stopped, never comes back.
+            st.retained_audio = None
         if reply is None:
             return None
         self._release_turn()
-        st.retained_audio = None  # A reply that was really interrupted never comes back.
         if reply.response_key is not None:
             self._service.close_response_key(conn_id, reply.response_key)
             if self._service.speculative_turns is not None:
@@ -1618,7 +1627,7 @@ class ResponseHandler(RealtimeBaseHandler):
         """
         st = self._state(conn_id)
         reply = st.suspended
-        assert reply is not None and reply.item_id is not None
+        assert reply is not None and not reply.reissue
         heard, parts = self._replay_parts(st, reply)
         if parts is None or not (parts or reply.response_key is not None):
             return None
@@ -1627,8 +1636,9 @@ class ResponseHandler(RealtimeBaseHandler):
         # The cut item is final from here: playback carries on in a new item,
         # so a later playback report for the old one no longer applies.
         st.retained_audio = None
-        st.assistant_audio_segments.pop(reply.item_id, None)
-        st.assistant_audio_cuts.pop(reply.item_id, None)
+        if reply.item_id is not None:
+            st.assistant_audio_segments.pop(reply.item_id, None)
+            st.assistant_audio_cuts.pop(reply.item_id, None)
         st.current_response_id = _generate_id("resp")
         # A reply whose generation had ended gets a key for the output that is
         # sent again, which is then held and cancelled like any other output.

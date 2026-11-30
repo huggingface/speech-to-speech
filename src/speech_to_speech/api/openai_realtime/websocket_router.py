@@ -423,10 +423,13 @@ def _cancel_response_pipeline(unit: PipelineUnit, session_id: str) -> None:
     unit.response_playing.clear()
 
 
-def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str) -> None:
-    """Let an interruption stand: cancel the generation its suspended reply kept alive."""
+def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str, *, playback_stopped: bool = False) -> None:
+    """Let an interruption stand: cancel the generation its suspended reply kept alive.
+
+    *playback_stopped* says the client itself cut off the audio it was playing.
+    """
     try:
-        reply = unit.service.response.drop_suspended(session_id)
+        reply = unit.service.response.drop_suspended(session_id, playback_stopped=playback_stopped)
     except KeyError:  # The session was unregistered meanwhile.
         return
     if reply is None:
@@ -588,7 +591,7 @@ async def _dispatch_client_event(
                 ]
             )
             return
-        _drop_suspended_reply(unit, session_id, "output_audio_buffer.clear")
+        _drop_suspended_reply(unit, session_id, "output_audio_buffer.clear", playback_stopped=True)
         _flush_queue(unit.output_queue, preserve=_keep_non_audio_output)
         # The send loop may have stashed an audio chunk it pulled while batching;
         # it is consumed before the queue, so drop it too. Only touch the session
@@ -647,7 +650,7 @@ async def _dispatch_client_event(
                 service.response.mark_response_created_sent(session_id, response_key)
 
     elif isinstance(event, ResponseCancelEvent):
-        _drop_suspended_reply(unit, session_id, "response.cancel")
+        _drop_suspended_reply(unit, session_id, "response.cancel", playback_stopped=True)
         st = service._state(session_id)
         had_response = st.in_response or st.response_pending
         if had_response:
