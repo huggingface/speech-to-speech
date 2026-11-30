@@ -1199,12 +1199,7 @@ class ResponseHandler(RealtimeBaseHandler):
         """Remove the unplayed part of an assistant reply from model history."""
         st = self._state(conn_id)
         audio = st.retained_audio
-        if (
-            audio is not None
-            and audio.item_id == event.item_id
-            and st.suspended is None
-            and audio.speech_turn_id is None
-        ):
+        if audio is not None and audio.item_id == event.item_id and st.suspended is None:
             # No speech is being settled for this item, so the client stopped
             # it itself: its audio must not be sent again.
             st.retained_audio = None
@@ -1212,7 +1207,7 @@ class ResponseHandler(RealtimeBaseHandler):
         self._truncate_audio_item(conn_id, event.item_id, played_samples, "client playback position")
         # The server's estimate may have taken the item for played when speech
         # started. This report is the client's own account of what was left.
-        self._suspend_finished_reply(conn_id)
+        self._confirm_cut(st)
 
     def truncate_unplayed_audio(self, conn_id: str, unplayed_ms: float) -> None:
         """Remove audio the client did not play from the newest items."""
@@ -1470,7 +1465,7 @@ class ResponseHandler(RealtimeBaseHandler):
 
     def _suspend(self, reply: SuspendedReply) -> SuspendedReply:
         """Make the interrupting turn's transcript urgent: a reply now waits on it."""
-        if self._service.speculative_turns is not None:
+        if reply.confirmed and self._service.speculative_turns is not None:
             self._service.speculative_turns.expedite(reply.turn_id)
         return reply
 
@@ -1484,7 +1479,9 @@ class ResponseHandler(RealtimeBaseHandler):
 
         A queued reply has delivered nothing: the caller cancels it and it is
         requested again if the turn is dismissed. A finished reply the client
-        was still playing has unheard audio to send again.
+        was still playing has unheard audio to send again. Whether it was
+        still playing may only show in the client's playback report, so the
+        newest finished reply is suspended either way.
         """
         st = self._state(conn_id)
         if st.suspended is not None or st.in_response:
@@ -1502,28 +1499,25 @@ class ResponseHandler(RealtimeBaseHandler):
             return
         # Only the newest audio item can be the one this speech cut.
         if audio is not None and audio.item_id == next(reversed(st.assistant_audio_segments), None):
-            audio.speech_turn_id = event.turn_id
             st.retained_audio = audio
-            self._suspend_finished_reply(conn_id)
-
-    def _suspend_finished_reply(self, conn_id: str) -> None:
-        """Suspend the newest finished reply if the speech after it left part of it unheard."""
-        st = self._state(conn_id)
-        audio = st.retained_audio
-        if st.suspended is not None or st.in_response or audio is None or audio.speech_turn_id is None:
-            return
-        if audio.item_id not in st.assistant_audio_cuts:
-            return  # Nothing reported it cut: not the server's estimate, nor the client.
-        _heard, unheard, _cut = self._split_at_cut(st, audio.item_id)
-        if any(text for text, _start, _end in unheard):
-            st.suspended = self._suspend(
-                SuspendedReply(
-                    audio.speech_turn_id,
-                    item_id=audio.item_id,
-                    response_params=audio.response_params,
-                    continues=st.runtime_config.chat.continued_reply(audio.item_id),
-                )
+            st.suspended = SuspendedReply(
+                event.turn_id,
+                item_id=audio.item_id,
+                response_params=audio.response_params,
+                continues=st.runtime_config.chat.continued_reply(audio.item_id),
+                confirmed=False,
             )
+            self._confirm_cut(st)
+
+    def _confirm_cut(self, st: ConnState) -> None:
+        """Note that a playback position shows the speech cut a suspended finished reply short."""
+        reply = st.suspended
+        if reply is None or reply.confirmed or reply.item_id not in st.assistant_audio_cuts:
+            return  # No position yet: neither the server's estimate nor the client reported one.
+        _heard, unheard, _cut = self._split_at_cut(st, reply.item_id)
+        if any(text or end > start for text, start, end in unheard):
+            reply.confirmed = True
+            self._suspend(reply)
 
     @staticmethod
     def _split_at_cut(st: ConnState, item_id: str) -> tuple[str, list[tuple[str, int, int]], int]:
@@ -1545,10 +1539,12 @@ class ResponseHandler(RealtimeBaseHandler):
         """Whether *reply* has anything to send if its interruption is dismissed."""
         if reply.reissue:
             return True
+        if not reply.confirmed:
+            return False  # The reply had been played, as far as anyone reported.
         _heard, parts = self._replay_parts(st, reply)
         # A reply still generating carries on with new output. A finished one
-        # needs words the client did not hear.
-        return parts is not None and (reply.response_key is not None or any(text for text, _pcm in parts))
+        # needs audio or words the client did not hear.
+        return parts is not None and (reply.response_key is not None or bool(parts))
 
     def note_interrupting_event(self, conn_id: str, event: PipelineEvent) -> bool:
         """Advance a suspended reply with an event of the turn that interrupted it.
@@ -1558,19 +1554,6 @@ class ResponseHandler(RealtimeBaseHandler):
         st = self._state(conn_id)
         reply = st.suspended
         if reply is None:
-            audio = st.retained_audio
-            if (
-                audio is not None
-                and audio.speech_turn_id is not None
-                and getattr(event, "turn_id", None) == audio.speech_turn_id
-                and (
-                    isinstance(event, (TranscriptionCompletedEvent, TranscriptionFailedEvent, AudioInputCompletedEvent))
-                    or (isinstance(event, SpeechStoppedEvent) and event.discarded)
-                )
-            ):
-                # The speech after the reply is settled, and no playback
-                # report showed that it had cut the reply.
-                st.retained_audio = None
             return False
         if isinstance(event, SpeechStartedEvent):
             # Speech carries on, in the same turn or a new one: its transcript decides.

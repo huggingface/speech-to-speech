@@ -1190,6 +1190,26 @@ def test_noise_before_the_resumed_reply_has_new_output_keeps_its_generation() ->
         assert chat.to_transformers_chat()[1]["content"] == "Once upon a time. There was a fox."
 
 
+def test_unheard_audio_whose_words_count_as_heard_is_sent_again() -> None:
+    # The client had played all that was delivered of a sentence still being
+    # synthesized, so all its words count as heard. The rest of its audio
+    # follows in an item without transcript, which more noise can cut again.
+    with _ws_session(ask="Tell me the number.") as (unit, ws, st, chat):
+        item_1 = _start_reply(unit, ws, "It is 1999 2024 3050.", samples=RATE * 4, seq=0)
+        _wait_for(lambda: sum(segment[1] for segment in st.assistant_audio_segments[item_1]) == RATE * 4)
+        _start_cough(unit, ws, "turn_a", item_id=item_1, played_ms=4000)
+        tags = {"response_key": "rk", "cancel_generation": unit.cancel_scope.generation}
+        unit.output_queue.put(AudioOutput(audio=_tone(RATE * 3), **tags))
+        _finish_stream(unit, "rk")
+        first = _finish_cough(unit, ws, "turn_a")
+        assert _transcript(first) == "" and _replayed_s(first) == pytest.approx(3.0)
+
+        _start_cough(unit, ws, "turn_b", item_id=_added_id(first), played_ms=1000)
+        second = _finish_cough(unit, ws, "turn_b")
+        assert 2.0 <= _replayed_s(second) <= 2.65 and second[-1]["response"]["status"] == "completed"
+        assert chat.to_transformers_chat()[1]["content"] == "It is 1999 2024 3050."
+
+
 def test_playback_report_for_the_cut_item_after_resume_is_ignored() -> None:
     # Playback carried on in the new item, so the old one's cut is final:
     # a late report must not open a gap or an overlap between the two.
@@ -1214,10 +1234,10 @@ def test_playback_report_after_the_servers_estimate_ran_out_still_resumes(report
         unit.session.transport._playback_end = 0.0  # By the server's clock all of it has played.
         unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_p", turn_revision=0))
         _drain_until(ws, "input_audio_buffer.speech_started")
-        assert st.suspended is None
+        assert st.suspended is not None and not st.suspended.confirmed
         if report_in_time:
             _truncate(ws, item_1, 1000)
-            _wait_for(lambda: st.suspended is not None)
+            _wait_for(lambda: st.suspended is not None and st.suspended.confirmed)
             assert _transcript(_finish_cough(unit, ws, "turn_p")) == "four five six."
             assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": full}]
         else:
@@ -1226,6 +1246,39 @@ def test_playback_report_after_the_servers_estimate_ran_out_still_resumes(report
             _truncate(ws, item_1, 1000)
             _retrieve(ws, item_1)
             assert st.suspended is None and st.retained_audio is None
+
+
+@pytest.mark.parametrize("closed_by", ["timeout", "recovery disabled"])
+def test_playback_report_that_comes_too_late_resumes_nothing(closed_by: str) -> None:
+    # Waiting for the client's report ends like any suspension: with the
+    # transcript's timeout, or when the client turns recovery off.
+    with _ws_session(ask="Count.", min_words=2, timeout_ms=100) as (unit, ws, st, chat):
+        item_1, _ = _play(unit, ws, [("One two three", _tone(RATE)), ("four five six.", _tone(RATE))])
+        unit.session.transport._playback_end = 0.0  # By the server's clock all of it has played.
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_p", turn_revision=0))
+        _drain_until(ws, "input_audio_buffer.speech_started")
+        if closed_by == "timeout":
+            unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_p", turn_revision=0, duration_s=0.3))
+            time.sleep(0.25)
+        else:
+            ws.send_json(_td_update(min_interruption_words=0))
+            _drain_until(ws, "session.updated")
+        _truncate(ws, item_1, 1000)
+        _retrieve(ws, item_1)
+        assert st.suspended is None and st.retained_audio is None
+
+        if closed_by == "timeout":
+            unit.text_output_queue.put(
+                TranscriptionCompletedEvent(transcript="Yes.", turn_id="turn_p", turn_revision=0)
+            )
+            assert unit.text_prompt_queue.get(timeout=2).turn_id == "turn_p"
+            assert _history(chat)[-1] == ("user", None, "Yes.")
+        else:
+            # A segment the VAD drops would bring a suspended reply back.
+            unit.text_output_queue.put(SpeechStoppedEvent(turn_id="turn_p", turn_revision=0, discarded=True))
+            unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_q", turn_revision=0))
+            assert "response.created" not in _types(_drain_until(ws, "input_audio_buffer.speech_started"))
+        assert not st.in_response
 
 
 @pytest.mark.parametrize(
@@ -1251,6 +1304,21 @@ def test_turn_after_a_fully_played_reply_is_never_dismissed(
             assert unit.text_prompt_queue.get(timeout=2).turn_id == "turn_y"
         heard = [message["content"] for message in chat.to_transformers_chat()]
         assert heard == ["Ready?", full, transcript][: 3 if transcript else 2]
+
+
+def test_text_that_never_got_audio_does_not_make_a_played_reply_look_cut() -> None:
+    # Only a playback position can show that speech cut a finished reply.
+    with _ws_session(ask="Ready?", min_words=2) as (unit, ws, st, chat):
+        _start_reply(unit, ws, "Shall we start now?", samples=RATE, seq=0)
+        _stream(unit, "rk", "Okay.", samples=0, seq=1)
+        _finish_stream(unit, "rk")
+        _drain_until(ws, "response.done")
+        unit.session.transport._playback_end = 0.0  # By the server's clock all of it has played.
+        _start_cough(unit, ws, "turn_y")
+        assert st.suspended is not None and not st.suspended.confirmed
+        _end_speech(unit, "turn_y", "Yes.")
+        assert unit.text_prompt_queue.get(timeout=2).turn_id == "turn_y"
+        assert _history(chat)[-1] == ("user", None, "Yes.") and not st.in_response
 
 
 def test_long_reply_resumes_from_where_the_client_stopped() -> None:

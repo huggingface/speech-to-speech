@@ -436,7 +436,8 @@ def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str, *, p
         return
     if reply.response_key is not None:
         _cancel_response_pipeline(unit, session_id)
-    logger.info("Pipeline %d: interruption stands (%s), suspended reply dropped", unit.index, reason)
+    if reply.confirmed:  # Otherwise the reply had been played, and this was an ordinary turn.
+        logger.info("Pipeline %d: interruption stands (%s), suspended reply dropped", unit.index, reason)
 
 
 async def _resume_suspended_reply(unit: PipelineUnit, session: SessionState, transport: SessionTransport) -> None:

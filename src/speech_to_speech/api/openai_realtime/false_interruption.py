@@ -86,9 +86,6 @@ class RetainedAudio:
     # Parameters of the response that delivered the item. The response that
     # carries it on uses them again.
     response_params: Any = None
-    # Speech that started once the server took the item for played. The
-    # client's own playback report can still show that it cut the item.
-    speech_turn_id: str | None = None
 
     @property
     def end(self) -> int:
@@ -134,6 +131,11 @@ class SuspendedReply:
     # The turn had too few words. The reply carries on as soon as the turn is
     # closed, which waits only for resumed speech that VAD is still checking.
     dismissed: bool = False
+    # False while nothing shows that the speech cut the reply short: the server
+    # took a finished reply for played, and only the client's playback report
+    # can still say otherwise. Such a turn is not hurried, and is dismissed
+    # only if that report comes before it is settled.
+    confirmed: bool = True
 
 
 def replay_plan(
