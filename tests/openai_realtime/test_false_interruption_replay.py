@@ -1306,16 +1306,24 @@ def test_turn_after_a_fully_played_reply_is_never_dismissed(
         assert heard == ["Ready?", full, transcript][: 3 if transcript else 2]
 
 
-def test_text_that_never_got_audio_does_not_make_a_played_reply_look_cut() -> None:
-    # Only a playback position can show that speech cut a finished reply.
+@pytest.mark.parametrize("estimate_left_s", [0.0, 0.3])
+def test_text_that_never_got_audio_is_not_worth_dismissing_a_turn(estimate_left_s: float) -> None:
+    # A finished reply carries on only with audio the client did not hear.
     with _ws_session(ask="Ready?", min_words=2) as (unit, ws, st, chat):
-        _start_reply(unit, ws, "Shall we start now?", samples=RATE, seq=0)
+        item_1 = _start_reply(unit, ws, "Shall we start now?", samples=RATE, seq=0)
         _stream(unit, "rk", "Okay.", samples=0, seq=1)
         _finish_stream(unit, "rk")
         _drain_until(ws, "response.done")
-        unit.session.transport._playback_end = 0.0  # By the server's clock all of it has played.
-        _start_cough(unit, ws, "turn_y")
-        assert st.suspended is not None and not st.suspended.confirmed
+        transport = unit.session.transport
+        transport._playback_end = transport._clock() + estimate_left_s  # What the server takes for unplayed.
+        if estimate_left_s:
+            # The server's estimate confirms an interruption, but the client had played all the audio.
+            _start_cough(unit, ws, "turn_y", item_id=item_1, played_ms=1000)
+            assert st.suspended is not None and st.suspended.confirmed
+        else:
+            # Without a playback position that says so, the reply does not even count as cut.
+            _start_cough(unit, ws, "turn_y")
+            assert st.suspended is not None and not st.suspended.confirmed
         _end_speech(unit, "turn_y", "Yes.")
         assert unit.text_prompt_queue.get(timeout=2).turn_id == "turn_y"
         assert _history(chat)[-1] == ("user", None, "Yes.") and not st.in_response

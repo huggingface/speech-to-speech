@@ -1515,7 +1515,7 @@ class ResponseHandler(RealtimeBaseHandler):
         if reply is None or reply.confirmed or reply.item_id not in st.assistant_audio_cuts:
             return  # No position yet: neither the server's estimate nor the client reported one.
         _heard, unheard, _cut = self._split_at_cut(st, reply.item_id)
-        if any(text or end > start for text, start, end in unheard):
+        if any(end > start for _text, start, end in unheard):
             reply.confirmed = True
             self._suspend(reply)
 
@@ -1528,12 +1528,21 @@ class ResponseHandler(RealtimeBaseHandler):
         return heard, unheard, cut
 
     def _replay_parts(self, st: ConnState, reply: SuspendedReply) -> tuple[str, list[tuple[str, bytes]] | None]:
-        """Return what was heard of the cut item and the parts that carry it on (see ``replay_plan``)."""
+        """Return what was heard of the cut item and the parts that carry it on (see ``replay_plan``).
+
+        The parts are ``None`` when the reply cannot carry on. A reply still
+        generating always can, with new output, unless its unplayed audio is no
+        longer retained. A finished one needs audio the client did not hear:
+        transcript that never got audio is no reason to dismiss a turn.
+        """
         if reply.item_id is None:
             return "", []  # Nothing had been delivered when it was suspended.
         heard, unheard, cut = self._split_at_cut(st, reply.item_id)
         audio = st.retained_audio
-        return heard, replay_plan(unheard, cut, audio if audio is not None and audio.item_id == reply.item_id else None)
+        parts = replay_plan(unheard, cut, audio if audio is not None and audio.item_id == reply.item_id else None)
+        if reply.response_key is None and not any(pcm for _text, pcm in parts or []):
+            parts = None
+        return heard, parts
 
     def _can_carry_on(self, st: ConnState, reply: SuspendedReply) -> bool:
         """Whether *reply* has anything to send if its interruption is dismissed."""
@@ -1541,10 +1550,7 @@ class ResponseHandler(RealtimeBaseHandler):
             return True
         if not reply.confirmed:
             return False  # The reply had been played, as far as anyone reported.
-        _heard, parts = self._replay_parts(st, reply)
-        # A reply still generating carries on with new output. A finished one
-        # needs audio or words the client did not hear.
-        return parts is not None and (reply.response_key is not None or bool(parts))
+        return self._replay_parts(st, reply)[1] is not None
 
     def note_interrupting_event(self, conn_id: str, event: PipelineEvent) -> bool:
         """Advance a suspended reply with an event of the turn that interrupted it.
@@ -1612,7 +1618,7 @@ class ResponseHandler(RealtimeBaseHandler):
         reply = st.suspended
         assert reply is not None and not reply.reissue
         heard, parts = self._replay_parts(st, reply)
-        if parts is None or not (parts or reply.response_key is not None):
+        if parts is None:
             return None
         st.suspended = None
         self._release_turn()
