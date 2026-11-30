@@ -134,6 +134,10 @@ def backend_language_capabilities(
             # FunASR exposes the resolved checkpoint directory after expanding its model alias.
             languages = _checkpoint_languages(getattr(model, "model_path", None))
             if languages is not None:
+                # The default ModelScope Paraformer card uses "cn" for Mandarin.
+                if "cn" in languages:
+                    languages.remove("cn")
+                    languages.add("zh")
                 auto = len(languages) > 1
             elif config.get("model_name") == "paraformer-zh":
                 languages, auto = {"zh"}, False

@@ -115,13 +115,15 @@ def test_parakeet_session_language_selection_remains_unsupported():
         (["--stt", "openai", "--tts", "pocket"], "en", None),
         (["--stt", "openai", "--tts", "pocket"], "es", "not supported by the active TTS"),
         (["--stt", "openai", "--tts", "chatTTS"], "zh", None),
+        (["--stt", "paraformer", "--tts", "openai"], "zh", None),
+        (["--stt", "paraformer", "--tts", "openai"], "cn", "not supported by the active STT"),
         (["--stt", "openai-realtime", "--tts", "openai"], "es", 'send "auto"'),
         (["--stt", "openai-realtime", "--openai_realtime_stt_language", "en", "--tts", "openai"], "en", None),
         (["--stt", "openai-realtime", "--openai_realtime_stt_language", "en", "--tts", "openai"], "es", "startup"),
         (["--stt", "vllm-realtime", "--stt_supported_languages", "en", "es", "--tts", "openai"], "en", None),
     ],
 )
-def test_session_language_hint_keeps_bundled_settings_atomic(monkeypatch, cli, language, expected_error):
+def test_session_language_hint_keeps_bundled_settings_atomic(monkeypatch, tmp_path, cli, language, expected_error):
     from starlette.testclient import TestClient
 
     from speech_to_speech.api.openai_realtime.websocket_router import create_app
@@ -133,6 +135,9 @@ def test_session_language_hint_keeps_bundled_settings_atomic(monkeypatch, cli, l
     if args.stt_backend.name == "parakeet-tdt":
         handlers[1] = ParakeetTDTSTTHandler.__new__(ParakeetTDTSTTHandler)
         handlers[1].model_name = "nvidia/parakeet-tdt-0.6b-v3"
+    if args.stt_backend.name == "paraformer":
+        (tmp_path / "README.md").write_text("---\nlanguage:\n- cn\n---\n")
+        handlers[1].model = SimpleNamespace(model_path=tmp_path)
     if args.tts_backend.name == "pocket":
         handlers[-1] = PocketTTSHandler.__new__(PocketTTSHandler)
         handlers[-1].language = "english"
@@ -150,6 +155,8 @@ def test_session_language_hint_keeps_bundled_settings_atomic(monkeypatch, cli, l
     with TestClient(create_app(pool=[unit], stop_event=Event())) as client:
         pipeline = client.get("/v1/realtime/capabilities").json()["pipelines"][0]
         assert pipeline["conversation"]["selectable_languages"] == []
+        if args.stt_backend.name == "paraformer":
+            assert pipeline["stt"]["languages"] == [{"code": "zh", "name": "chinese"}]
         with client.websocket_connect("/v1/realtime") as ws:
             ws.receive_json()
             ws.send_json(
