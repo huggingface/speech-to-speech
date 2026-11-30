@@ -195,10 +195,10 @@ class Chat:
         self._provisional_generations: dict[str, tuple[set[str], set[str]]] = {}
         self._provisional_output_items: dict[str, list[tuple[str, str, str | None]]] = {}
         self._assistant_item_aliases: dict[str, set[str]] = {}
-        # Realtime ids of replies that carry on the assistant message directly
-        # before them: the rest of a reply whose interruption was dismissed.
-        # A model is shown the two as one message.
-        self._continued_item_ids: set[str] = set()
+        # Realtime id of each item that carries an earlier item's reply on, the
+        # rest of a reply whose interruption was dismissed -> the first item of
+        # that reply. A model is shown the items of one reply as one message.
+        self._continued_replies: dict[str, str] = {}
         # Realtime item id of each reply removed as unheard -> where it stood,
         # so a later playback report can put it back.
         self._unheard_assistant_items: dict[str, _UnheardReply] = {}
@@ -634,7 +634,7 @@ class Chat:
         with self._lock:
             # An explicit delete is final: a later playback report must not restore it.
             self._unheard_assistant_items.pop(item_id, None)
-            self._continued_item_ids.discard(item_id)
+            self._continued_replies.pop(item_id, None)
             return self._delete_item_locked(item_id)
 
     def _delete_item_locked(self, item_id: str) -> SupportedItem | None:
@@ -737,27 +737,28 @@ class Chat:
         kept_calls_before: Collection[str] = (),
         kept_call_after: str | None = None,
         status: Literal["completed", "incomplete"] = "incomplete",
-        continues_previous: bool = False,
+        continues: str | None = None,
     ) -> None:
         """Add the heard part of an interrupted reply, addressed by its Realtime *item_id*.
 
         The response's own calls that :meth:`keep_delivered_calls` kept bound
         its position: *kept_calls_before* preceded this speech in the response
         and *kept_call_after* is the next one that followed it.
-        *continues_previous* marks the rest of a reply whose interruption was
-        dismissed: a model is shown it joined to the assistant message directly
-        before it, while each stays its own item for the client.
+        *continues* names the item this one carries on, as the rest of a reply
+        whose interruption was dismissed: a model is shown the items of one
+        reply joined, while each stays its own item for the client.
         """
         with self._lock:
             self._unheard_assistant_items.pop(item_id, None)
             message = self._heard_message_locked(item_id, text)
             message.status = status
-            if continues_previous:
-                self._continued_item_ids = {
-                    known
-                    for known in self._continued_item_ids
+            if continues is not None:
+                self._continued_replies = {
+                    known: first
+                    for known, first in self._continued_replies.items()
                     if known in self._assistant_item_aliases or known in self._unheard_assistant_items
-                } | {item_id}
+                }
+                self._continued_replies[item_id] = self._continued_replies.get(continues, continues)
             calls = {
                 item.call_id: index
                 for index, item in enumerate(self.buffer)
@@ -1265,16 +1266,19 @@ class Chat:
             )
         return history
 
-    def continues_previous(self, item_id: str) -> bool:
-        """Whether *item_id* was added as the rest of the assistant message before it."""
+    def continued_reply(self, item_id: str) -> str | None:
+        """Return the first item of the reply that *item_id* carries on, if it carries one on."""
         with self._lock:
-            return item_id in self._continued_item_ids
+            return self._continued_replies.get(item_id)
 
-    def _continuation_message_ids_locked(self) -> set[str]:
-        """Return the buffer ids of the items in ``_continued_item_ids``; caller holds ``_lock``."""
-        return set().union(
-            *(self._assistant_item_aliases.get(item_id, {item_id}) for item_id in self._continued_item_ids)
-        )
+    def _continued_reply_by_message_locked(self) -> dict[str, str]:
+        """Map the buffer id of each item of a carried-on reply to its first item; caller holds ``_lock``."""
+        replies = {first: first for first in self._continued_replies.values()} | self._continued_replies
+        return {
+            message_id: first
+            for item_id, first in replies.items()
+            for message_id in self._assistant_item_aliases.get(item_id, {item_id})
+        }
 
     def to_responses_api_chat(self, items: list[SupportedItem] | None = None) -> ResponseInputParam:
         """Serialize the chat (system prompt + buffer) for the OpenAI Responses API.
@@ -1290,7 +1294,7 @@ class Chat:
     ) -> ResponseInputParam:
         """Body of :meth:`to_responses_api_chat`. Caller must hold ``_lock``."""
         buffer_items = self._model_history_locked(items, running_status=running_status)
-        continuations = self._continuation_message_ids_locked()
+        replies = self._continued_reply_by_message_locked()
         provider_call_ids = {
             item.call_id: item.response_item.call_id for item in buffer_items if isinstance(item, ResponsesFunctionCall)
         }
@@ -1335,8 +1339,8 @@ class Chat:
                         assistant_content.append(
                             ResponseOutputTextParam(text=assistant_part.text, type="output_text", annotations=[])
                         )
-                continued = _continued_output_message(result) if item.id in continuations else None
-                if assistant_content and continued is not None:
+                continued = _continued_output_message(result) if item.id in replies else None
+                if assistant_content and continued is not None and replies.get(continued["id"]) == replies[item.id]:
                     texts = [cast(ResponseOutputTextParam, part)["text"] for part in continued["content"]]
                     texts.extend(part["text"] for part in assistant_content)
                     continued["content"] = [
@@ -1398,7 +1402,9 @@ class Chat:
             if self.init_chat_message:
                 text = " ".join(p.text for p in self.init_chat_message.content if p.text)
                 messages.append(TransformersSystemMessage(content=text))
-            continuations = self._continuation_message_ids_locked()
+            replies = self._continued_reply_by_message_locked()
+            # Position in ``messages`` of the newest assistant message, with its reply.
+            newest_reply: tuple[int, str | None] | None = None
             for item in self._model_history_locked(self.buffer):
                 if isinstance(item, RealtimeConversationItemUserMessage):
                     has_media = any(p.type in {"input_image", "input_audio"} for p in item.content)
@@ -1410,11 +1416,17 @@ class Chat:
                     _append_user_message(messages, content)
                 elif isinstance(item, RealtimeConversationItemAssistantMessage):
                     text = " ".join(p.text for p in item.content if p.text)
+                    reply = replies.get(item.id) if item.id is not None else None
                     previous = messages[-1] if messages else None
-                    if item.id in continuations and type(previous) is TransformersAssistantMessage:
+                    if (
+                        reply is not None
+                        and newest_reply == (len(messages) - 1, reply)
+                        and type(previous) is TransformersAssistantMessage
+                    ):
                         previous.content = f"{previous.content} {text}"
                     else:
                         messages.append(TransformersAssistantMessage(content=text))
+                        newest_reply = (len(messages) - 1, reply)
                 elif isinstance(item, RealtimeConversationItemFunctionCall):
                     assert item.call_id is not None and item.call_id != ""
                     args: Any = item.arguments
@@ -1468,7 +1480,7 @@ class Chat:
             clone._deleted_tool_output_ids = set(self._deleted_tool_output_ids)
             clone._replies_past = {item_id: set(calls) for item_id, calls in self._replies_past.items()}
             clone._assistant_item_aliases = {wire_id: set(ids) for wire_id, ids in self._assistant_item_aliases.items()}
-            clone._continued_item_ids = set(self._continued_item_ids)
+            clone._continued_replies = dict(self._continued_replies)
             if deep:
                 state = deepcopy(state)
             (
@@ -1529,7 +1541,7 @@ class Chat:
             clone._deleted_tool_output_ids = set(self._deleted_tool_output_ids)
             clone._replies_past = {item_id: set(calls) for item_id, calls in self._replies_past.items()}
             clone._assistant_item_aliases = {wire_id: set(ids) for wire_id, ids in self._assistant_item_aliases.items()}
-            clone._continued_item_ids = set(self._continued_item_ids)
+            clone._continued_replies = dict(self._continued_replies)
             tracked = deepcopy(self._provisional_generations.get(response_key))
         if tracked is not None:
             item_ids, call_ids = tracked
@@ -1551,7 +1563,7 @@ class Chat:
             self._deleted_tool_output_ids.clear()
             self._replies_past.clear()
             self._assistant_item_aliases.clear()
-            self._continued_item_ids.clear()
+            self._continued_replies.clear()
             self._unheard_assistant_items.clear()
 
     def close(self) -> None:

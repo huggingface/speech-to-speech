@@ -83,6 +83,12 @@ class RetainedAudio:
     item_id: str
     start: int = 0  # Item sample that ``pcm`` begins at.
     pcm: bytearray = field(default_factory=bytearray)
+    # Parameters of the response that delivered the item. The response that
+    # carries it on uses them again.
+    response_params: Any = None
+    # Speech that started once the server took the item for played. The
+    # client's own playback report can still show that it cut the item.
+    speech_turn_id: str | None = None
 
     @property
     def end(self) -> int:
@@ -116,8 +122,8 @@ class SuspendedReply:
     response_turn: tuple[str | None, int | None] = (None, None)
     response_params: Any = None
     next_output_sequence: int = 0
-    # The cut item itself carried an earlier cut item on.
-    continues_previous: bool = False
+    # First item of the reply the cut item belongs to, if it carried an earlier item on.
+    continues: str | None = None
     reissue: bool = False
     # Language of the speech a reissued reply answers, as its first request carried it.
     language_code: str | None = None

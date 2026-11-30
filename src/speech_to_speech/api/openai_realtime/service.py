@@ -52,11 +52,7 @@ from openai.types.realtime.realtime_response_create_params import RealtimeRespon
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from speech_to_speech.api.openai_realtime.false_interruption import (
-    RetainedAudio,
-    SuspendedReply,
-    count_interruption_words,
-)
+from speech_to_speech.api.openai_realtime.false_interruption import RetainedAudio, SuspendedReply
 from speech_to_speech.api.openai_realtime.handlers import (
     AudioHandler,
     ConversationHandler,
@@ -320,9 +316,10 @@ class ConnState(BaseModel):
     # Generation of a suspended reply. From its suspension on, its history is
     # written from what is delivered, as an interrupted reply's is.
     detached_response_key: str | None = None
-    # Set while a response carries a suspended reply on: whether its first
-    # message continues the item the interruption cut.
-    carries_on_cut_item: bool | None = None
+    # While a response carries a suspended reply on: the item its first
+    # message continues. That is none when nothing of the cut item was heard
+    # and it began the reply.
+    continued_item_id: str | None = None
     # Language detected in the speech the newest implicit response answers.
     last_input_language_code: str | None = None
     # Keyed by output index so response.done can preserve interleaving with
@@ -399,6 +396,11 @@ class ConnState(BaseModel):
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
         self.response_pending = bool(self.pending_response_keys)
+
+    @property
+    def carries_on_reply(self) -> bool:
+        """Whether the open response carries a suspended reply on."""
+        return self.current_response_key is not None and self.current_response_key == self.detached_response_key
 
     def published_outside_chat(self, item_id: str) -> bool:
         """Whether the client was sent this speech item although it never entered the chat."""
@@ -508,10 +510,11 @@ class RealtimeService:
     # ── Connection lifecycle ─────────────────────
 
     def session_min_interruption_words(self, conn_id: str) -> int:
-        if not self.transcribes_speech:
+        cfg = self._state(conn_id).runtime_config
+        # Recovery needs a transcript to decide on and speech that interrupts.
+        if not self.transcribes_speech or not cfg.interrupt_response_enabled:
             return 0
-        override = self._state(conn_id).runtime_config.min_interruption_words
-        return self.min_interruption_words if override is None else override
+        return self.min_interruption_words if cfg.min_interruption_words is None else cfg.min_interruption_words
 
     def session_false_interruption_timeout_s(self, conn_id: str) -> float:
         override = self._state(conn_id).runtime_config.false_interruption_timeout_ms
@@ -956,11 +959,12 @@ class RealtimeService:
         cfg = st.runtime_config
         # A turn that only interrupted a reply and had too few words is
         # published to the client, but neither enters the chat nor is answered.
+        # ``note_interrupting_event`` decided that before this event was dispatched.
         dismissed = (
             st.suspended is not None
+            and st.suspended.dismissed
             and event.turn_id is not None
             and st.suspended.turn_id == event.turn_id
-            and count_interruption_words(event.transcript) < self.session_min_interruption_words(conn_id)
         )
         transcript = "" if dismissed else event.transcript
         # A reopened turn keeps its item, so a later revision can undo this.

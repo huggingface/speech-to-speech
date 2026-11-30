@@ -225,15 +225,20 @@ def _flush_queue(
                 on_discard(item)
         except Empty:
             break
-    if preserved:
-        with q.mutex:
-            for item in reversed(preserved):
-                q.queue.appendleft(item)
-            q.not_empty.notify(len(preserved))
-        # Re-insert bypasses NotifyingQueue.put; wake the send loop explicitly.
-        notify = getattr(getattr(q, "_signal", None), "notify_threadsafe", None)
-        if notify is not None:
-            notify()
+    _put_first(q, preserved)
+
+
+def _put_first(q: Queue[QItem], items: list[QItem]) -> None:
+    """Insert *items* at the front of *q*, ahead of anything a pipeline thread enqueued."""
+    if not items:
+        return
+    with q.mutex:
+        q.queue.extendleft(reversed(items))
+        q.not_empty.notify(len(items))
+    # This bypasses NotifyingQueue.put; wake the send loop explicitly.
+    notify = getattr(getattr(q, "_signal", None), "notify_threadsafe", None)
+    if notify is not None:
+        notify()
 
 
 def _clean_unit(
@@ -375,9 +380,11 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
         return
     old_session.released_at = time.monotonic()
     # The send loop can be parked on output from an unclaimed internal
-    # prefetch. Invalidate that response while its connection state is still
-    # registered, and drop the per-session held item so SESSION_END can drain.
+    # prefetch or a suspended reply. Invalidate that response while its
+    # connection state is still registered, and drop the per-session held item
+    # so SESSION_END can drain.
     try:
+        unit.service.response.drop_suspended(session_id)
         unit.service.close_pending_responses(session_id)
     except KeyError:
         pass
@@ -432,9 +439,10 @@ def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str) -> N
 async def _resume_suspended_reply(unit: PipelineUnit, session: SessionState, transport: SessionTransport) -> None:
     """Carry a suspended reply on after its interruption was dismissed.
 
-    The interrupting turn is closed first, as an unanswered turn. The reply's
-    unplayed audio is then sent again in a new response, which the send loop
-    continues with any output the generation still holds.
+    The interrupting turn is closed first, as an unanswered turn. A new
+    response then opens, and the reply's unheard output goes back to the head
+    of the output queue, ahead of anything its generation still holds. The
+    send loop delivers it like live output, so speech interrupts it as fast.
     """
     session_id = session.session_id
     service = unit.service
@@ -461,38 +469,37 @@ async def _resume_suspended_reply(unit: PipelineUnit, session: SessionState, tra
         return
     resumed = service.response.resume_suspended(session_id)
     if resumed is None:
-        _drop_suspended_reply(unit, session_id, "its unplayed audio is not retained")
+        _drop_suspended_reply(unit, session_id, "nothing of its reply can be sent again")
         return
     events, parts = resumed
-    if not events:
-        return  # Nothing of the reply was left unheard.
-    response_id = st.current_response_id
     logger.info(
         "Pipeline %d: interruption dismissed, resuming reply (%.0f ms of sent audio, generating=%s)",
         unit.index,
         sum(len(pcm) for _text, pcm in parts) / 2 / PIPELINE_SAMPLE_RATE * 1000,
         reply.response_key is not None,
     )
-    await transport.send_events(events)
-    unit.response_playing.set()
-    unit.should_listen.set()
-
-    def superseded() -> bool:
-        return session.released_at is not None or st.current_response_id != response_id
-
+    tags: dict[str, Any] = {"response_key": st.current_response_key, "cancel_generation": unit.cancel_scope.generation}
+    turn: dict[str, Any] = {"turn_id": st.current_response_turn_id, "turn_revision": st.current_response_turn_revision}
+    output: list[Any] = []
+    sequence = st.next_assistant_output_sequence
     for text, pcm in parts:
-        if text and not superseded():
-            await transport.send_events(service.response.emit_resumed_text(session_id, text))
-        for offset in range(0, len(pcm), MAX_AUDIO_BATCH_BYTES):
-            if superseded():
-                return
-            await transport.send_audio_chunk(
-                service, session_id, pcm[offset : offset + MAX_AUDIO_BATCH_BYTES], reply.response_key
-            )
-    if reply.response_key is None and not superseded():
-        # The generation had finished: nothing more will come from the pipeline.
-        await transport.send_events(service.finish_response(session_id))
-        unit.response_playing.clear()
+        if text:
+            output.append(AssistantOutputEvent(text=text, output_sequence=sequence, **turn, **tags))
+            sequence += 1
+        output.extend(
+            AudioOutput(audio=pcm[offset : offset + MAX_AUDIO_BATCH_BYTES], **tags)
+            for offset in range(0, len(pcm), MAX_AUDIO_BATCH_BYTES)
+        )
+    if reply.response_key is None:
+        # The generation had ended: nothing more will come from the pipeline.
+        output.append(AudioOutput(audio=AUDIO_RESPONSE_DONE, **tags))
+    if session.pending_output_item is not None:
+        output.append(session.pending_output_item)
+        session.pending_output_item = None
+    # Queued before anything is awaited, so whatever ends this response from
+    # here on also discards its output.
+    _put_first(unit.output_queue, output)
+    await transport.send_events(events)
 
 
 async def _settle_suspended_reply(
@@ -1126,7 +1133,6 @@ def create_app(
                             events = []
 
                     interrupt_enabled = False
-                    unplayed_ms = 0.0
                     if isinstance(text_msg, SpeechStartedEvent) and session_id:
                         active_cfg = unit.service._state(session_id).runtime_config
                         interrupt_enabled = text_msg.interrupt_response and (
@@ -1144,12 +1150,11 @@ def create_app(
                             # SpeechStartedEvent ran on_speech_started, which
                             # finished it as cancelled, so the cut is not
                             # skipped as in-progress output.
-                            unplayed_ms = transport.discard_pending_audio()
-                            unit.service.truncate_unplayed_audio(session_id, unplayed_ms)
+                            unit.service.truncate_unplayed_audio(session_id, transport.discard_pending_audio())
                             if not was_in_response:
                                 # Before speech_started goes out: the client's playback
                                 # report for it must find the reply already suspended.
-                                unit.service.response.suspend_idle_reply(session_id, text_msg, unplayed_ms)
+                                unit.service.response.suspend_idle_reply(session_id, text_msg)
 
                     if events and transport is not None:
                         await transport.send_events(events)

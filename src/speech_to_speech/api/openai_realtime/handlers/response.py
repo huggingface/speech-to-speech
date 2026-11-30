@@ -257,7 +257,7 @@ class ResponseHandler(RealtimeBaseHandler):
         st.current_item_id = None
         st.content_index = 0
         st.in_response = False
-        st.carries_on_cut_item = None
+        st.continued_item_id = None
         if st.pending_function_calls or status == "failed":
             # The client runs these calls and their output carries the
             # conversation on, so this reply's audio is not sent again. Nor is
@@ -323,7 +323,7 @@ class ResponseHandler(RealtimeBaseHandler):
             or st.runtime_config.chat.has_pending_tool_calls()
             # A resumed reply's speech enters history when its response ends.
             # A follow-up generated before then would not see it.
-            or st.carries_on_cut_item is not None
+            or st.carries_on_reply
         ):
             return False
 
@@ -1149,7 +1149,7 @@ class ResponseHandler(RealtimeBaseHandler):
         if is_out_of_band(st.current_response_params):
             return {}
         calls = {call.call_id: call for call in st.pending_function_calls.values() if call.call_id is not None}
-        if st.carries_on_cut_item is not None:
+        if st.carries_on_reply:
             kept_ids = set(calls)  # Written to history when delivered, see on_assistant_output.
         else:
             kept_ids = self._service.history.keep_delivered_calls(conn_id, st.current_response_key, calls)
@@ -1202,13 +1202,17 @@ class ResponseHandler(RealtimeBaseHandler):
         if (
             audio is not None
             and audio.item_id == event.item_id
-            and (st.suspended is None or st.suspended.item_id != event.item_id)
+            and st.suspended is None
+            and audio.speech_turn_id is None
         ):
-            # No interruption is being settled for this item, so the client
-            # stopped it itself: its audio must not be sent again.
+            # No speech is being settled for this item, so the client stopped
+            # it itself: its audio must not be sent again.
             st.retained_audio = None
         played_samples = event.audio_end_ms * PIPELINE_SAMPLE_RATE // 1000
         self._truncate_audio_item(conn_id, event.item_id, played_samples, "client playback position")
+        # The server's estimate may have taken the item for played when speech
+        # started. This report is the client's own account of what was left.
+        self._suspend_finished_reply(conn_id)
 
     def truncate_unplayed_audio(self, conn_id: str, unplayed_ms: float) -> None:
         """Remove audio the client did not play from the newest items."""
@@ -1319,7 +1323,7 @@ class ResponseHandler(RealtimeBaseHandler):
                 events.extend(self._finish_message_output(conn_id, pending, item_status, wants_audio, response_key))
             # A response that carries a suspended reply on writes its history
             # from what it delivered, whatever its status.
-            carried_on = st.carries_on_cut_item is not None and status in ("completed", "incomplete")
+            carried_on = st.carries_on_reply and status in ("completed", "incomplete")
             # Before the terminal response is built: a kept call is listed as completed.
             kept_calls = self._keep_delivered_calls(conn_id) if status == "cancelled" or carried_on else {}
             terminal_response = self._build_response(conn_id, status, reason)
@@ -1376,7 +1380,7 @@ class ResponseHandler(RealtimeBaseHandler):
             else:
                 heard = []
             anchor = self._service.history.anchor(conn_id, st.current_response_key)
-            continues_cut_item = bool(st.carries_on_cut_item)
+            continued_item_id = st.continued_item_id
             suspended = self._suspended_reply(conn_id, interrupting_turn_id) if status == "cancelled" else None
             if status == "cancelled" and (suspended is None or suspended.item_id is None):
                 st.retained_audio = None  # Cancelled for good: its audio is never sent again.
@@ -1395,7 +1399,7 @@ class ResponseHandler(RealtimeBaseHandler):
                     kept_calls_before=before,
                     kept_call_after=following,
                     status="completed" if status == "completed" else "incomplete",
-                    continues_previous=continues_cut_item and index == 0,
+                    continues=continued_item_id if index == 0 else None,
                 )
                 if status == "cancelled":
                     _log_heard(item_id, st.assistant_audio_segments.get(item_id, []), text, "audio sent before cancel")
@@ -1425,7 +1429,7 @@ class ResponseHandler(RealtimeBaseHandler):
         start = sum(segment[1] for segment in st.assistant_audio_segments.get(item_id, [])) - len(pcm) // 2
         audio = st.retained_audio
         if audio is None or audio.item_id != item_id or audio.end != start:
-            audio = st.retained_audio = RetainedAudio(item_id, start=start)
+            audio = st.retained_audio = RetainedAudio(item_id, start=start, response_params=st.current_response_params)
         audio.append(pcm)
 
     def _suspended_reply(self, conn_id: str, turn_id: str | None) -> SuspendedReply | None:
@@ -1458,7 +1462,7 @@ class ResponseHandler(RealtimeBaseHandler):
                 response_turn=turn,
                 response_params=st.current_response_params,
                 next_output_sequence=st.next_assistant_output_sequence,
-                continues_previous=bool(st.carries_on_cut_item),
+                continues=st.continued_item_id,
             )
         )
 
@@ -1473,22 +1477,21 @@ class ResponseHandler(RealtimeBaseHandler):
         if self._service.speculative_turns is not None:
             self._service.speculative_turns.expedite(None)
 
-    def suspend_idle_reply(self, conn_id: str, event: SpeechStartedEvent, unplayed_ms: float) -> None:
+    def suspend_idle_reply(self, conn_id: str, event: SpeechStartedEvent) -> None:
         """Remember a reply that speech interrupts while no response is open.
 
         A queued reply has delivered nothing: the caller cancels it and it is
         requested again if the turn is dismissed. A finished reply the client
-        was still playing (*unplayed_ms*) has unheard audio to send again.
+        was still playing has unheard audio to send again.
         """
         st = self._state(conn_id)
         if st.suspended is not None or st.in_response:
             return
-        if event.turn_id is None or event.reopened or self._service.session_min_interruption_words(conn_id) <= 0:
-            st.retained_audio = None
-            return
         # Whatever happens below, this speech ends the playback of the retained
-        # audio: unless its reply is suspended here, it is never sent again.
+        # audio: unless its reply is suspended for it, it is never sent again.
         audio, st.retained_audio = st.retained_audio, None
+        if event.turn_id is None or event.reopened or self._service.session_min_interruption_words(conn_id) <= 0:
+            return
         prefetch = st.tool_followup_prefetch_request
         if st.pending_response_keys - ({prefetch.response_key} if prefetch is not None else set()):
             st.suspended = self._suspend(
@@ -1496,18 +1499,53 @@ class ResponseHandler(RealtimeBaseHandler):
             )
             return
         # Only the newest audio item can be the one this speech cut.
-        if audio is None or unplayed_ms <= 0 or audio.item_id != next(reversed(st.assistant_audio_segments), None):
-            return
-        cut = st.assistant_audio_cuts.get(audio.item_id)
-        if cut is None:
-            return
-        _heard, unheard = _split_transcript(st.assistant_audio_segments[audio.item_id], cut)
-        if any(text for text, _start, _end in unheard):
+        if audio is not None and audio.item_id == next(reversed(st.assistant_audio_segments), None):
+            audio.speech_turn_id = event.turn_id
             st.retained_audio = audio
-            continues = st.runtime_config.chat.continues_previous(audio.item_id)
+            self._suspend_finished_reply(conn_id)
+
+    def _suspend_finished_reply(self, conn_id: str) -> None:
+        """Suspend the newest finished reply if the speech after it left part of it unheard."""
+        st = self._state(conn_id)
+        audio = st.retained_audio
+        if st.suspended is not None or st.in_response or audio is None or audio.speech_turn_id is None:
+            return
+        if audio.item_id not in st.assistant_audio_cuts:
+            return  # Nothing reported it cut: not the server's estimate, nor the client.
+        _heard, unheard, _cut = self._split_at_cut(st, audio.item_id)
+        if any(text for text, _start, _end in unheard):
             st.suspended = self._suspend(
-                SuspendedReply(event.turn_id, item_id=audio.item_id, continues_previous=continues)
+                SuspendedReply(
+                    audio.speech_turn_id,
+                    item_id=audio.item_id,
+                    response_params=audio.response_params,
+                    continues=st.runtime_config.chat.continued_reply(audio.item_id),
+                )
             )
+
+    @staticmethod
+    def _split_at_cut(st: ConnState, item_id: str) -> tuple[str, list[tuple[str, int, int]], int]:
+        """Split *item_id* where its playback stopped: heard transcript, unheard rest, cut sample."""
+        segments = st.assistant_audio_segments.get(item_id, [])
+        cut = st.assistant_audio_cuts.get(item_id, sum(segment[1] for segment in segments))
+        heard, unheard = _split_transcript(segments, cut)
+        return heard, unheard, cut
+
+    def _replay_parts(self, st: ConnState, reply: SuspendedReply) -> tuple[str, list[tuple[str, bytes]] | None]:
+        """Return what was heard of the cut item and the parts that carry it on (see ``replay_plan``)."""
+        assert reply.item_id is not None
+        heard, unheard, cut = self._split_at_cut(st, reply.item_id)
+        audio = st.retained_audio
+        return heard, replay_plan(unheard, cut, audio if audio is not None and audio.item_id == reply.item_id else None)
+
+    def _can_carry_on(self, st: ConnState, reply: SuspendedReply) -> bool:
+        """Whether *reply* has anything to send if its interruption is dismissed."""
+        if reply.reissue:
+            return True
+        _heard, parts = self._replay_parts(st, reply)
+        # A reply still generating carries on with new output. A finished one
+        # needs words the client did not hear.
+        return parts is not None and (reply.response_key is not None or any(text for text, _pcm in parts))
 
     def note_interrupting_event(self, conn_id: str, event: PipelineEvent) -> bool:
         """Advance a suspended reply with an event of the turn that interrupted it.
@@ -1517,6 +1555,19 @@ class ResponseHandler(RealtimeBaseHandler):
         st = self._state(conn_id)
         reply = st.suspended
         if reply is None:
+            audio = st.retained_audio
+            if (
+                audio is not None
+                and audio.speech_turn_id is not None
+                and getattr(event, "turn_id", None) == audio.speech_turn_id
+                and (
+                    isinstance(event, (TranscriptionCompletedEvent, TranscriptionFailedEvent, AudioInputCompletedEvent))
+                    or (isinstance(event, SpeechStoppedEvent) and event.discarded)
+                )
+            ):
+                # The speech after the reply is settled, and no playback
+                # report showed that it had cut the reply.
+                st.retained_audio = None
             return False
         if isinstance(event, SpeechStartedEvent):
             # Speech carries on, in the same turn or a new one: its transcript decides.
@@ -1531,18 +1582,18 @@ class ResponseHandler(RealtimeBaseHandler):
             or self._service._is_stale_turn_event(event)
         ):
             return False
-        if isinstance(event, SpeechStoppedEvent):
-            if event.discarded:
-                reply.dismissed = True  # No transcript follows a segment VAD dropped.
-            else:
-                reply.deadline = time.monotonic() + self._service.session_false_interruption_timeout_s(conn_id)
+        if isinstance(event, SpeechStoppedEvent) and not event.discarded:
+            reply.deadline = time.monotonic() + self._service.session_false_interruption_timeout_s(conn_id)
             return False
         if isinstance(event, TranscriptionCompletedEvent) and count_interruption_words(
             event.transcript
         ) >= self._service.session_min_interruption_words(conn_id):
             return True
-        reply.dismissed = True
-        return False
+        # Too few words, a failed transcription, or a segment VAD dropped: the
+        # turn is dismissed. Without anything for the reply to carry on with,
+        # it is an ordinary turn instead.
+        reply.dismissed = self._can_carry_on(st, reply)
+        return not reply.dismissed
 
     def drop_suspended(self, conn_id: str) -> SuspendedReply | None:
         """Let an interruption stand: forget the suspended reply and close its generation."""
@@ -1562,36 +1613,35 @@ class ResponseHandler(RealtimeBaseHandler):
         """Open the response that carries a suspended reply on from where it was cut.
 
         Returns its opening events and the ``(transcript, pcm)`` parts to send
-        before any output its generation still holds. Both are empty when the
-        client reported the finished reply as fully played. Returns ``None``,
-        leaving the reply suspended, when its unplayed audio is not all retained.
+        again, ahead of any output its generation still holds. Returns
+        ``None``, leaving the reply suspended, when nothing of it can be sent.
         """
         st = self._state(conn_id)
         reply = st.suspended
         assert reply is not None and reply.item_id is not None
-        segments = st.assistant_audio_segments.get(reply.item_id, [])
-        cut = st.assistant_audio_cuts.get(reply.item_id, sum(segment[1] for segment in segments))
-        heard, unheard = _split_transcript(segments, cut)
-        audio = st.retained_audio
-        parts = replay_plan(unheard, cut, audio if audio is not None and audio.item_id == reply.item_id else None)
-        if parts is None:
+        heard, parts = self._replay_parts(st, reply)
+        if parts is None or not (parts or reply.response_key is not None):
             return None
         st.suspended = None
         self._release_turn()
-        if not parts and reply.response_key is None:
-            return [], []
         # The cut item is final from here: playback carries on in a new item,
         # so a later playback report for the old one no longer applies.
+        st.retained_audio = None
         st.assistant_audio_segments.pop(reply.item_id, None)
         st.assistant_audio_cuts.pop(reply.item_id, None)
         st.current_response_id = _generate_id("resp")
-        st.current_response_key = reply.response_key
+        # A reply whose generation had ended gets a key for the output that is
+        # sent again, which is then held and cancelled like any other output.
+        # The detached key marks this response as one that carries a reply on.
+        st.current_response_key = st.detached_response_key = reply.response_key or _generate_id("resumed")
         st.current_response_turn_id, st.current_response_turn_revision = reply.response_turn
         st.current_response_params = reply.response_params
-        st.next_assistant_output_sequence = reply.next_output_sequence
+        # The transcript sent again takes the sequence numbers just before the
+        # generation's next one, so a tool call that followed it stays behind it.
+        st.next_assistant_output_sequence = reply.next_output_sequence - sum(bool(text) for text, _pcm in parts)
         st.in_response = True
         # With nothing heard of the cut item, the new one takes its place.
-        st.carries_on_cut_item = bool(heard) or reply.continues_previous
+        st.continued_item_id = reply.item_id if heard else reply.continues
         self._start_item(conn_id)
         created = ResponseCreatedEvent(
             type="response.created",
@@ -1599,19 +1649,6 @@ class ResponseHandler(RealtimeBaseHandler):
             response=self._build_response(conn_id, "in_progress"),
         )
         return [created], parts
-
-    def emit_resumed_text(self, conn_id: str, text: str) -> list[ServerEvent]:
-        """Send transcript of a resumed reply that its first response delivered unheard."""
-        st = self._state(conn_id)
-        return self.on_assistant_output(
-            conn_id,
-            AssistantOutputEvent(
-                text=text,
-                response_key=st.current_response_key,
-                turn_id=st.current_response_turn_id,
-                turn_revision=st.current_response_turn_revision,
-            ),
-        )
 
     def reissue_suspended(self, conn_id: str) -> ServerEvent | None:
         """Request again a reply that was interrupted before any of it was delivered."""
@@ -1836,7 +1873,7 @@ class ResponseHandler(RealtimeBaseHandler):
                 # Explicitly in-progress calls receive output_item.done at
                 # response close, once the outcome is known.
                 st.pending_function_calls[output_idx] = pending_call
-                if st.carries_on_cut_item is not None and st.runtime_config.chat.get_item(function_item_id) is None:
+                if st.carries_on_reply and st.runtime_config.chat.get_item(function_item_id) is None:
                     # No history proposal is written for this response, so the
                     # call is recorded here for its output to attach to.
                     st.runtime_config.chat.add_ordered_function_call(pending_call.model_copy(deep=True))

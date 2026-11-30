@@ -6,7 +6,9 @@ import asyncio
 import base64
 import time
 from contextlib import contextmanager
+from queue import Empty, Queue
 from threading import Event as ThreadingEvent
+from threading import Thread
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -30,6 +32,7 @@ from speech_to_speech.api.openai_realtime.pipeline_unit import SessionState
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.api.openai_realtime.transports import WebSocketTransport
 from speech_to_speech.LLM.chat import Chat, make_assistant_message, make_user_message
+from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     AssistantResponseDoneEvent,
@@ -88,11 +91,42 @@ async def _await_for(predicate, *, timeout_s: float = 2.0) -> None:
     assert predicate()
 
 
+class _BoundedWS:
+    """A test WebSocket whose reads time out: a missing event fails the test instead of hanging it."""
+
+    def __init__(self, ws) -> None:
+        self._ws = ws
+        self._events: Queue = Queue()
+        Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        try:
+            while True:
+                self._events.put(self._ws.receive_json())
+        except BaseException as closed:  # noqa: BLE001
+            self._events.put(closed)
+
+    def receive_json(self, timeout_s: float = 5.0) -> dict:
+        try:
+            event = self._events.get(timeout=timeout_s)
+        except Empty:
+            raise AssertionError("No event from the server in time") from None
+        if isinstance(event, BaseException):
+            raise event
+        return event
+
+    def send_json(self, data: dict) -> None:
+        self._ws.send_json(data)
+
+
 def _drain_until(ws, event_type: str, *, timeout_s: float = 2.0) -> list[dict]:
     events: list[dict] = []
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        ev = ws.receive_json()
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            ev = ws.receive_json(remaining)
+        except AssertionError:
+            break
         events.append(ev)
         if ev["type"] == event_type:
             return events
@@ -105,7 +139,8 @@ def _ws_session(*, min_words: int = 1, timeout_ms: int = 2000, speculative: bool
     stop_event = ThreadingEvent()
     app = router_module.create_app(pool=[unit], stop_event=stop_event)
     try:
-        with TestClient(app) as client, client.websocket_connect("/v1/realtime") as ws:
+        with TestClient(app) as client, client.websocket_connect("/v1/realtime") as raw_ws:
+            ws = _BoundedWS(raw_ws)
             ws.receive_json()  # session.created
             assert unit.session is not None
             yield unit, ws, unit.session.session_id
@@ -298,7 +333,7 @@ def test_chat_shows_a_continuation_joined_to_the_item_it_continues() -> None:
     chat = Chat(10)
     chat.add_item(make_user_message("What is the capital of France?"))
     chat.add_heard_assistant_message("item_1", "The capital of France")
-    chat.add_heard_assistant_message("item_2", "is Paris.", status="completed", continues_previous=True)
+    chat.add_heard_assistant_message("item_2", "is Paris.", status="completed", continues="item_1")
     assert [m.status for m in chat.buffer[1:]] == ["incomplete", "completed"]
     assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": "The capital of France is Paris."}]
     resp = chat.to_responses_api_chat()
@@ -324,6 +359,36 @@ def test_chat_keeps_unrelated_consecutive_assistant_messages_apart() -> None:
     chat.add_heard_assistant_message("a2", "Hello.", status="completed")
     assert [m["content"] for m in chat.to_transformers_chat()[1:]] == ["Hello.", "Hello."]
     assert [m["content"][0]["text"] for m in chat.to_responses_api_chat()[1:]] == ["Hello.", "Hello."]
+
+
+def test_chat_joins_a_continuation_only_to_its_own_reply() -> None:
+    def rendered(chat: Chat) -> list[str]:
+        texts = [message["content"] for message in chat.to_transformers_chat()[1:]]
+        assert [message["content"][0]["text"] for message in chat.to_responses_api_chat()[1:]] == texts
+        return texts
+
+    def chat_with_reply_in_three_items() -> Chat:
+        chat = Chat(10)
+        chat.add_item(make_user_message("Hi"))
+        chat.add_heard_assistant_message("item_0", "Unrelated answer.", status="completed")
+        chat.add_heard_assistant_message("item_1", "One")
+        chat.add_heard_assistant_message("item_2", "two", continues="item_1")
+        chat.add_heard_assistant_message("item_3", "three.", status="completed", continues="item_2")
+        return chat
+
+    chat = chat_with_reply_in_three_items()
+    assert rendered(chat) == ["Unrelated answer.", "One two three."]
+    # Without its first item, the rest of the reply is not glued to the answer before it.
+    chat.delete_item("item_1")
+    assert rendered(chat) == ["Unrelated answer.", "two three."]
+
+    chat = chat_with_reply_in_three_items()
+    chat.truncate_assistant_message("item_1", "")
+    assert rendered(chat) == ["Unrelated answer.", "two three."]
+    chat.truncate_assistant_message("item_1", "One")
+    assert rendered(chat) == ["Unrelated answer.", "One two three."]
+    chat.delete_item("item_2")
+    assert rendered(chat) == ["Unrelated answer.", "One three."]
 
 
 # ── A cough during a reply ─────────────────────────────────────────────────
@@ -653,8 +718,9 @@ def test_interrupting_turn_is_transcribed_without_the_smart_turn_delay() -> None
             "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
         },
         _td_update(min_interruption_words=0),
+        _td_update(interrupt_response=False),
     ],
-    ids=["response.cancel", "response.create", "conversation.item.create", "recovery disabled"],
+    ids=["response.cancel", "response.create", "conversation.item.create", "recovery disabled", "barge-in disabled"],
 )
 def test_client_action_during_the_check_lets_the_interruption_stand(client_event: dict) -> None:
     with _ws_session() as (unit, ws, sid):
@@ -892,6 +958,36 @@ def test_requested_response_without_output_is_requested_again() -> None:
         assert st.suspended is None
 
 
+def test_resumed_reply_keeps_the_format_voice_and_metadata_it_was_requested_with() -> None:
+    def audio_s(events: list[dict]) -> float:
+        pcm = b"".join(base64.b64decode(ev["delta"]) for ev in events if ev["type"] == "response.output_audio.delta")
+        return len(pcm) / 2 / 24_000
+
+    with _ws_session() as (unit, ws, sid):
+        unit.service._state(sid).runtime_config.chat.add_item(make_user_message("Quiz me."))
+        ws.send_json(
+            {
+                "type": "response.create",
+                "response": {
+                    "audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}, "voice": "coral"}},
+                    "metadata": {"tag": "quiz"},
+                },
+            }
+        )
+        _drain_until(ws, "response.created")
+        rk = unit.text_prompt_queue.get(timeout=1).response_key
+        # The reply finishes generating before the client has played it.
+        _queue_reply(unit, sid, rk, [("First half here.", _tone(RATE * 2)), ("Second half.", _tone(RATE * 2))])
+        first = _drain_until(ws, "response.done")
+        assert audio_s(first) == pytest.approx(4.0, abs=0.01)
+
+        _start_cough(unit, ws, sid, "turn_f", item_id=_added_id(first), played_ms=2000)
+        resumed = _finish_cough(unit, ws, "turn_f")
+        created = next(ev["response"] for ev in resumed if ev["type"] == "response.created")
+        assert created["metadata"] == {"tag": "quiz"} and created["audio"]["output"]["voice"] == "coral"
+        assert 2.0 <= audio_s(resumed) <= 2.65
+
+
 def _tool_part() -> AssistantToolCallPart:
     return AssistantToolCallPart(
         tool=ResponseFunctionToolCall(
@@ -1112,6 +1208,111 @@ def test_second_cough_before_the_new_item_plays_keeps_one_assistant_message() ->
         assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": "One two three four."}]
 
 
+def _slow_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every audio write take a moment, so a replay is still going out when the next event arrives."""
+    send = WebSocketTransport.send_audio_chunk
+
+    async def slow_send(self, *args, **kwargs) -> None:
+        await send(self, *args, **kwargs)
+        await asyncio.sleep(0.005)
+
+    monkeypatch.setattr(WebSocketTransport, "send_audio_chunk", slow_send)
+
+
+def test_speech_during_the_replay_does_not_wait_for_all_of_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    _slow_connection(monkeypatch)
+    with _ws_session() as (unit, ws, sid):
+        chat = unit.service._state(sid).runtime_config.chat
+        chat.add_item(make_user_message("A long story."))
+        full = _queue_reply(
+            unit, sid, "rk", [("Opening words here.", _tone(RATE * 2)), ("The long rest.", _tone(RATE * 20))]
+        )
+        item_1 = _added_id(_drain_until(ws, "response.done", timeout_s=10))
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=1000)
+        first = _finish_cough(unit, ws, "turn_a", drain="response.output_audio.delta")
+        item_2 = _added_id(first)
+
+        # Speech starts while 21 s of the reply are still being sent again.
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_b", turn_revision=0))
+        first += _drain_until(ws, "input_audio_buffer.speech_started")
+        assert _replayed_s(first) < 5.0
+        assert first[-2]["type"] == "response.done" and first[-2]["response"]["status"] == "cancelled"
+
+        # It was noise again. What was sent is replayed from where the client
+        # stopped, and what was not sent yet follows: nothing is skipped.
+        _truncate(ws, item_2, 200)
+        _wait_for(lambda: unit.service._state(sid).assistant_audio_cuts.get(item_2) == RATE // 5)
+        second = _finish_cough(unit, ws, "turn_b", drain=None) or _drain_until(ws, "response.done", timeout_s=10)
+        assert second[-1]["response"]["status"] == "completed"
+        assert _replayed_s(second) >= 20.8
+        assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": full}]
+
+
+def test_noise_during_the_replay_of_a_reply_still_generating_skips_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    _slow_connection(monkeypatch)
+    with _ws_session() as (unit, ws, sid):
+        chat = unit.service._state(sid).runtime_config.chat
+        chat.add_item(make_user_message("A long story."))
+        _stream(unit, "rk", "Opening words here.", samples=RATE * 20, seq=0)
+        item_1 = _added_id(_drain_until(ws, "response.output_audio.delta"))
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=10_000)
+        _stream(unit, "rk", "Held meanwhile.", samples=RATE, seq=1)
+        first = _finish_cough(unit, ws, "turn_a", drain="response.output_audio.delta")
+        item_2 = _added_id(first)
+
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_b", turn_revision=0))
+        first += _drain_until(ws, "input_audio_buffer.speech_started")
+        assert _replayed_s(first) < 5.0
+        _truncate(ws, item_2, 200)
+        _wait_for(lambda: unit.service._state(sid).assistant_audio_cuts.get(item_2) == RATE // 5)
+        _stream(unit, "rk", "And the end.", samples=RATE, seq=2)
+        _finish_stream(unit, "rk")
+        second = _finish_cough(unit, ws, "turn_b", drain=None) or _drain_until(ws, "response.done", timeout_s=10)
+        assert second[-1]["response"]["status"] == "completed"
+        # The 10 s left of the first sentence, less what was heard of its replay, then both later ones.
+        assert 11.8 <= _replayed_s(second) <= 12.65
+        assert _transcript(first + second).split() == "words here. Held meanwhile. And the end.".split()
+        assert chat.to_transformers_chat()[1]["content"] == "Opening words here. Held meanwhile. And the end."
+
+
+@pytest.mark.parametrize("how", ["speech", "response.cancel"])
+def test_replay_is_cancelled_like_live_output(monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    _slow_connection(monkeypatch)
+    with _ws_session(min_words=2) as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("A long story."))
+        _queue_reply(unit, sid, "rk", [("Opening words here.", _tone(RATE * 2)), ("The long rest.", _tone(RATE * 20))])
+        item_1 = _added_id(_drain_until(ws, "response.done", timeout_s=10))
+        _start_cough(unit, ws, sid, "turn_a", item_id=item_1, played_ms=1000)
+        _finish_cough(unit, ws, "turn_a", transcript="Oh.", drain="response.output_audio.delta")
+        gen = unit.cancel_scope.generation
+
+        if how == "speech":
+            _start_cough(unit, ws, sid, "turn_b")
+            _finish_cough(
+                unit,
+                ws,
+                "turn_b",
+                transcript="Stop it please",
+                drain="conversation.item.input_audio_transcription.completed",
+            )
+            _wait_for(lambda: not unit.text_prompt_queue.empty())
+            rk = unit.text_prompt_queue.get(timeout=1).response_key
+        else:
+            ws.send_json({"type": "response.cancel"})
+            assert _drain_until(ws, "response.done")[-1]["response"]["status"] == "cancelled"
+            rk = "rk_next"
+        # The rest of the replay is dropped, and its end marker settles the
+        # cancellation as a cancelled generation's does.
+        _wait_for(lambda: unit.cancel_scope.generation == gen + 1 and not unit.cancel_scope.discarding)
+        assert st.suspended is None and st.retained_audio is None and not st.in_response
+        _queue_reply(unit, sid, rk, [("Stopped.", _tone(RATE))])
+        answer = _drain_until(ws, "response.done")
+        assert _transcript(answer) == "Stopped." and _replayed_s(answer) == pytest.approx(1.0)
+        assert "The long rest." not in " ".join(str(message["content"]) for message in chat.to_transformers_chat())
+
+
 def test_playback_report_for_the_cut_item_after_resume_is_ignored() -> None:
     # Playback carried on in the new item, so the old one's cut is final:
     # a late report must not open a gap or an overlap between the two.
@@ -1128,6 +1329,65 @@ def test_playback_report_for_the_cut_item_after_resume_is_ignored() -> None:
         assert _retrieve(ws, item_1)["content"][0]["transcript"] == "The code is seven seven"
         assert _retrieve(ws, item_2)["content"][0]["transcript"] == "nine."
         assert chat.to_transformers_chat()[1]["content"] == full
+
+
+def test_playback_report_after_the_servers_estimate_ran_out_still_resumes() -> None:
+    # The server assumes playback starts when audio is sent. A client that
+    # buffers plays later, and its own report says what was left.
+    two = [("One two three", _tone(RATE)), ("four five six.", _tone(RATE))]
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Count."))
+        full = _queue_reply(unit, sid, "rk", two)
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        unit.session.transport._playback_end = 0.0  # By the server's clock all of it has played.
+
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_p", turn_revision=0))
+        _drain_until(ws, "input_audio_buffer.speech_started")
+        assert st.suspended is None
+        _truncate(ws, item_1, 1000)
+        _wait_for(lambda: st.suspended is not None)
+        assert _transcript(_finish_cough(unit, ws, "turn_p")) == "four five six."
+        assert chat.to_transformers_chat()[1:] == [{"role": "assistant", "content": full}]
+
+    # A report that comes once the turn is answered resumes nothing.
+    with _ws_session() as (unit, ws, sid):
+        st = unit.service._state(sid)
+        _queue_reply(unit, sid, "rk", two)
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        unit.session.transport._playback_end = 0.0
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_p", turn_revision=0))
+        _finish_cough(
+            unit, ws, "turn_p", transcript="Go on.", drain="conversation.item.input_audio_transcription.completed"
+        )
+        _truncate(ws, item_1, 1000)
+        _retrieve(ws, item_1)
+        assert st.suspended is None and st.retained_audio is None
+
+
+@pytest.mark.parametrize("estimate_ran_out", [True, False])
+def test_one_word_answer_after_the_reply_was_fully_played_is_answered(estimate_ran_out: bool) -> None:
+    # Below the word count, but nothing of the reply was left to carry on:
+    # the turn is an answer, not an interruption.
+    with _ws_session(min_words=2) as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        chat.add_item(make_user_message("Ready?"))
+        full = _queue_reply(unit, sid, "rk", [("Shall we start now?", _tone(RATE))])
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        if estimate_ran_out:
+            unit.session.transport._playback_end = 0.0
+        unit.text_output_queue.put(SpeechStartedEvent(turn_id="turn_y", turn_revision=0))
+        _drain_until(ws, "input_audio_buffer.speech_started")
+        _truncate(ws, item_1, 1000)  # The client had played all of it.
+        _retrieve(ws, item_1)
+        _finish_cough(
+            unit, ws, "turn_y", transcript="Yes.", drain="conversation.item.input_audio_transcription.completed"
+        )
+        _wait_for(lambda: not unit.text_prompt_queue.empty())
+        assert unit.text_prompt_queue.get(timeout=1).turn_id == "turn_y" and st.suspended is None
+        assert [message["content"] for message in chat.to_transformers_chat()] == ["Ready?", full, "Yes."]
 
 
 def test_long_reply_resumes_from_where_the_client_stopped() -> None:
@@ -1158,18 +1418,31 @@ def test_audio_older_than_the_retained_window_is_not_replayed_in_part(monkeypatc
         _wait_for(lambda: st.suspended is None)
         assert "response.created" not in _types(events) and not st.in_response
 
+    # A word below the count is then answered like any turn: the reply cannot carry on in its place.
+    with _ws_session(min_words=2) as (unit, ws, sid):
+        st = unit.service._state(sid)
+        chat = st.runtime_config.chat
+        _queue_reply(unit, sid, "rk", [("Opening words here.", _tone(RATE * 2)), ("The rest.", _tone(RATE * 4))])
+        item_1 = _added_id(_drain_until(ws, "response.done"))
+        _start_cough(unit, ws, sid, "turn_l", item_id=item_1, played_ms=1000)
+        _finish_cough(
+            unit, ws, "turn_l", transcript="Wait", drain="conversation.item.input_audio_transcription.completed"
+        )
+        _wait_for(lambda: not unit.text_prompt_queue.empty())
+        assert unit.text_prompt_queue.get(timeout=1).turn_id == "turn_l" and st.suspended is None
+        assert _history(chat)[-1] == ("user", None, "Wait")
+
 
 def test_recovery_enabled_mid_reply_applies_once_its_audio_is_covered() -> None:
     with _ws_session(min_words=0) as (unit, ws, sid):
         st = unit.service._state(sid)
         _stream(unit, "rk", "First two seconds.")
-        _drain_until(ws, "response.output_audio.delta")
+        item_1 = _added_id(_drain_until(ws, "response.output_audio.delta"))
         ws.send_json(_td_update(min_interruption_words=1, false_interruption_timeout_ms=1500))
         updated = _drain_until(ws, "session.updated")[-1]["session"]["audio"]["input"]["turn_detection"]
         assert updated["min_interruption_words"] == 1 and updated["false_interruption_timeout_ms"] == 1500
         _stream(unit, "rk", "Last two seconds.")
         _finish_stream(unit, "rk")
-        item_1 = _added_id([{"type": "response.output_item.added", "item": {"id": st.pending_assistant_item_id}}])
         _drain_until(ws, "response.done")
         assert st.retained_audio.start == RATE * 2  # Retained from the opt-in on.
 
@@ -1209,6 +1482,34 @@ def test_resumed_reply_that_hits_the_token_limit_is_kept_as_incomplete() -> None
 
 
 # ── Transports ─────────────────────────────────────────────────────────────
+
+
+def test_disconnect_during_the_check_releases_the_pipeline() -> None:
+    unit = _make_unit()
+    stop_event = ThreadingEvent()
+    app = router_module.create_app(pool=[unit], stop_event=stop_event)
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/realtime") as raw_ws:
+                ws = _BoundedWS(raw_ws)
+                ws.receive_json()
+                session = unit.session
+                assert session is not None
+                sid = session.session_id
+                _stream(unit, "rk", "A long reply.")
+                _drain_until(ws, "response.output_audio.delta")
+                gen = unit.cancel_scope.generation
+                _start_cough(unit, ws, sid, "turn_x")
+                assert unit.service._state(sid).suspended is not None
+            # The client is gone. What the generation still emits must not
+            # stand in the way of the session end that frees the pipeline.
+            _wait_for(lambda: session.released_at is not None)
+            unit.output_queue.put(AudioOutput(audio=_tone(RATE), response_key="rk", cancel_generation=gen))
+            unit.output_queue.put(AudioOutput(audio=AUDIO_RESPONSE_DONE, response_key="rk", cancel_generation=gen))
+            unit.output_queue.put(PipelineControlMessage(SESSION_END.kind, session_id=sid))
+            _wait_for(lambda: unit.session is None)
+    finally:
+        stop_event.set()
 
 
 @pytest.mark.asyncio
