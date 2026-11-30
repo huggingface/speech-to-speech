@@ -29,9 +29,18 @@ from speech_to_speech.utils.utils import _generate_id
 logger = logging.getLogger(__name__)
 
 _POSITIONAL_RE = re.compile(r"^__arg_\d+__$")
+# Atomic groups (Python 3.11+) keep this fallback regex free of catastrophic
+# backtracking. The original greedy alternation could take exponential time on
+# unterminated calls that end in escaped quotes (tokenize raises TokenError on
+# them, which is exactly when this fallback runs): e.g. 'aa("' followed by
+# ~16 repeats of 'a\\"' already took over a minute per position, and the parse
+# runs on the serial LLM worker thread, stalling every later turn. The atomic
+# form matches the same strings for well-formed input but fails fast on the
+# malformed tail instead of re-splitting each escaped quote between the two
+# alternation branches.
 _LENIENT_CALL_RE = re.compile(
     r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*"
-    r"\((?:[^()\"']+|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*')*\)"
+    r"\((?>(?:[^()\"']+|\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'))*+\)"
 )
 
 

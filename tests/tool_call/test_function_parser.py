@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 
 import pytest
 
@@ -51,6 +52,29 @@ class TestParseFunctionCall:
         assert results[0].function_name == "mobile.swipe"
         assert results[0].parameters["from_coord"] == [0.581, 0.898]
         assert results[0].parameters["to_coord"] == [0.601, 0.518]
+
+    def test_regex_fallback_completes_on_escaped_quote_bomb(self):
+        """The regex fallback must not backtrack exponentially (catastrophic ReDoS).
+
+        An unterminated string ending in repeated ``\\"`` sequences makes
+        ``tokenize`` raise TokenError, which routes the source into
+        ``_LENIENT_CALL_RE``. The pre-fix greedy alternation took over a minute
+        at 16 repeats and grew exponentially; the parse runs on the serial LLM
+        worker thread, so this would stall every later turn.
+        """
+        bomb = 'aa("' + 'a\\"' * 40
+        start = time.monotonic()
+        calls = parse_function_call(bomb)
+        elapsed = time.monotonic() - start
+        assert calls == []
+        assert elapsed < 5.0  # completes in microseconds after the fix
+
+    def test_regex_fallback_still_recovers_sibling_before_escape_bomb(self):
+        """A well-formed call before an unterminated escaped-quote tail still parses."""
+        text = 'get_weather(city="Paris") aa("' + 'a\\"' * 40
+        calls = parse_function_call(text)
+        assert [c.function_name for c in calls] == ["get_weather"]
+        assert calls[0].parameters == {"city": "Paris"}
 
 
 # ---------------------------------------------------------------------------
