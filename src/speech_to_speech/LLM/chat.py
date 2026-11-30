@@ -408,9 +408,6 @@ class Chat:
                 self.init_chat_message = item
                 logger.debug("Set system message via conversation item")
             else:
-                item.content = [part for part in item.content if part.type == "input_text" and part.text]
-                if not item.content:
-                    return item
                 self._place_locked(item, insert_at)
                 logger.debug("Added system message to chat at its conversation position")
 
@@ -1277,21 +1274,21 @@ class Chat:
         """Serialize the chat (system prompt + buffer) for the OpenAI Responses API.
 
         If *items* is provided, serialize that slice instead of the live buffer
-        (used by the compaction snapshot).
+        along with the leading prompt.
         """
         with self._lock:
             return self._to_responses_api_chat_locked(items if items is not None else self.buffer)
 
     def _to_responses_api_chat_locked(
-        self, items: list[SupportedItem], *, running_status: bool = True
+        self, items: list[SupportedItem], *, for_compaction: bool = False
     ) -> ResponseInputParam:
         """Body of :meth:`to_responses_api_chat`. Caller must hold ``_lock``."""
-        buffer_items = self._model_history_locked(items, running_status=running_status)
+        buffer_items = self._model_history_locked(items, running_status=not for_compaction)
         provider_call_ids = {
             item.call_id: item.response_item.call_id for item in buffer_items if isinstance(item, ResponsesFunctionCall)
         }
         result: list[ResponseInputItemParam] = []
-        if self.init_chat_message:
+        if self.init_chat_message and not for_compaction:
             result.append(
                 ResponseMessage(
                     content=[
@@ -1380,12 +1377,13 @@ class Chat:
                 result.append(function_call_output)
         return result
 
-    def to_transformers_chat(self) -> list[dict[str, Any]]:
+    def to_transformers_chat(self, *, allow_mid_history_system_role: bool = False) -> list[dict[str, Any]]:
         """Serialize the full chat for HuggingFace transformers ``apply_chat_template``.
 
         User messages with only text produce a plain string ``content`` value.
         User messages containing images keep ``content`` as a list of dicts so
-        VLM pipelines can process them.
+        VLM pipelines can process them. Local templates such as Qwen3.5 only
+        accept a leading system role. Chat Completions can request native roles.
         """
         with self._lock:
             messages: list[TransformersChatMessage] = []
@@ -1395,8 +1393,12 @@ class Chat:
             for item in self._model_history_locked(self.buffer):
                 if isinstance(item, RealtimeConversationItemSystemMessage):
                     text = " ".join(part.text for part in item.content if part.text)
-                    if text:
+                    if not text:
+                        continue
+                    if allow_mid_history_system_role:
                         messages.append(TransformersSystemMessage(content=text))
+                    else:
+                        _append_user_message(messages, f"[System message]\n{text}\n[/System message]")
                 elif isinstance(item, RealtimeConversationItemUserMessage):
                     has_media = any(p.type in {"input_image", "input_audio"} for p in item.content)
                     content: str | list[dict[str, Any]]
@@ -1633,14 +1635,7 @@ class Chat:
                     break
 
         items_to_compact = self.buffer[:end_idx]
-        # Mid-conversation system items stay in the buffer. They are not a
-        # compactable turn, and dropping them would lose operator context
-        # that the transcript renderer also skips.
-        marker_ids = {
-            entry.id
-            for entry in items_to_compact
-            if entry.id is not None and not isinstance(entry, RealtimeConversationItemSystemMessage)
-        }
+        marker_ids = {entry.id for entry in items_to_compact if entry.id is not None}
         # A completed result can appear after this turn-aligned prefix. Leave
         # its call out of the summarizer input; _apply_compaction keeps that
         # call in the live buffer so the pair remains intact after the splice.
@@ -1663,7 +1658,7 @@ class Chat:
                 and entry.call_id in output_call_ids_after_snapshot
             )
         ]
-        snapshot = self._to_responses_api_chat_locked(items=serializable_items, running_status=False)
+        snapshot = self._to_responses_api_chat_locked(items=serializable_items, for_compaction=True)
         # Strip media parts so the summarizer doesn't have to handle them.
         for raw in snapshot:
             if not isinstance(raw, dict) or raw.get("role") != "user":

@@ -163,7 +163,7 @@ def _chat_messages(
     audio_content_type: str = "input_audio",
 ) -> list[dict[str, Any]]:
     """Serialise chat history, including media and tool messages, for Chat Completions."""
-    messages = chat.to_transformers_chat()
+    messages = chat.to_transformers_chat(allow_mid_history_system_role=True)
     for message in messages:
         for tool_call in message.get("tool_calls") or []:
             fn = tool_call.get("function")

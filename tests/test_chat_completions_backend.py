@@ -32,7 +32,13 @@ from openai.types.responses import ResponseFunctionToolCall
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_mod
 import speech_to_speech.LLM.chat_completions_language_model as ccm
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-from speech_to_speech.LLM.chat import Chat, make_system_message, make_user_audio_message, make_user_message
+from speech_to_speech.LLM.chat import (
+    Chat,
+    make_assistant_message,
+    make_system_message,
+    make_user_audio_message,
+    make_user_message,
+)
 from speech_to_speech.LLM.chat_completions_language_model import (
     ChatCompletionsApiModelHandler,
     _to_chat_tool_choice,
@@ -280,6 +286,18 @@ def test_build_extra_body_variants():
     assert f("http://x/v1", True, "") == {"chat_template_kwargs": {"enable_thinking": False}}  # empty effort ignored
     assert f("http://x/v1", False, None) is None
     assert f(None, True, None) is None
+
+
+def test_chat_completions_keeps_system_announcement_after_assistant():
+    chat = Chat(5)
+    chat.add_item(make_user_message("Weather?"))
+    chat.add_item(make_assistant_message("Sunny."))
+    chat.add_item(make_system_message("Run 21 finished."))
+
+    messages = ChatCompletionsApiModelHandler._chat_messages(chat)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "system"]
+    assert messages[-1]["content"] == "Run 21 finished."
 
 
 def test_chat_messages_encodes_tool_arguments_as_string():

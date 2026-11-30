@@ -44,6 +44,7 @@ from speech_to_speech.LLM.chat import (
     make_user_audio_message,
     make_user_message,
 )
+from speech_to_speech.LLM.compaction_prompt import build_compactor
 
 # ===================================================================
 # Helpers
@@ -183,11 +184,6 @@ class TestSystemMessages:
         chat.add_item(_system("second"))
         assert chat.init_chat_message.content[0].text == "second"
 
-    def test_system_message_not_in_buffer(self):
-        chat = Chat(size=5)
-        chat.add_item(_system("system"))
-        assert chat.buffer == []
-
     def test_system_item_after_conversation_stays_in_order(self):
         """A system item after a turn is not folded into the leading prompt.
 
@@ -219,11 +215,11 @@ class TestSystemMessages:
             "assistant",
             "tool",
             "assistant",
-            "system",
+            "user",
         ]
         assert transformers[0]["content"] == "Speak briefly.\n\nYou are helpful."
         assert announcement not in transformers[0]["content"]
-        assert transformers[-1] == {"role": "system", "content": announcement}
+        assert transformers[-1] == {"role": "user", "content": f"[System message]\n{announcement}\n[/System message]"}
         assert transformers[-2] == {"role": "assistant", "content": "It is sunny."}
         assert responses[0]["role"] == "system"
         assert announcement not in responses[0]["content"][0]["text"]
@@ -240,9 +236,9 @@ class TestSystemMessages:
 
         messages = chat.to_transformers_chat()
 
-        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "user", "system"]
+        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "user"]
         assert messages[2]["content"] == "42"
-        assert messages[-1] == {"role": "system", "content": "background note"}
+        assert messages[-1]["content"] == "anything else?\n[System message]\nbackground note\n[/System message]"
 
     def test_system_item_does_not_close_an_incomplete_tool_batch(self):
         chat = Chat(size=5)
@@ -1588,37 +1584,35 @@ class TestCompaction:
 
         assert chat.init_chat_message is sys_msg
 
-    def test_compaction_keeps_mid_conversation_system_message(self):
-        """A system item inside the compacted range must stay in the buffer."""
+    def test_compaction_summarizes_mid_conversation_system_messages_once(self):
         chat = Chat(size=2)
-        compactor = _make_stub_compactor()
-        chat.add_item(_system("You are helpful."))
-        chat.add_item(_user("u0"))
-        chat.add_item(_assistant("a0"))
-        chat.add_item(_system("The operator's name is Dana"))
-        chat.add_item(_user("u1"))
-        chat.add_item(_assistant("a1"))
-        chat.add_item(_user("u2"))
-        chat.add_item(_assistant("a2"))
-        chat.add_item(_user("u3"))
-        chat.trim_if_needed(compactor)
-        _wait_thread(chat)
+        prompts = []
 
-        assert chat.init_chat_message is not None
-        assert chat.init_chat_message.content[0].text == "You are helpful."
-        assert [
-            item.content[0].text for item in chat.buffer if isinstance(item, RealtimeConversationItemSystemMessage)
-        ] == ["The operator's name is Dana"]
-        assert chat.buffer[0].content[0].text == "USER_SUMMARY"
-        assert chat.buffer[1].content[0].text == "ASSISTANT_SUMMARY"
-        assert chat.buffer[2].content[0].text == "The operator's name is Dana"
-        assert chat.buffer[3].content[0].text == "u3"
-        serialized = chat.to_transformers_chat()
-        assert serialized[0]["content"] == "You are helpful."
-        assert any(
-            message.get("role") == "system" and message.get("content") == "The operator's name is Dana"
-            for message in serialized
-        )
+        def summarize(system_prompt, user_prompt):
+            prompts.append(user_prompt)
+            return json.dumps({"user_summary": "User summary", "assistant_summary": "Assistant summary"})
+
+        compactor = build_compactor(summarize)
+        chat.add_item(_system("Leading instructions"))
+        for i in range(6):
+            chat.add_item(_user(f"question {i}"))
+            chat.add_item(_assistant(f"answer {i}"))
+            chat.add_item(_system(f"announcement {i}"))
+            chat.trim_if_needed(compactor)
+            _wait_thread(chat)
+
+        assert len(prompts) > 1
+        transcript = "\n".join(prompts)
+        for i in range(5):
+            assert transcript.count(f"System: announcement {i}") == 1
+            assert f"Assistant: answer {i}\n\nSystem: announcement {i}" in transcript
+        assert "Leading instructions" not in transcript
+        assert "announcement 5" not in transcript
+        messages = chat.to_responses_api_chat()
+        assert [m["content"][0]["text"] for m in messages if m.get("role") == "system"] == [
+            "Leading instructions",
+            "announcement 5",
+        ]
 
     def test_snapshot_strips_images(self):
         chat = Chat(size=2)
