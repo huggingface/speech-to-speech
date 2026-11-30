@@ -138,7 +138,8 @@ class _CancelCriteria(StoppingCriteria):
 class _GenerationWorker:
     """A Transformers generation thread and the error it raised, if any."""
 
-    def __init__(self) -> None:
+    def __init__(self, streamer: TextIteratorStreamer) -> None:
+        self.streamer = streamer
         self.thread: Thread | None = None
         self.error: Exception | None = None
 
@@ -283,7 +284,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         """
         lock = self._transformers_lock
         tracker = active_turn_latency_tracker()
-        worker = _GenerationWorker()
+        worker = _GenerationWorker(streamer)
 
         def run() -> None:
             try:
@@ -324,6 +325,13 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
             worker.thread.join(timeout=5.0)
         if worker.error is None:
             return
+        # A failure after generation already ended the streamer queues a second end
+        # marker that nobody reads. Remove it, or the next turn would stop on it.
+        try:
+            while True:
+                worker.streamer.text_queue.get_nowait()
+        except Empty:
+            pass
         if ctx.interrupted:
             # The response is ending anyway, so the error is only logged.
             log_exception(logger, "Transformers generation failed after the response was interrupted", worker.error)

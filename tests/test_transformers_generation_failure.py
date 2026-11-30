@@ -162,3 +162,27 @@ def test_failure_inside_the_streamer_itself_still_ends_the_response(handler_type
     assert isinstance(recovered[-1], EndOfResponse)
     assert recovered[-1].error is None
     assert text_of(recovered) == "Hello."
+
+
+@pytest.mark.parametrize("handler_type", HANDLERS)
+def test_failure_after_the_stream_ended_does_not_leak_into_the_next_turn(handler_type):
+    """A late failure ends the streamer a second time. The next turn must not read that."""
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            handler.streamer.on_finalized_text("First. ", stream_end=True)
+            raise RuntimeError("postprocessing failed")
+        handler.streamer.on_finalized_text("Second. ", stream_end=True)
+
+    handler = build_handler(handler_type, generate)
+
+    failed = run_turn(handler)
+    assert "postprocessing failed" in failed[-1].error
+    assert handler.streamer.text_queue.empty()
+
+    recovered = run_turn(handler)
+    assert recovered[-1].error is None
+    assert text_of(recovered) == "Second."
+    assert handler.streamer.text_queue.empty()
