@@ -34,7 +34,7 @@ def test_transformers_input_tokens_count_the_prompt_sent_to_the_model():
     handler.tokenizer = ChatMLTokenizer()
     handler.streamer = language_model.TextIteratorStreamer(handler.tokenizer, timeout=0.01)
     handler._cancel_criteria = language_model._CancelCriteria()
-    handler._transformers_lock = Lock()
+    handler._generation_lock = Lock()
     handler.cancel_scope = language_model.CancelScope()
     handler.speculative_turns = None
     handler.stop_event = Event()

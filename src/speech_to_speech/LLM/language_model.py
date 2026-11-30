@@ -77,9 +77,10 @@ from speech_to_speech.pipeline.messages import (
     ResponsePrefetchTransaction,
     TokenUsage,
 )
-from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker, TurnGateAction
 from speech_to_speech.pipeline.transcript_logging import log_exception, transcript_for_log
 from speech_to_speech.pipeline.turn_latency import active_turn_latency_tracker, bind_active_turn_latency_tracker
+from speech_to_speech.utils.mlx_lock import MLXLockContext, suspend_mlx_lock
 from speech_to_speech.utils.utils import TORCH_DEVICES, is_out_of_band, resolve_device, response_wants_audio
 
 try:
@@ -87,8 +88,7 @@ try:
     from mlx_lm import generate as mlx_generate
     from mlx_lm import load as mlx_load
     from mlx_lm import stream_generate as mlx_stream_generate
-
-    from speech_to_speech.utils.mlx_lock import MLXLockContext
+    from mlx_lm.generate import generation_stream as mlx_lm_stream
 
     HAS_MLX = True
 except ImportError:
@@ -97,6 +97,7 @@ except ImportError:
 try:
     from mlx_vlm import load as mlx_vlm_load
     from mlx_vlm import stream_generate as mlx_vlm_stream_generate
+    from mlx_vlm.generate import generation_stream as mlx_vlm_stream
 
     HAS_MLX_VLM = True
 except ImportError:
@@ -206,6 +207,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
     """
 
     _cancel_criteria: _CancelCriteria
+    _mlx_generation_stream: mx.Stream | mx.ThreadLocalStream | None = None
     streamer: Iterable[str]
     tokenizer: _Tokenizer
     current_date: bool = False
@@ -245,10 +247,9 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self._load_model(model_name, device, torch_dtype, gen_kwargs)
 
         self.user_role = user_role
-        # Serializes transformers pipe/model.generate calls between the speech
-        # response path and the background compaction worker. MLX paths use
-        # MLXLockContext instead.
-        self._transformers_lock = Lock()
+        # A response and background compaction share this handler's model and
+        # tokenizer. Keep them separate even while a gate releases the GPU.
+        self._generation_lock = Lock()
         self.compactor = build_compactor(self._build_compaction_generate_fn()) if compact_history else None
 
     def _turn_is_latest(self, turn_id: str | None, turn_revision: int | None) -> bool:
@@ -257,9 +258,19 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
     def _turn_output_allowed(
         self, turn_id: str | None, turn_revision: int | None, *, hold_for_grace: bool = True
     ) -> bool:
-        return self.speculative_turns is None or self.speculative_turns.wait_for_gate(
-            turn_id, turn_revision, hold_for_grace=hold_for_grace
-        )
+        tracker = self.speculative_turns
+        if tracker is None:
+            return True
+        if self._mlx_generation_stream is None:
+            return tracker.wait_for_gate(turn_id, turn_revision, hold_for_grace=hold_for_grace)
+        while True:
+            decision = tracker.gate(turn_id, turn_revision, hold_for_grace=hold_for_grace)
+            if decision.action is not TurnGateAction.HOLD:
+                return decision.action is TurnGateAction.ACCEPT
+            with suspend_mlx_lock(self._mlx_generation_stream):
+                if not tracker.wait_for_gate(turn_id, turn_revision, hold_for_grace=hold_for_grace):
+                    return False
+            # The revision may have changed while reacquiring the MLX lock.
 
     @abstractmethod
     def _load_model(
@@ -299,7 +310,12 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     def _finish_mlx_generation(self, token_iter: Any) -> None:
         """Close the MLX generator to release resources immediately."""
+        # The generating thread owns the stream, including cleanup on discard.
         token_iter.close()
+        try:
+            mx.clear_cache()
+        except Exception:
+            pass
 
     def _start_transformers_generation(
         self, streamer: TextIteratorStreamer, generate: Callable[[], object]
@@ -310,7 +326,7 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         raises, the streamer would never end and the reader would wait forever, so the
         error is stored and the streamer is ended here.
         """
-        lock = self._transformers_lock
+        lock = self._generation_lock
         tracker = active_turn_latency_tracker()
         worker = _GenerationWorker(streamer)
 
@@ -631,6 +647,13 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
         # change tool arguments. _process_printable_text filters audio prose only.
         wants_audio = response_wants_audio(response)
         while True:
+            if (
+                self._mlx_generation_stream is not None
+                and ctx.prefetch_transaction is not None
+                and ctx.prefetch_transaction.discarded
+            ):
+                ctx.cancelled = True
+                break
             try:
                 token = next(token_iter)
             except StopIteration:
@@ -922,6 +945,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
         if self.backend == "mlx":
             if not HAS_MLX:
                 raise ImportError("mlx_lm is required for the 'mlx' backend. Install with: pip install mlx-lm")
+            self._mlx_generation_stream = mlx_lm_stream
             self.model, self.tokenizer = mlx_load(model_name)  # type: ignore[assignment, misc]
             self.gen_kwargs = gen_kwargs
         else:
@@ -970,7 +994,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
         )
 
         if self.backend == "mlx":
-            with MLXLockContext(handler_name="MLX-LLM", timeout=10.0):
+            with self._generation_lock, MLXLockContext(handler_name="MLX-LLM"):
                 tracker = active_turn_latency_tracker()
                 if tracker is not None:
                     tracker.start_llm()
@@ -980,24 +1004,10 @@ class LanguageModelHandler(BaseLanguageModelHandler):
                     chat_prompt,  # type: ignore[arg-type]
                     max_tokens=self.gen_kwargs["max_new_tokens"],
                 )
-                if ctx.prefetch_transaction is not None:
-
-                    def abort_mlx_generation() -> None:
-                        try:
-                            token_iter.close()
-                        except (RuntimeError, ValueError):
-                            # A Python generator cannot be closed while its
-                            # current ``next`` call is executing. The discarded
-                            # flag stops it at the next token boundary instead.
-                            pass
-
-                    ctx.prefetch_transaction.register_abort(abort_mlx_generation)
-                yield from self._stream_tokens(token_iter, gen, language_code, ctx, runtime_config, response)
-                self._finish_mlx_generation(token_iter)
-            try:
-                mx.clear_cache()
-            except Exception:
-                pass
+                try:
+                    yield from self._stream_tokens(token_iter, gen, language_code, ctx, runtime_config, response)
+                finally:
+                    self._finish_mlx_generation(token_iter)
         else:
             self._cancel_criteria.reset()
             if ctx.prefetch_transaction is not None:
@@ -1029,7 +1039,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
                 prompt = tokenizer.apply_chat_template(  # type: ignore[union-attr]
                     messages, tokenize=False, add_generation_prompt=True
                 )
-                with MLXLockContext(handler_name="MLX-compact", timeout=10.0):
+                with self._generation_lock, MLXLockContext(handler_name="MLX-compact"):
                     return mlx_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens, verbose=False)  # type: ignore[arg-type]
 
             return generate_mlx
@@ -1042,7 +1052,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
                 if k not in ("streamer", "stopping_criteria", "max_new_tokens", "return_full_text")
             }
             max_new_tokens = 1024
-            lock = self._transformers_lock
+            lock = self._generation_lock
 
             def generate_transformers(system: str, user: str) -> str:
                 messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -1127,6 +1137,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                 raise ImportError(
                     'mlx-vlm is required for MLX VLM models. Install with: pip install "speech-to-speech[mlx-lm]"'
                 )
+            self._mlx_generation_stream = mlx_vlm_stream
             self.model, self.processor = mlx_vlm_load(model_name)  # type: ignore[assignment]
             self.tokenizer = self.processor.tokenizer  # type: ignore[assignment]
             self.gen_kwargs = gen_kwargs
@@ -1167,7 +1178,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             ctx.input_tokens += len(self.tokenizer.encode(formatted_prompt))
             logger.debug("MLX VLM prompt token count: %d", ctx.input_tokens)
 
-            with MLXLockContext(handler_name="MLX-VLM", timeout=10.0):
+            with self._generation_lock, MLXLockContext(handler_name="MLX-VLM"):
                 tracker = active_turn_latency_tracker()
                 if tracker is not None:
                     tracker.start_llm()
@@ -1179,21 +1190,10 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                     max_tokens=self.gen_kwargs.get("max_new_tokens", 1024),
                     enable_thinking=self.enable_thinking,
                 )
-                if ctx.prefetch_transaction is not None:
-
-                    def abort_mlx_generation() -> None:
-                        try:
-                            token_iter.close()
-                        except (RuntimeError, ValueError):
-                            pass
-
-                    ctx.prefetch_transaction.register_abort(abort_mlx_generation)
-                yield from self._stream_tokens(token_iter, gen, language_code, ctx, runtime_config, response)
-                self._finish_mlx_generation(token_iter)
-            try:
-                mx.clear_cache()
-            except Exception:
-                pass
+                try:
+                    yield from self._stream_tokens(token_iter, gen, language_code, ctx, runtime_config, response)
+                finally:
+                    self._finish_mlx_generation(token_iter)
         else:
             inputs, input_tokens = self._prepare_vlm_inputs(prepared)
             ctx.input_tokens += input_tokens
@@ -1238,7 +1238,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                 formatted_prompt = processor.apply_chat_template(  # type: ignore[union-attr]
                     messages, tokenize=False, add_generation_prompt=True
                 )
-                with MLXLockContext(handler_name="MLX-VLM-compact", timeout=10.0):
+                with self._generation_lock, MLXLockContext(handler_name="MLX-VLM-compact"):
                     token_iter = mlx_vlm_stream_generate(  # type: ignore[arg-type]
                         model, processor, formatted_prompt, None, max_tokens=max_tokens
                     )
@@ -1251,7 +1251,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             tokenizer = self.tokenizer
             device = self.device
             max_new_tokens = 1024
-            lock = self._transformers_lock
+            lock = self._generation_lock
 
             def generate_transformers(system: str, user: str) -> str:
                 messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]

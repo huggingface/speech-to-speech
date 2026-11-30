@@ -26,7 +26,7 @@ def build_handler(handler_type, generate, *, stream_batch_sentences=1):
     )
     handler.streamer = language_model.TextIteratorStreamer(handler.tokenizer, skip_prompt=True, timeout=0.01)
     handler._cancel_criteria = language_model._CancelCriteria()
-    handler._transformers_lock = Lock()
+    handler._generation_lock = Lock()
     handler.cancel_scope = language_model.CancelScope()
     handler.speculative_turns = None
     handler.stop_event = Event()
@@ -83,7 +83,7 @@ def test_generate_failure_ends_the_response_with_an_error_and_the_next_turn_work
     assert recovered[-1].error is None
     assert text_of(recovered) == "Hello."
     assert handler.streamer.text_queue.empty()
-    assert not handler._transformers_lock.locked()
+    assert not handler._generation_lock.locked()
 
 
 @pytest.mark.parametrize("handler_type", HANDLERS)
