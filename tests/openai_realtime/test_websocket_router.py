@@ -1978,17 +1978,23 @@ def _make_unit(index: int):
 
 
 class TestPool:
-    @pytest.mark.parametrize("supports_auto", [False, True])
-    def test_startup_warms_detector_only_if_a_unit_accepts_auto(self, supports_auto):
+    @pytest.mark.parametrize(
+        ("warm_auto", "supports_auto"),
+        [(False, True), (True, False), (True, True)],
+        ids=["disabled-default", "enabled-without-auto", "enabled-with-auto"],
+    )
+    def test_startup_warms_detector_only_if_enabled_and_a_unit_accepts_auto(self, warm_auto, supports_auto):
         units = [_make_unit(0), _make_unit(1)]
         units[0].service.stt_auto_reset_supported = False
         units[1].service.stt_auto_reset_supported = supports_auto
         detector = language_detection.warm_language_detector
         detector.cache_clear()
-        app = create_app(pool=units, stop_event=ThreadingEvent())
+        kwargs = {"warm_auto_language_detector": True} if warm_auto else {}
+        app = create_app(pool=units, stop_event=ThreadingEvent(), **kwargs)
+        expected_warm = warm_auto and supports_auto
         with TestClient(app):
-            assert detector.cache_info().misses == int(supports_auto)
-            if supports_auto:
+            assert detector.cache_info().misses == int(expected_warm)
+            if expected_warm:
                 service = units[1].service
                 conn_id = service.register()
                 update = service.parse_client_event(

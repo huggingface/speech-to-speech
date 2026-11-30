@@ -608,10 +608,12 @@ def create_app(
     pool: list[PipelineUnit],
     stop_event: ThreadingEvent,
     llm_proxy_config: LLMProxyConfig | None = None,
+    *,
+    warm_auto_language_detector: bool = False,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        if any(unit.service.stt_auto_reset_supported for unit in pool):
+        if warm_auto_language_detector and any(unit.service.stt_auto_reset_supported for unit in pool):
             language_detection.warm_language_detector()
         # One send loop per pipeline unit; notifications wake it to forward
         # queued output to the transport currently attached via unit.session.
