@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
 from collections.abc import Iterator
 from typing import Any, cast
 
-from openai import Stream
+from openai import APIStatusError, Stream
 from openai.types.chat import (
     ChatCompletionChunk,
     ChatCompletionContentPartImageParam,
@@ -34,7 +35,7 @@ from speech_to_speech.LLM.base_openai_compatible_language_model import (
     ToolCall,
     Usage,
 )
-from speech_to_speech.LLM.chat import Chat
+from speech_to_speech.LLM.chat import Chat, frame_system_message, merge_user_content
 from speech_to_speech.LLM.compaction_prompt import CompactGenerateFn
 from speech_to_speech.utils.utils import _generate_id
 
@@ -179,6 +180,19 @@ def _chat_messages(
     return messages
 
 
+def _frame_chat_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    framed: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if index and message["role"] == "system":
+            message = {"role": "user", "content": frame_system_message(message["content"])}
+        if framed and framed[-1]["role"] == message["role"] == "user":
+            content = merge_user_content(framed[-1]["content"], message["content"], text_type="text")
+            framed[-1] = {**framed[-1], "content": content}
+        else:
+            framed.append(message)
+    return framed
+
+
 def _request_chat_completions(
     *,
     client: Any,
@@ -198,14 +212,40 @@ def _request_chat_completions(
     extra_body = create_kwargs.pop("extra_body", extra_body)
     if stream:
         create_kwargs["stream_options"] = {"include_usage": True}
-    return client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        stream=stream,
-        extra_body=extra_body,
-        timeout=timeout,
-        **create_kwargs,
-    )
+
+    def create(payload: list[dict[str, Any]]) -> Any:
+        return client.chat.completions.create(
+            model=model_name, messages=payload, stream=stream, extra_body=extra_body, timeout=timeout, **create_kwargs
+        )
+
+    def retry_template_rejection(exc: APIStatusError) -> Any:
+        # MLX returns HTTP 404 with a plain string error body. The SDK only
+        # includes structured providers' error messages in its exception text.
+        detail = exc.body if isinstance(exc.body, str) else str(exc)
+        if (
+            exc.status_code not in (400, 404, 422, 500)
+            or "system message must be at the beginning" not in detail.lower()
+            or not any(m["role"] == "system" for m in messages[1:])
+        ):
+            raise exc
+        return create(_frame_chat_system_messages(messages))
+
+    # Only retry a rejected request. Once a stream opens, its errors belong to
+    # the caller: replaying a partially consumed response could repeat a tool call.
+    try:
+        response = create(messages)
+    except APIStatusError as exc:
+        return retry_template_rejection(exc)
+    if inspect.isawaitable(response):
+
+        async def open_stream() -> Any:
+            try:
+                return await response
+            except APIStatusError as exc:
+                return await retry_template_rejection(exc)
+
+        return open_stream()
+    return response
 
 
 def _tool_calls_from_accum(tool_accum: dict[int, dict[str, str]]) -> Iterator[ToolCall]:

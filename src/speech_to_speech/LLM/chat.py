@@ -1398,7 +1398,7 @@ class Chat:
                     if allow_mid_history_system_role:
                         messages.append(TransformersSystemMessage(content=text))
                     else:
-                        _append_user_message(messages, f"[System message]\n{text}\n[/System message]")
+                        _append_user_message(messages, frame_system_message(text))
                 elif isinstance(item, RealtimeConversationItemUserMessage):
                     has_media = any(p.type in {"input_image", "input_audio"} for p in item.content)
                     content: str | list[dict[str, Any]]
@@ -1857,6 +1857,11 @@ TransformersChatMessage = Union[
 ]
 
 
+def frame_system_message(text: str) -> str:
+    """Label system context for templates that only accept a leading system role."""
+    return f"[System message]\n{text}\n[/System message]"
+
+
 def _append_user_message(messages: list[TransformersChatMessage], content: str | list[dict[str, Any]]) -> None:
     """Append a user message, merging it into a directly preceding one.
 
@@ -1868,22 +1873,29 @@ def _append_user_message(messages: list[TransformersChatMessage], content: str |
     previous = messages[-1] if messages else None
     if not isinstance(previous, TransformersUserMessage):
         messages.append(TransformersUserMessage(content=content))
-    elif isinstance(previous.content, str) and isinstance(content, str):
-        previous.content = "\n".join(text for text in (previous.content, content) if text)
     else:
-        merged = list(_user_content_parts(previous.content))
-        parts = _user_content_parts(content)
-        last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
-        if last is not None and first is not None and last["type"] == "input_text" and first["type"] == "input_text":
-            merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
-            parts = parts[1:]
-        previous.content = merged + parts
+        previous.content = merge_user_content(previous.content, content, text_type="input_text")
 
 
-def _user_content_parts(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+def merge_user_content(
+    previous: str | list[dict[str, Any]], content: str | list[dict[str, Any]], *, text_type: str
+) -> str | list[dict[str, Any]]:
+    """Join adjacent user turns, preserving media and the serializer's text part type."""
+    if isinstance(previous, str) and isinstance(content, str):
+        return "\n".join(text for text in (previous, content) if text)
+    merged = list(_user_content_parts(previous, text_type))
+    parts = _user_content_parts(content, text_type)
+    last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
+    if last is not None and first is not None and last["type"] == text_type and first["type"] == text_type:
+        merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
+        parts = parts[1:]
+    return merged + parts
+
+
+def _user_content_parts(content: str | list[dict[str, Any]], text_type: str) -> list[dict[str, Any]]:
     if isinstance(content, list):
         return content
-    return [{"type": "input_text", "text": content}] if content else []
+    return [{"type": text_type, "text": content}] if content else []
 
 
 def _append_user_input(result: list[ResponseInputItemParam], content: ResponseInputMessageContentListParam) -> None:
