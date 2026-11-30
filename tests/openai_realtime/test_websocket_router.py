@@ -29,6 +29,7 @@ from speech_to_speech.api.openai_realtime.websocket_router import create_app
 from speech_to_speech.LLM.chat import make_assistant_message, make_user_message
 from speech_to_speech.LLM.language_model import LanguageModelHandler
 from speech_to_speech.LLM.lm_output_processor import LMOutputProcessor
+from speech_to_speech.pipeline import language_detection
 from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage, is_control_message
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
@@ -54,7 +55,9 @@ from speech_to_speech.pipeline.messages import (
     AudioOutput,
     EndOfResponse,
     GenerateResponseRequest,
+    LLMResponseChunk,
     ResponsePrefetchTransaction,
+    TTSInput,
 )
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.speech_languages import SpeechLanguageCapabilities
@@ -1975,6 +1978,38 @@ def _make_unit(index: int):
 
 
 class TestPool:
+    @pytest.mark.parametrize("supports_auto", [False, True])
+    def test_startup_warms_detector_only_if_a_unit_accepts_auto(self, supports_auto):
+        units = [_make_unit(0), _make_unit(1)]
+        units[0].service.stt_auto_reset_supported = False
+        units[1].service.stt_auto_reset_supported = supports_auto
+        detector = language_detection.warm_language_detector
+        detector.cache_clear()
+        app = create_app(pool=units, stop_event=ThreadingEvent())
+        with TestClient(app):
+            assert detector.cache_info().misses == int(supports_auto)
+            if supports_auto:
+                service = units[1].service
+                conn_id = service.register()
+                update = service.parse_client_event(
+                    {
+                        "type": "session.update",
+                        "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": "auto"}}}},
+                    }
+                )
+                assert service.handle_session_update(conn_id, update) is None
+                processor = LMOutputProcessor.__new__(LMOutputProcessor)
+                processor.setup()
+                outputs = processor.process(
+                    LLMResponseChunk(
+                        text="I can help you find the train station in London.",
+                        language_code="es",
+                        runtime_config=service._state(conn_id).runtime_config,
+                    )
+                )
+                assert next(item for item in outputs if isinstance(item, TTSInput)).tts_language_code == "en"
+                assert detector.cache_info().misses == 1
+
     @pytest.mark.parametrize(
         ("stt_languages", "tts_languages", "selection", "shared", "selectable"),
         [

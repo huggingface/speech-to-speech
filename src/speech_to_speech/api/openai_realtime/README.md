@@ -165,6 +165,11 @@ means unknown. `conversation.session_auto_supported` says whether validation
 accepts `"auto"`. That value can be true for a fixed-language model: `"auto"` uses
 the adapter's configured behavior and does not turn a fixed model into a detector.
 
+If any pipeline accepts a session selection of `"auto"`, the server warms the
+shared assistant-language detector before accepting connections. With
+`--detect_llm_output_language` off, only responses created with an explicit
+Auto selection classify assistant text for TTS.
+
 After pipeline construction, handlers expose native metadata as an immutable
 `SpeechLanguageCapabilities` value through `language_capabilities`; custom handlers
 can supply it as a read-only property. Deployment declarations affect the service's

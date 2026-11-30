@@ -537,20 +537,42 @@ def test_llm_output_language_falls_back_on_short_text_and_resets_per_response(mo
     assert code("Oui.") is None
 
 
-def test_llm_output_language_disabled_keeps_input_language_without_warming(monkeypatch):
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [(None, "en"), (RuntimeConfig(), "en"), (_session_with_language("de"), "de")],
+    ids=["local", "unset", "named"],
+)
+def test_llm_output_language_disabled_keeps_input_language_without_warming(monkeypatch, config, expected):
     monkeypatch.setattr(
         language_detection,
         "warm_language_detector",
-        lambda: (_ for _ in ()).throw(AssertionError("should not warm")),
+        lambda: pytest.fail("unexpected detector warmup"),
     )
     processor = LMOutputProcessor.__new__(LMOutputProcessor)
     processor.setup()
 
     outputs = list(
-        processor.process(LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en"))
+        processor.process(
+            LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en", runtime_config=config)
+        )
     )
+    tts = next(item for item in outputs if isinstance(item, TTSInput))
+    assert tts.language_code == "en"
+    assert tts.tts_language_code == expected
 
-    assert next(item for item in outputs if isinstance(item, TTSInput)).language_code == "en"
+
+def test_detection_uses_captured_language_when_session_switches_to_auto(monkeypatch):
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup()
+    config = _session_with_language("auto")
+    monkeypatch.setattr(processor, "_observe_assistant_language", lambda text: pytest.fail("unexpected detection"))
+
+    chunk = LLMResponseChunk(
+        text="This response was created before Auto was selected.", runtime_config=config, selected_language=None
+    )
+    outputs = list(processor.process(chunk))
+
+    assert next(item for item in outputs if isinstance(item, TTSInput)).selected_language is None
 
 
 def test_ambiguous_assistant_chunk_does_not_force_a_tts_language():
