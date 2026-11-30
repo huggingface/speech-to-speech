@@ -89,9 +89,6 @@ def test_chattts_first_audio_reaches_terminal_response(
     service.response._ensure_response(conn_id, request.response_key)
     clock = [10.0]
     monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
-    handler = _chattts_handler(handler_type, stream=stream, chunks=[])
-    handler.cancel_scope = CancelScope()
-    handler.turn_latency_store = service.turn_latency_store
 
     def infer(*_args, **_kwargs):
         clock[0] = 10.05
@@ -106,7 +103,9 @@ def test_chattts_first_audio_reaches_terminal_response(
             handler.cancel_scope.cancel()
         return audio[:512]
 
-    handler.model = SimpleNamespace(infer=infer)
+    handler = _chattts_handler(handler_type, stream=stream, infer=infer)
+    handler.cancel_scope = CancelScope()
+    handler.turn_latency_store = service.turn_latency_store
     if stream:
         original_push = chattts_module.soxr.ResampleStream.resample_chunk
 

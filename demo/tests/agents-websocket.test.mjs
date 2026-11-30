@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
 import test from "node:test";
 
 import { chromium } from "@playwright/test";
-import {
-  OpenAIRealtimeWebSocket,
-  RealtimeAgent,
-  RealtimeSession,
-  tool,
-} from "@openai/agents/realtime";
+import * as sdk from "@openai/agents/realtime";
+import { exerciseVoiceTurns, makeSession } from "./agents-session.mjs";
 
 import { post, SDK_CONFIG, startTestServer, state, waitFor } from "./helpers.mjs";
 
@@ -71,40 +69,10 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
   const server = await startTestServer();
   t.after(() => server.close());
 
-  let toolExecutions = 0;
-  const lookup = tool({
-    name: "lookup",
-    description: "Look up a value for the compatibility test.",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-      additionalProperties: false,
-    },
-    strict: false,
-    execute: async ({ query }) => {
-      toolExecutions += 1;
-      return `result:${query}`;
-    },
-  });
-  const agent = new RealtimeAgent({
-    name: "compatibility-test",
-    instructions: "Keep replies concise.",
-    voice: "coral",
-    tools: [lookup],
-  });
-  const transport = new OpenAIRealtimeWebSocket({ useInsecureApiKey: true });
-  const session = new RealtimeSession(agent, {
-    transport,
-    model: "s2s-local",
-    config: SDK_CONFIG,
-    tracingDisabled: true,
-  });
-  const rawEvents = [];
-  const errors = [];
+  const transport = new sdk.OpenAIRealtimeWebSocket({ useInsecureApiKey: true });
+  const fixture = makeSession(sdk, transport, SDK_CONFIG);
+  const { session, events: rawEvents, errors, queries } = fixture;
   const audio = [];
-  transport.on("*", (event) => rawEvents.push(event));
-  session.on("error", (event) => errors.push(event));
   session.on("audio", (event) => audio.push(event));
 
   await session.connect({ apiKey: "test-key", url: server.ws });
@@ -122,7 +90,11 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
   session.sendAudio(new ArrayBuffer(4_096));
   await waitFor(async () => (await state(server.http)).inputChunks > 0);
 
-  await post(server.http, "/test/voice");
+  await exerciseVoiceTurns(fixture, {
+    waitFor, post: (path) => post(server.http, path), playbackPosition: () => audio.length,
+  });
+  assert.ok(rawEvents.some((event) => event.type === "response.output_audio.delta"));
+  assert.deepEqual(errors, []);
   const transcribed = await waitFor(() => rawEvents.find(
     (event) => event.type === "conversation.item.input_audio_transcription.completed",
   ));
@@ -137,9 +109,6 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
   await waitFor(() => session.history.some(
     (item) => item.itemId === transcribed.item_id && item.content?.[0]?.transcript === transcribed.transcript,
   ));
-  await waitFor(() => rawEvents.some((event) => event.type === "response.output_audio_transcript.done"));
-  await waitFor(() => rawEvents.some((event) => event.type === "response.output_audio.delta"));
-  await waitFor(() => audio.length > 0);
   const firstDone = await waitFor(() => rawEvents.find(
     (event) => event.type === "response.done" && event.response?.status === "completed",
   ));
@@ -155,42 +124,9 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
   ));
   assert.ok(replyHistory.content[0].transcript);
 
-  const completedBeforeInterrupt = rawEvents.filter((event) => event.type === "response.done").length;
-  const audioBeforeInterrupt = audio.length;
-  await post(server.http, "/test/start-audio");
-  await waitFor(() => audio.length > audioBeforeInterrupt);
-  session.interrupt();
-  await waitFor(() => rawEvents.filter((event) => event.type === "response.done")
-    .slice(completedBeforeInterrupt).some(
-    (event) => event.type === "response.done" && event.response?.status === "cancelled",
-  ));
-  assert.equal(errors.length, 0, JSON.stringify(errors));
-  await post(server.http, "/test/settle-audio");
-  await new Promise((resolve) => setTimeout(resolve, 100));
-
-  const doneBeforeBargeIn = rawEvents.filter((event) => event.type === "response.done").length;
-  const speechStartsBeforeBargeIn = rawEvents.filter(
-    (event) => event.type === "input_audio_buffer.speech_started",
-  ).length;
-  const audioBeforeBargeIn = audio.length;
-  await post(server.http, "/test/start-audio");
-  await waitFor(() => audio.length > audioBeforeBargeIn);
-  await post(server.http, "/test/barge-in");
-  await waitFor(() => rawEvents.filter(
-    (event) => event.type === "input_audio_buffer.speech_started",
-  ).length > speechStartsBeforeBargeIn);
-  await waitFor(() => rawEvents.filter((event) => event.type === "response.done")
-    .slice(doneBeforeBargeIn).some(
-      (event) => event.response?.status === "cancelled"
-        && event.response?.status_details?.reason === "turn_detected",
-  ));
-  assert.equal(errors.length, 0, JSON.stringify(errors));
-  await post(server.http, "/test/settle-audio");
-
-  await new Promise((resolve) => setTimeout(resolve, 100));
   await post(server.http, "/test/tool");
   await waitFor(
-    () => toolExecutions === 1,
+    () => queries.length === 1,
     { timeout: 10_000, interval: 25 },
   ).catch(async (error) => {
     const current = await state(server.http);
@@ -210,6 +146,7 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
     const serverErrors = rawEvents.filter((event) => event.type === "error");
     throw new Error(`${error.message}; state=${JSON.stringify(current)}; errors=${JSON.stringify(serverErrors)}`);
   });
+  assert.deepEqual(queries, ["sdk"]);
   assert.deepEqual(toolState.toolOutputs, ["result:sdk"]);
 });
 
@@ -217,16 +154,9 @@ test("RealtimeSession carries a reply on after a false interruption", async (t) 
   const server = await startTestServer();
   t.after(() => server.close());
 
-  const transport = new OpenAIRealtimeWebSocket({ useInsecureApiKey: true });
-  const session = new RealtimeSession(
-    new RealtimeAgent({ name: "false-interruption-test", instructions: "Keep replies concise." }),
-    { transport, model: "s2s-local", config: SDK_CONFIG, tracingDisabled: true },
-  );
-  const rawEvents = [];
-  const errors = [];
+  const transport = new sdk.OpenAIRealtimeWebSocket({ useInsecureApiKey: true });
+  const { session, events: rawEvents, errors } = makeSession(sdk, transport, SDK_CONFIG);
   const audio = [];
-  transport.on("*", (event) => rawEvents.push(event));
-  session.on("error", (event) => errors.push(event));
   session.on("audio", (event) => audio.push(event));
 
   await session.connect({ apiKey: "test-key", url: server.ws });
@@ -286,6 +216,27 @@ test("RealtimeSession carries a reply on after a false interruption", async (t) 
       && event.response.status === "completed",
   ));
   assert.equal((await state(server.http)).responseRequests, 0);
-  assert.equal(errors.length, 0, JSON.stringify(errors));
+  assert.deepEqual(errors, []);
   assert.deepEqual(rawEvents.filter((event) => event.type === "error"), []);
+});
+
+test("audio asset version propagates to the worklets", async (t) => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const index = new URL("../index.html", import.meta.url);
+  const scripts = await page.evaluate((html) => {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    return Array.from(doc.querySelectorAll('script[type="module"][src]'), (script) => script.getAttribute("src"));
+  }, fs.readFileSync(index, "utf8"));
+  const mains = scripts.map((src) => new URL(src, index)).filter((url) => url.pathname.endsWith("/main.js"));
+  assert.equal(mains.length, 1);
+  const [mainUrl] = mains;
+  const main = new vm.SourceTextModule(fs.readFileSync(mainUrl, "utf8"));
+  const clients = main.dependencySpecifiers.map((s) => new URL(s, mainUrl)).filter((url) => url.pathname.endsWith("/s2s-realtime-client.js"));
+  assert.equal(clients.length, 1);
+  const { AUDIO_WORKLET_VERSION } = await import(clients[0].href);
+  assert.ok(AUDIO_WORKLET_VERSION);
+  assert.equal(mainUrl.searchParams.get("v"), AUDIO_WORKLET_VERSION);
+  assert.equal(clients[0].searchParams.get("v"), AUDIO_WORKLET_VERSION);
 });

@@ -53,7 +53,11 @@ from speech_to_speech.pipeline.transcript_logging import (
     warn_if_log_transcripts_enabled,
 )
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
-from speech_to_speech.speech_languages import SpeechLanguageCapabilities, backend_language_capabilities
+from speech_to_speech.speech_languages import (
+    SpeechLanguageCapabilities,
+    backend_language_capabilities,
+    normalize_language,
+)
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
@@ -596,10 +600,13 @@ def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str
         return set(supported) if supported is not None else None
     if selection.name == "whisper":
         generation_config = getattr(getattr(handler, "model", None), "generation_config", None)
-        # Transformers rejects any language argument for an English-only checkpoint.
-        return set() if getattr(generation_config, "is_multilingual", None) is False else None
+        return {"en"} if getattr(generation_config, "is_multilingual", None) is False else None
     if selection.name == "qwen3-asr":
         return set(modules[type(handler).__module__].SUPPORTED_LANGUAGES)
+    if selection.name == "openai-realtime":
+        configured = selection.config.get("language")
+        if isinstance(configured, str) and configured.strip():
+            return {normalize_language(configured)}
     if selection.name in {
         "parakeet-tdt",
         "parakeet-unified",
@@ -737,16 +744,32 @@ def _build_pipeline_unit(
         automatic = getattr(module_kwargs, f"{kind}_auto_language_supported")
         if declared is not None:
             if capabilities.languages is not None and capabilities.languages != frozenset(declared):
-                raise ValueError(f"--{kind}_supported_languages conflicts with the active backend's declared coverage.")
+                logger.warning(
+                    "--%s_supported_languages overrides %s coverage %s with %s",
+                    kind,
+                    selection.name,
+                    sorted(capabilities.languages),
+                    declared,
+                )
             capabilities = replace(capabilities, languages=frozenset(declared))
         if automatic is not None:
             if capabilities.supports_auto is not None and capabilities.supports_auto != automatic:
-                raise ValueError(f"--{kind}_auto_language_supported conflicts with the active backend's auto support.")
+                logger.warning(
+                    "--%s_auto_language_supported overrides %s auto support %s with %s",
+                    kind,
+                    selection.name,
+                    capabilities.supports_auto,
+                    automatic,
+                )
             capabilities = replace(capabilities, supports_auto=automatic)
         setattr(service, f"{kind}_language_capabilities", capabilities)
         if capabilities.languages is not None:
             allowed = getattr(service, f"{kind}_supported_languages")
             known = set(capabilities.languages)
+            # A covered input hint is compatible even when the adapter cannot force
+            # the language. Nonempty decoder limits (including a fixed upstream hint) still apply.
+            if allowed == set() and not capabilities.supports_language_selection:
+                allowed = known
             setattr(service, f"{kind}_supported_languages", known if allowed is None else allowed & known)
 
     unit = PipelineUnit(
@@ -771,6 +794,7 @@ def build_pipeline(
     stop_event: Event,
     *,
     host: str | None = None,
+    warm_auto_language_detector: bool = True,
 ) -> ThreadManager:
     """Build a pool of pipeline units behind one server."""
     from speech_to_speech.api.openai_realtime.server import RealtimeServer
@@ -797,6 +821,7 @@ def build_pipeline(
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
+        warm_auto_language_detector=warm_auto_language_detector,
     )
 
     handlers: list[Any] = []
@@ -842,7 +867,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         tool_executor=tool_executor,
         tool_response_create=tool_response_create,
     )
-    server_manager = build_pipeline(args, stop_event, host="127.0.0.1")
+    server_manager = build_pipeline(args, stop_event, host="127.0.0.1", warm_auto_language_detector=False)
     if args.tts_backend.name == "phonon":
         from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
 

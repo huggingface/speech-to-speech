@@ -158,12 +158,20 @@ Build a session language selector from `conversation.selectable_languages`: choi
 the adapters can honor and session validation accepts. A `null` value means complete
 coverage is unknown. Some adapters accept hints they ignore; that does not establish
 selection support. Parakeet TDT v3 has multilingual coverage but no selectable
-session languages because its decoder accepts no hint.
+session languages because its decoder accepts no hint. A client can still send a
+covered input language as a preference. Parakeet keeps decoding automatically,
+and a compatible update applies all its other session settings as usual.
 
 Each handler's `supports_auto` describes automatic language selection; `null`
 means unknown. `conversation.session_auto_supported` says whether validation
 accepts `"auto"`. That value can be true for a fixed-language model: `"auto"` uses
 the adapter's configured behavior and does not turn a fixed model into a detector.
+
+In `serve` mode, if any pipeline accepts a session selection of `"auto"`, the
+server warms the shared assistant-language detector before accepting
+connections; `local` loopback mode skips this startup warmup. With
+`--detect_llm_output_language` off, only responses created with an explicit
+Auto selection classify assistant text for TTS.
 
 After pipeline construction, handlers expose native metadata as an immutable
 `SpeechLanguageCapabilities` value through `language_capabilities`; custom handlers
@@ -180,10 +188,11 @@ speech-to-speech serve --stt openai --tts openai \
   --stt_auto_language_supported true --tts_auto_language_supported false
 ```
 
-These declarations fill missing metadata and constrain named session choices;
-they cannot add a language control that the adapter lacks. A declaration that
-conflicts with known backend metadata raises a startup error. Omit a flag to
-retain discovered metadata or report unknown. Check the deployed model's
+The flags override discovered coverage and automatic-selection metadata. The
+server logs a warning when an explicit value differs. Decoder restrictions and
+fixed upstream hints still apply. For local or repackaged Parakeet checkpoints,
+discovery reads the language metadata in a local or cached Hub model card.
+Use the flags when checkpoint metadata is unavailable. Check the deployed model's
 configuration rather than inferring support from its served name.
 
 ### Terminal status details

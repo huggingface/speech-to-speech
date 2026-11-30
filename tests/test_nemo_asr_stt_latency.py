@@ -13,7 +13,8 @@ def _quiet_console(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(nemo_asr_handler.console, "print", lambda *args, **kwargs: None)
 
 
-def test_final_transcription_records_stt_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode,event_type", [("final", Transcription), ("progressive", PartialTranscription)])
+def test_stt_latency_only_records_final_transcription(monkeypatch, mode, event_type) -> None:
     clock = [100.0]
     monkeypatch.setattr(nemo_asr_handler, "perf_counter", lambda: clock[0])
 
@@ -29,34 +30,11 @@ def test_final_transcription_records_stt_duration(monkeypatch: pytest.MonkeyPatc
 
     handler._transcribe = timed_transcribe  # type: ignore[method-assign]
 
-    events = list(handler.process(_vad_audio("final")))
+    events = list(handler.process(_vad_audio(mode)))
 
     assert len(events) == 1
-    assert isinstance(events[0], Transcription)
-    assert tracker.stt_s == pytest.approx(0.18)
-
-
-def test_progressive_transcription_does_not_record_stt(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [50.0]
-    monkeypatch.setattr(nemo_asr_handler, "perf_counter", lambda: clock[0])
-
-    handler = _handler(result="hello")
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_for_turn("turn_1", 2)
-
-    original_transcribe = handler._transcribe
-
-    def timed_transcribe(audio):
-        clock[0] = 50.25
-        return original_transcribe(audio)
-
-    handler._transcribe = timed_transcribe  # type: ignore[method-assign]
-
-    events = list(handler.process(_vad_audio("progressive")))
-
-    assert len(events) == 1
-    assert isinstance(events[0], PartialTranscription)
-    assert tracker.stt_s is None
+    assert isinstance(events[0], event_type)
+    assert tracker.stt_s == (pytest.approx(0.18) if mode == "final" else None)
 
 
 def test_farsi_final_path_records_stt_duration(monkeypatch: pytest.MonkeyPatch) -> None:

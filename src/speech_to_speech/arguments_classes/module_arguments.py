@@ -15,11 +15,11 @@ _PROXY_LLM_BACKENDS = ", ".join(name for name, spec in LLM_BACKENDS.items() if s
 class ModuleArguments(Wav2Vec2STVHandlerArguments):
     stt_supported_languages: Optional[list[str]] = field(
         default=None,
-        metadata={"help": "Declare the active STT model's language coverage when the backend cannot advertise it."},
+        metadata={"help": "Declare the active STT model's language coverage, overriding inferred metadata."},
     )
     tts_supported_languages: Optional[list[str]] = field(
         default=None,
-        metadata={"help": "Declare the active TTS model's language coverage when the backend cannot advertise it."},
+        metadata={"help": "Declare the active TTS model's language coverage, overriding inferred metadata."},
     )
     stt_auto_language_supported: Optional[bool] = field(
         default=None,

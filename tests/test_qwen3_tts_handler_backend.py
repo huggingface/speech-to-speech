@@ -1,5 +1,6 @@
 import logging
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
@@ -22,20 +23,26 @@ def _audible_stream_chunk():
     return np.full(512, 0.1, dtype=np.float32)
 
 
-def test_setup_uses_mlx_backend_on_darwin_and_maps_qwen_repo_ids(monkeypatch):
+def _capture_loader(monkeypatch, platform):
     recorded = {}
 
-    def _setup_mlx(self, model_name):
+    def mlx(self, model_name):
+        assert platform == "darwin"
         recorded["model_name"] = model_name
 
-    def _setup_faster(self, *args, **kwargs):
-        raise AssertionError("Darwin setup should not use the faster-qwen3-tts backend")
+    def faster(self, model_name, dtype, attn_implementation, backend):
+        assert platform == "linux"
+        recorded.update(model_name=model_name, dtype=dtype, attn_implementation=attn_implementation, backend=backend)
 
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", _setup_faster)
+    monkeypatch.setattr(qwen3_tts_module, "platform", platform)
+    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", mlx)
+    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", faster)
     monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
+    return recorded
 
+
+def test_setup_uses_mlx_backend_on_darwin_and_maps_qwen_repo_ids(monkeypatch):
+    recorded = _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(
         Event(),
@@ -52,15 +59,7 @@ def test_setup_uses_mlx_backend_on_darwin_and_maps_qwen_repo_ids(monkeypatch):
 
 @pytest.mark.parametrize("quantization", ["4bit", "6bit", "8bit"])
 def test_setup_supports_quantized_mlx_mapping_on_darwin(monkeypatch, quantization):
-    recorded = {}
-
-    def _setup_mlx(self, model_name):
-        recorded["model_name"] = model_name
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    recorded = _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(
         Event(),
@@ -74,15 +73,7 @@ def test_setup_supports_quantized_mlx_mapping_on_darwin(monkeypatch, quantizatio
 
 
 def test_setup_preserves_explicit_mlx_model_suffix_when_quantization_unset(monkeypatch):
-    recorded = {}
-
-    def _setup_mlx(self, model_name):
-        recorded["model_name"] = model_name
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    recorded = _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(
         Event(),
@@ -95,22 +86,7 @@ def test_setup_preserves_explicit_mlx_model_suffix_when_quantization_unset(monke
 
 
 def test_setup_preserves_faster_backend_off_darwin(monkeypatch):
-    recorded = {}
-
-    def _setup_mlx(self, *args, **kwargs):
-        raise AssertionError("Non-Darwin setup should not use the mlx backend")
-
-    def _setup_faster(self, model_name, dtype, attn_implementation, backend):
-        recorded["model_name"] = model_name
-        recorded["dtype"] = dtype
-        recorded["attn_implementation"] = attn_implementation
-        recorded["backend"] = backend
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "linux")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", _setup_faster)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    recorded = _capture_loader(monkeypatch, "linux")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(
         Event(),
@@ -132,19 +108,7 @@ def test_setup_preserves_faster_backend_off_darwin(monkeypatch):
 
 
 def test_setup_passes_torch_backend_override_off_darwin(monkeypatch):
-    recorded = {}
-
-    def _setup_mlx(self, *args, **kwargs):
-        raise AssertionError("Non-Darwin setup should not use the mlx backend")
-
-    def _setup_faster(self, model_name, dtype, attn_implementation, backend):
-        recorded["backend"] = backend
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "linux")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", _setup_faster)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    recorded = _capture_loader(monkeypatch, "linux")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(Event(), backend="torch")
 
@@ -234,22 +198,7 @@ def test_setup_rejects_cached_ggml_references_with_torch_backend(monkeypatch):
 
 
 def test_setup_defaults_to_custom_voice_profile_off_darwin(monkeypatch):
-    recorded = {}
-
-    def _setup_mlx(self, *args, **kwargs):
-        raise AssertionError("Non-Darwin setup should not use the mlx backend")
-
-    def _setup_faster(self, model_name, dtype, attn_implementation, backend):
-        recorded["model_name"] = model_name
-        recorded["dtype"] = dtype
-        recorded["attn_implementation"] = attn_implementation
-        recorded["backend"] = backend
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "linux")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", _setup_faster)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    recorded = _capture_loader(monkeypatch, "linux")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(Event())
 
@@ -277,17 +226,7 @@ def test_setup_defaults_to_custom_voice_profile_off_darwin(monkeypatch):
     ],
 )
 def test_setup_normalizes_qwen3_language_aliases(monkeypatch, language, expected):
-    def _setup_mlx(self, *args, **kwargs):
-        raise AssertionError("Non-Darwin setup should not use the mlx backend")
-
-    def _setup_faster(self, model_name, dtype, attn_implementation, backend):
-        return None
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "linux")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_faster", _setup_faster)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    _capture_loader(monkeypatch, "linux")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(Event(), language=language)
 
@@ -295,13 +234,7 @@ def test_setup_normalizes_qwen3_language_aliases(monkeypatch, language, expected
 
 
 def test_setup_preserves_explicit_chunk_size_on_darwin(monkeypatch):
-    def _setup_mlx(self, model_name):
-        return None
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(
         Event(),
@@ -314,13 +247,7 @@ def test_setup_preserves_explicit_chunk_size_on_darwin(monkeypatch):
 
 
 def test_setup_logs_when_non_streaming_mode_set_on_darwin(monkeypatch, caplog):
-    def _setup_mlx(self, model_name):
-        return None
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
 
     with caplog.at_level("DEBUG"):
@@ -334,13 +261,7 @@ def test_setup_logs_when_non_streaming_mode_set_on_darwin(monkeypatch, caplog):
 
 
 def test_setup_rejects_invalid_mlx_quantization(monkeypatch):
-    def _setup_mlx(self, model_name):
-        return None
-
-    monkeypatch.setattr(qwen3_tts_module, "platform", "darwin")
-    monkeypatch.setattr(Qwen3TTSHandler, "_setup_mlx", _setup_mlx)
-    monkeypatch.setattr(Qwen3TTSHandler, "warmup", lambda self: None)
-
+    _capture_loader(monkeypatch, "darwin")
     handler = object.__new__(Qwen3TTSHandler)
 
     with pytest.raises(ValueError, match="Unsupported qwen3_tts_mlx_quantization"):
@@ -586,55 +507,36 @@ def test_stale_keyed_terminal_becomes_cleanup_after_lm_tts_handoff():
     assert queued.cleanup_only is True
 
 
-def test_process_waits_for_pending_reopen_and_drops_stale_tts_input():
+@pytest.mark.parametrize(
+    "pending,item",
+    [
+        pytest.param(True, TTSInput(text="stale", turn_id="turn_1", turn_revision=0), id="pending-text"),
+        pytest.param(True, EndOfResponse(turn_id="turn_1", turn_revision=0), id="pending-terminal"),
+        pytest.param(False, EndOfResponse(turn_id="turn_1", turn_revision=0), id="grace-terminal"),
+    ],
+)
+def test_reopen_blocks_then_discards_the_superseded_item(pending, item):
     tracker = SpeculativeTurnTracker()
     tracker.start_turn()
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    if pending:
+        candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
+    else:
+        tracker.start_reopen_grace("turn_1", 0, grace_s=0.5)
     handler = object.__new__(Qwen3TTSHandler)
     handler.speculative_turns = tracker
     done = Event()
     outputs = []
 
     def run_process():
-        outputs.extend(
-            handler.process(
-                TTSInput(
-                    text="stale",
-                    turn_id="turn_1",
-                    turn_revision=0,
-                )
-            )
-        )
+        outputs.extend(handler.process(item))
         done.set()
 
     thread = Thread(target=run_process)
     thread.start()
 
     assert not done.wait(0.05)
-    assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
-    assert done.wait(1.0)
-    thread.join(timeout=1.0)
-
-    assert outputs == []
-
-
-def test_process_waits_for_pending_reopen_and_drops_stale_end_of_response():
-    tracker = SpeculativeTurnTracker()
-    tracker.start_turn()
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.speculative_turns = tracker
-    done = Event()
-    outputs = []
-
-    def run_process():
-        outputs.extend(handler.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
-        done.set()
-
-    thread = Thread(target=run_process)
-    thread.start()
-
-    assert not done.wait(0.05)
+    if not pending:
+        candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
     assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
     assert done.wait(1.0)
     thread.join(timeout=1.0)
@@ -698,31 +600,6 @@ def test_process_waits_for_reopen_grace_and_drops_stale_tts_input(monkeypatch):
 
     assert outputs == [] and printed == []
     assert not tracker.is_committed("turn_1", 0)
-
-
-def test_process_waits_for_reopen_grace_and_drops_stale_end_of_response():
-    tracker = SpeculativeTurnTracker()
-    tracker.start_turn()
-    tracker.start_reopen_grace("turn_1", 0, grace_s=0.5)
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.speculative_turns = tracker
-    done = Event()
-    outputs = []
-
-    def run_process():
-        outputs.extend(handler.process(EndOfResponse(turn_id="turn_1", turn_revision=0)))
-        done.set()
-
-    thread = Thread(target=run_process)
-    thread.start()
-
-    assert not done.wait(0.05)
-    candidate_revision = tracker.begin_reopen_candidate("turn_1", 0)
-    assert tracker.confirm_reopen_candidate("turn_1", 0, candidate_revision)
-    assert done.wait(1.0)
-    thread.join(timeout=1.0)
-
-    assert outputs == []
 
 
 def test_process_commits_turn_before_yielding_first_audio(monkeypatch, caplog):
@@ -794,49 +671,20 @@ def test_process_does_not_set_should_listen_when_generation_fails(monkeypatch):
     assert handler.should_listen.is_set() is False
 
 
-def test_process_voice_clone_passes_non_streaming_mode_to_faster_backend(monkeypatch):
+def _capturing_faster_backend(monkeypatch, *, model_type, generate_method):
     captured = {}
+
+    def generate(**kwargs):
+        captured.update(kwargs)
+        yield _audible_stream_chunk(), 16000, {}
+
     handler = object.__new__(Qwen3TTSHandler)
     handler.should_listen = Event()
     handler.cancel_scope = None
-    handler.ref_audio = "TTS/ref_audio.wav"
+    handler.ref_audio = "TTS/ref_audio.wav" if model_type == "base" else None
     handler.ref_text = "Reference text."
-    handler.speaker = None
-    handler.instruct = None
-    handler.language = "English"
-    handler.xvec_only = False
-    handler.parity_mode = False
-    handler.non_streaming_mode = False
-    handler.streaming_chunk_size = 8
-    handler.max_new_tokens = 360
-    handler.blocksize = 512
-    handler.backend = "faster_qwen3_tts"
-    handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="base")),
-        generate_voice_clone_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
-    )
-
-    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-
-    outputs = list(handler.process(TTSInput(text="Hello there.")))
-
-    assert len(outputs) == 1
-    assert captured["non_streaming_mode"] is False
-
-
-def test_process_voice_clone_passes_none_non_streaming_mode_when_unset(monkeypatch):
-    captured = {}
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.should_listen = Event()
-    handler.cancel_scope = None
-    handler.ref_audio = "TTS/ref_audio.wav"
-    handler.ref_text = "Reference text."
-    handler.speaker = None
-    handler.instruct = None
+    handler.speaker = "Vivian" if model_type == "custom_voice" else None
+    handler.instruct = {"base": None, "custom_voice": "calm", "voice_design": "bright radio voice"}[model_type]
     handler.language = "English"
     handler.xvec_only = False
     handler.parity_mode = False
@@ -846,129 +694,41 @@ def test_process_voice_clone_passes_none_non_streaming_mode_when_unset(monkeypat
     handler.blocksize = 512
     handler.backend = "faster_qwen3_tts"
     handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="base")),
-        generate_voice_clone_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
-    )
-
+    handler.model = SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(tts_model_type=model_type)))
+    setattr(handler.model, generate_method, generate)
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
+    return handler, captured
 
-    outputs = list(handler.process(TTSInput(text="Hello there.")))
 
-    assert len(outputs) == 1
-    assert captured["non_streaming_mode"] is None
+@pytest.mark.parametrize(
+    "model_type,generate_method",
+    [
+        ("base", "generate_voice_clone_streaming"),
+        ("custom_voice", "generate_custom_voice_streaming"),
+        ("voice_design", "generate_voice_design_streaming"),
+    ],
+)
+@pytest.mark.parametrize("override", [None, False, True])
+def test_faster_backend_receives_non_streaming_mode(monkeypatch, model_type, generate_method, override):
+    handler, captured = _capturing_faster_backend(monkeypatch, model_type=model_type, generate_method=generate_method)
+    handler.non_streaming_mode = override
+    assert len(list(handler.process(TTSInput(text="Hello there.")))) == 1
+    assert captured["non_streaming_mode"] is override
 
 
 def test_process_voice_clone_uses_precomputed_ggml_references_without_audio(monkeypatch):
-    captured = {}
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.should_listen = Event()
-    handler.cancel_scope = None
+    handler, captured = _capturing_faster_backend(
+        monkeypatch, model_type="base", generate_method="generate_voice_clone_streaming"
+    )
     handler.ref_audio = None
     handler.ref_spk = Path("voice.spk")
     handler.ref_rvq = Path("voice.rvq")
-    handler.ref_text = "Reference text."
-    handler.speaker = None
-    handler.instruct = None
-    handler.language = "English"
-    handler.xvec_only = False
-    handler.parity_mode = False
     handler.non_streaming_mode = True
-    handler.streaming_chunk_size = 8
-    handler.max_new_tokens = 360
-    handler.blocksize = 512
-    handler.backend = "faster_qwen3_tts"
     handler.faster_backend = "ggml"
-    handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="base")),
-        generate_voice_clone_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
-    )
-
-    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-
-    outputs = list(handler.process(TTSInput(text="Hello there.")))
-
-    assert len(outputs) == 1
+    assert len(list(handler.process(TTSInput(text="Hello there.")))) == 1
     assert captured["ref_audio"] is None
     assert captured["ref_spk"] == Path("voice.spk")
     assert captured["ref_rvq"] == Path("voice.rvq")
-
-
-@pytest.mark.parametrize("override", [None, False, True])
-def test_process_custom_voice_passes_non_streaming_mode_to_faster_backend(monkeypatch, override):
-    captured = {}
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.should_listen = Event()
-    handler.cancel_scope = None
-    handler.ref_audio = None
-    handler.ref_text = "Reference text."
-    handler.speaker = "Vivian"
-    handler.instruct = "calm"
-    handler.language = "English"
-    handler.xvec_only = False
-    handler.parity_mode = False
-    handler.non_streaming_mode = override
-    handler.streaming_chunk_size = 8
-    handler.max_new_tokens = 360
-    handler.blocksize = 512
-    handler.backend = "faster_qwen3_tts"
-    handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="custom_voice")),
-        generate_custom_voice_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
-    )
-
-    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-
-    outputs = list(handler.process(TTSInput(text="Hello there.")))
-
-    assert len(outputs) == 1
-    assert captured["non_streaming_mode"] is override
-
-
-@pytest.mark.parametrize("override", [None, False, True])
-def test_process_voice_design_passes_non_streaming_mode_to_faster_backend(monkeypatch, override):
-    captured = {}
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.should_listen = Event()
-    handler.cancel_scope = None
-    handler.ref_audio = None
-    handler.ref_text = "Reference text."
-    handler.speaker = None
-    handler.instruct = "bright radio voice"
-    handler.language = "English"
-    handler.xvec_only = False
-    handler.parity_mode = False
-    handler.non_streaming_mode = override
-    handler.streaming_chunk_size = 8
-    handler.max_new_tokens = 360
-    handler.blocksize = 512
-    handler.backend = "faster_qwen3_tts"
-    handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="voice_design")),
-        generate_voice_design_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
-    )
-
-    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-
-    outputs = list(handler.process(TTSInput(text="Hello there.")))
-
-    assert len(outputs) == 1
-    assert captured["non_streaming_mode"] is override
 
 
 def test_estimate_max_new_tokens_scales_with_utterance_length():
@@ -1024,32 +784,10 @@ def test_estimate_max_new_tokens_can_exceed_default_ceiling_when_raised():
 
 
 def test_process_voice_clone_scales_max_new_tokens_for_faster_backend(monkeypatch):
-    captured = {}
-    handler = object.__new__(Qwen3TTSHandler)
-    handler.should_listen = Event()
-    handler.cancel_scope = None
-    handler.ref_audio = "TTS/ref_audio.wav"
-    handler.ref_text = "Reference text."
-    handler.speaker = None
-    handler.instruct = None
-    handler.language = "English"
-    handler.xvec_only = False
-    handler.parity_mode = False
-    handler.non_streaming_mode = None
-    handler.streaming_chunk_size = 8
-    handler.max_new_tokens = 1536
-    handler.blocksize = 512
-    handler.backend = "faster_qwen3_tts"
-    handler.queue_in = Queue()
-    handler.model = SimpleNamespace(
-        model=SimpleNamespace(model=SimpleNamespace(tts_model_type="base")),
-        generate_voice_clone_streaming=lambda **kwargs: (
-            captured.update(kwargs),
-            iter([(_audible_stream_chunk(), 16000, {})]),
-        )[1],
+    handler, captured = _capturing_faster_backend(
+        monkeypatch, model_type="base", generate_method="generate_voice_clone_streaming"
     )
-
-    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
+    handler.max_new_tokens = 1536
 
     long_text = " ".join(["This is a deliberately long sentence for the faster Qwen3 TTS backend."] * 12)
     outputs = list(handler.process(TTSInput(text=long_text)))
@@ -1061,17 +799,6 @@ def test_process_voice_clone_scales_max_new_tokens_for_faster_backend(monkeypatc
 
 def test_process_voice_clone_scales_max_tokens_for_mlx_backend(monkeypatch):
     captured = {}
-
-    class _FakeMLXLockContext:
-        def __init__(self, handler_name, timeout):
-            self.handler_name = handler_name
-            self.timeout = timeout
-
-        def __enter__(self):
-            return True
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
 
     handler = object.__new__(Qwen3TTSHandler)
     handler.should_listen = Event()
@@ -1100,7 +827,7 @@ def test_process_voice_clone_scales_max_tokens_for_mlx_backend(monkeypatch):
     handler._prepare_mlx_ref_audio = lambda ref_audio: ref_audio
 
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-    monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", _FakeMLXLockContext)
+    monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", lambda **kwargs: nullcontext(True))
 
     long_text = " ".join(["This is a deliberately long sentence for the MLX Qwen3 TTS backend."] * 12)
     outputs = list(handler.process(TTSInput(text=long_text)))
@@ -1132,16 +859,6 @@ def test_process_custom_voice_uses_assistant_language_only_when_enabled(
 ):
     captured = {}
 
-    class _FakeMLXLockContext:
-        def __init__(self, handler_name, timeout):
-            pass
-
-        def __enter__(self):
-            return True
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
     handler = object.__new__(Qwen3TTSHandler)
     handler.cancel_scope = None
     handler.speculative_turns = None
@@ -1167,7 +884,7 @@ def test_process_custom_voice_uses_assistant_language_only_when_enabled(
     handler._apply_session_voice_override = lambda *args: None
 
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
-    monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", _FakeMLXLockContext)
+    monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", lambda **kwargs: nullcontext(True))
 
     config = (
         RuntimeConfig(

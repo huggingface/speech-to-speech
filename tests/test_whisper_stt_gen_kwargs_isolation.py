@@ -48,53 +48,61 @@ def _make_handler(**setup_kwargs: Any) -> WhisperSTTHandler:
     return handler
 
 
-def test_setup_does_not_mutate_the_shared_default(stub_transformers: None) -> None:
-    default_gen_kwargs = WhisperSTTHandler.setup.__defaults__[-1]
-    assert default_gen_kwargs == {}, "precondition: the default starts empty"
-
-    _make_handler(language="fr")
-
-    assert default_gen_kwargs == {}
-
-
-@pytest.mark.parametrize("language", [None, "auto", "AUTO", " Auto "])
-def test_language_does_not_leak_into_a_later_handler(stub_transformers: None, language: str | None) -> None:
-    _make_handler(language="fr")
-
-    without_language = _make_handler(language=language)
-
-    assert "language" not in without_language.gen_kwargs
-    assert without_language.last_language is None
-
-
-def test_handlers_do_not_share_one_gen_kwargs_dict(stub_transformers: None) -> None:
+@pytest.mark.parametrize("language", [None, "auto", "AUTO", " Auto ", "ja"])
+def test_default_generation_options_are_isolated_between_handlers(stub_transformers, language):
+    defaults = WhisperSTTHandler.setup.__defaults__[-1]
+    assert defaults == {}
     first = _make_handler(language="fr")
-    second = _make_handler(language="ja")
-
+    second = _make_handler(language=language)
     assert first.gen_kwargs is not second.gen_kwargs
-    assert first.gen_kwargs["language"] == "fr"
-    assert second.gen_kwargs["language"] == "ja"
+    assert defaults == {}
+    assert first.gen_kwargs == {"language": "fr"}
+    if language == "ja":
+        assert second.gen_kwargs == {"language": "ja"}
+    else:
+        assert second.gen_kwargs == {}
+        assert second.last_language is None
+        if language is not None:
+            assert second.start_language == "auto"
 
 
-def test_caller_supplied_gen_kwargs_is_left_alone(stub_transformers: None) -> None:
-    caller_dict: dict[str, Any] = {"max_new_tokens": 128}
-
-    handler = _make_handler(language="fr", gen_kwargs=caller_dict)
-
-    assert caller_dict == {"max_new_tokens": 128}
-    assert handler.gen_kwargs == {"max_new_tokens": 128, "language": "fr"}
-
-
-def test_explicit_gen_kwargs_still_carries_the_language(stub_transformers: None) -> None:
-    handler = _make_handler(language="es", gen_kwargs={"num_beams": 1})
-
-    assert handler.gen_kwargs == {"num_beams": 1, "language": "es"}
+@pytest.mark.parametrize("language,options", [("fr", {"max_new_tokens": 128}), ("es", {"num_beams": 1})])
+def test_explicit_generation_options_are_copied_before_adding_language(stub_transformers, language, options):
+    original = options.copy()
+    handler = _make_handler(language=language, gen_kwargs=options)
+    assert options == original
+    assert handler.gen_kwargs == {**original, "language": language}
 
 
-@pytest.mark.parametrize("language", ["auto", "AUTO", " Auto "])
-def test_auto_language_is_not_written_into_gen_kwargs(stub_transformers: None, language: str) -> None:
-    handler = _make_handler(language=language)
+def test_english_only_whisper_warms_up_and_transcribes_a_matching_session_hint(stub_transformers, monkeypatch, caplog):
+    from types import SimpleNamespace
 
-    assert handler.gen_kwargs == {}
-    assert handler.start_language == "auto"
-    assert handler.last_language is None
+    import numpy as np
+    from openai.types.realtime import RealtimeSessionCreateRequest
+
+    from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+    from speech_to_speech.pipeline.messages import VADAudio
+
+    monkeypatch.setattr(_FakeModel, "generation_config", SimpleNamespace(is_multilingual=False), raising=False)
+    calls = []
+
+    def generate(self, features, **kwargs):
+        assert "language" not in kwargs and "task" not in kwargs
+        calls.append(kwargs)
+        return torch.zeros((1, 4), dtype=torch.long)
+
+    monkeypatch.setattr(_FakeModel, "generate", generate)
+    handler = _make_handler(language="en", gen_kwargs={"task": "transcribe", "max_new_tokens": 10})
+    handler.prepare_model_inputs = lambda audio: audio
+    handler.processor = SimpleNamespace(batch_decode=lambda *args, **kwargs: ["Hello"])
+    config = RuntimeConfig(
+        session=RealtimeSessionCreateRequest(
+            type="realtime",
+            audio={"input": {"transcription": {"language": "en"}}},
+        )
+    )
+    audio = VADAudio(audio=np.zeros(16000), turn_id="t", turn_revision=0, runtime_config=config)
+    (result,) = handler.process(audio)
+    assert (result.text, result.language_code) == ("Hello", "en")
+    assert "unsupported language" not in caplog.text
+    assert calls == [{"max_new_tokens": 10}] * 3  # Two warmup steps and the client request.
