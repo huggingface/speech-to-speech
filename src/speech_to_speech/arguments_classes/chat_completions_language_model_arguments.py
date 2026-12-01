@@ -1,6 +1,7 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
+from speech_to_speech.arguments_classes._fields import option
 from speech_to_speech.arguments_classes.responses_api_language_model_arguments import (
     ResponsesApiLanguageModelHandlerArguments,
 )
@@ -18,12 +19,10 @@ class ChatCompletionsLanguageModelHandlerArguments(ResponsesApiLanguageModelHand
     behavior remains unchanged.
     """
 
-    responses_api_reasoning_effort: Optional[str] = field(
-        default=None,
-        metadata={
-            "help": "Provider-specific reasoning level sent as extra_body={'reasoning_effort': <value>} on the "
-            "Chat Completions request. Use to disable reasoning on providers where "
-            "chat_template_kwargs.enable_thinking is ignored (e.g. 'none' / 'low'). When unset, falls back to "
-            "the disable_thinking behaviour (chat_template_kwargs.enable_thinking=false). Default is None."
-        },
+    responses_api_reasoning_effort: Optional[str] = option(
+        None,
+        "Provider-specific reasoning level sent as extra_body={'reasoning_effort': <value>} on the "
+        "Chat Completions request. Use to disable reasoning on providers where "
+        "chat_template_kwargs.enable_thinking is ignored (e.g. 'none' / 'low'). When unset, falls back to "
+        "the disable_thinking behaviour (chat_template_kwargs.enable_thinking=false). Default is None.",
     )

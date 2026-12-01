@@ -235,11 +235,7 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
                                         len(progressive_text),
                                     )
                                 if progressive_text:
-                                    yield PartialTranscription(
-                                        text=progressive_text,
-                                        turn_id=vad_audio.turn_id,
-                                        turn_revision=vad_audio.turn_revision,
-                                    )
+                                    yield PartialTranscription.from_audio(vad_audio, progressive_text)
                                     return
                             except Exception as e:
                                 logger.debug(f"Progressive transcription failed: {e}")
@@ -331,13 +327,7 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
                 self.processing_final = False
                 self._reset_live_transcription_state(clear_turn=True)
 
-        yield Transcription(
-            text=pred_text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, pred_text, language_code)
 
     @property
     def timing_log_level(self) -> int:

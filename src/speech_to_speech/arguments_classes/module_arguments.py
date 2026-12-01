@@ -2,6 +2,7 @@ import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
+from speech_to_speech.arguments_classes._fields import option
 from speech_to_speech.arguments_classes.w2v_stv_arguments import Wav2Vec2STVHandlerArguments
 from speech_to_speech.backend_registry import LLM_BACKENDS, STT_BACKENDS, TTS_BACKENDS
 
@@ -13,68 +14,48 @@ _PROXY_LLM_BACKENDS = ", ".join(name for name, spec in LLM_BACKENDS.items() if s
 
 @dataclass
 class ModuleArguments(Wav2Vec2STVHandlerArguments):
-    stt_supported_languages: Optional[list[str]] = field(
-        default=None,
-        metadata={"help": "Declare the active STT model's language coverage, overriding inferred metadata."},
+    stt_supported_languages: Optional[list[str]] = option(
+        None, "Declare the active STT model's language coverage, overriding inferred metadata."
     )
-    tts_supported_languages: Optional[list[str]] = field(
-        default=None,
-        metadata={"help": "Declare the active TTS model's language coverage, overriding inferred metadata."},
+    tts_supported_languages: Optional[list[str]] = option(
+        None, "Declare the active TTS model's language coverage, overriding inferred metadata."
     )
-    stt_auto_language_supported: Optional[bool] = field(
-        default=None,
-        metadata={"help": "Declare whether the active STT model can select its language automatically."},
+    stt_auto_language_supported: Optional[bool] = option(
+        None, "Declare whether the active STT model can select its language automatically."
     )
-    tts_auto_language_supported: Optional[bool] = field(
-        default=None,
-        metadata={"help": "Declare whether the active TTS model can select its language automatically."},
+    tts_auto_language_supported: Optional[bool] = option(
+        None, "Declare whether the active TTS model can select its language automatically."
     )
-    diarization: bool = field(
-        default=False,
-        metadata={"help": "Enable speaker-aware conversation with Nemotron 3 Diarization."},
+    diarization: bool = option(False, "Enable speaker-aware conversation with Nemotron 3 Diarization.")
+    diarization_model_name: Optional[str] = option(
+        None,
+        "Optional Transformers streaming diarization checkpoint. Adds session-local speaker metadata to LLM input.",
     )
-    diarization_model_name: Optional[str] = field(
-        default=None,
-        metadata={
-            "help": "Optional Transformers streaming diarization checkpoint. Adds session-local speaker metadata to LLM input."
-        },
-    )
-    diarization_revision: Optional[str] = field(default=None, metadata={"help": "Diarization checkpoint revision."})
-    diarization_device: str = field(
-        default="auto",
-        metadata={
-            "help": "Diarization device: auto, cuda, npu, mps, or cpu. Auto selects CUDA, then NPU, then MPS, "
-            "then CPU. The global --device overrides this setting. CUDA, NPU, or MPS is recommended "
-            "for live sessions."
-        },
+    diarization_revision: Optional[str] = option(None, "Diarization checkpoint revision.")
+    diarization_device: str = option(
+        "auto",
+        "Diarization device: auto, cuda, npu, mps, or cpu. Auto selects CUDA, then NPU, then MPS, "
+        "then CPU. The global --device overrides this setting. CUDA, NPU, or MPS is recommended "
+        "for live sessions.",
     )
     diarization_dtype: str = field(default="float32", metadata={"choices": ("float32", "float16", "bfloat16")})
     diarization_streaming_mode: str = field(
         default="low_latency",
         metadata={"choices": ("low_latency", "very_low_latency", "ultra_low_latency")},
     )
-    diarization_threshold: float = field(
-        default=0.5, metadata={"help": "Speaker activity probability cutoff, between 0 and 1."}
+    diarization_threshold: float = option(0.5, "Speaker activity probability cutoff, between 0 and 1.")
+    detect_llm_output_language: bool = option(
+        False,
+        "Detect the language of each assistant text chunk before TTS and pass that code to the TTS "
+        "backend. Sends no code for an initial chunk that is too short or ambiguous to classify. "
+        "The detector is warmed at startup. Off by default.",
     )
-    detect_llm_output_language: bool = field(
-        default=False,
-        metadata={
-            "help": "Detect the language of each assistant text chunk before TTS and pass that code to the TTS "
-            "backend. Sends no code for an initial chunk that is too short or ambiguous to classify. "
-            "The detector is warmed at startup. Off by default."
-        },
-    )
-    device: Optional[str] = field(
-        default=None,
-        metadata={"help": "If specified, overrides the device for all handlers."},
-    )
-    mac_optimal_settings: bool = field(
-        default=False,
-        metadata={
-            "help": "If specified, provides macOS defaults: Parakeet TDT for STT, MLX LM for the language "
-            "model, Qwen3-TTS for TTS, and MPS for supported component devices. Explicit component, model, "
-            "global-device, and component-device flags override these defaults. It does not select a command.",
-        },
+    device: Optional[str] = option(None, "If specified, overrides the device for all handlers.")
+    mac_optimal_settings: bool = option(
+        False,
+        "If specified, provides macOS defaults: Parakeet TDT for STT, MLX LM for the language "
+        "model, Qwen3-TTS for TTS, and MPS for supported component devices. Explicit component, model, "
+        "global-device, and component-device flags override these defaults. It does not select a command.",
     )
     stt: Optional[str] = field(
         default="parakeet-tdt",
@@ -100,80 +81,57 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
             "help": "The TTS backend to use. Default is 'qwen3'.",
         },
     )
-    log_level: str = field(
-        default="info",
-        metadata={"help": "Provide logging level. Example --log_level debug, default=info."},
+    log_level: str = option("info", "Provide logging level. Example --log_level debug, default=info.")
+    log_transcripts: bool = option(
+        False,
+        "Write full user and assistant transcript text to the application log, for "
+        "debugging STT, LLM, TTS and Realtime flows. Off by default: logs are often "
+        "retained by service managers, containers and hosted log aggregators, so "
+        "conversation content would outlive the conversation there. Default is False.",
     )
-    log_transcripts: bool = field(
-        default=False,
-        metadata={
-            "help": (
-                "Write full user and assistant transcript text to the application log, for "
-                "debugging STT, LLM, TTS and Realtime flows. Off by default: logs are often "
-                "retained by service managers, containers and hosted log aggregators, so "
-                "conversation content would outlive the conversation there. Default is False."
-            )
-        },
+    torch_num_threads: Optional[int] = option(
+        None,
+        "Set PyTorch's CPU intra-op thread count (torch.set_num_threads) for the whole process. "
+        "Unset by default, which keeps the current behaviour: Silero VAD sets PyTorch to one thread "
+        "when it loads. The value is shared by Silero and every other PyTorch CPU model, such as a "
+        "CPU STT, so more threads can speed up CPU STT while slowing Silero; tune it for the whole "
+        "pipeline. It does not configure ONNX Runtime, MLX or other non-PyTorch backends. Must be a "
+        "positive integer.",
     )
-    torch_num_threads: Optional[int] = field(
-        default=None,
-        metadata={
-            "help": "Set PyTorch's CPU intra-op thread count (torch.set_num_threads) for the whole process. "
-            "Unset by default, which keeps the current behaviour: Silero VAD sets PyTorch to one thread "
-            "when it loads. The value is shared by Silero and every other PyTorch CPU model, such as a "
-            "CPU STT, so more threads can speed up CPU STT while slowing Silero; tune it for the whole "
-            "pipeline. It does not configure ONNX Runtime, MLX or other non-PyTorch backends. Must be a "
-            "positive integer."
-        },
+    enable_live_transcription: bool = option(
+        True, "Enable live transcription display while user is speaking (works with parakeet-tdt). Default is true."
     )
-    enable_live_transcription: bool = field(
-        default=True,
-        metadata={
-            "help": "Enable live transcription display while user is speaking (works with parakeet-tdt). Default is true."
-        },
+    live_transcription_update_interval: float = option(
+        0.5, "Update interval for live transcription in seconds (default: 0.5s = 500ms)"
     )
-    live_transcription_update_interval: float = field(
-        default=0.5,
-        metadata={"help": "Update interval for live transcription in seconds (default: 0.5s = 500ms)"},
+    min_interruption_words: int = option(
+        0,
+        "Transcribed words that make speech during assistant playback a real interruption. Below that, "
+        "the reply carries on after the noise instead of being lost. 1 recovers from turns with no words (a cough, "
+        "a failed transcription); higher values also dismiss shorter utterances, in any language. "
+        "0 (default) disables false-interruption recovery.",
     )
-    min_interruption_words: int = field(
-        default=0,
-        metadata={
-            "help": "Transcribed words that make speech during assistant playback a real interruption. Below that, "
-            "the reply carries on after the noise instead of being lost. 1 recovers from turns with no words (a cough, "
-            "a failed transcription); higher values also dismiss shorter utterances, in any language. "
-            "0 (default) disables false-interruption recovery."
-        },
+    false_interruption_timeout_ms: int = option(
+        2000,
+        "How long (ms) the transcript of speech that interrupted a reply may take once that speech has "
+        "stopped. Past it the interruption stands. Only used when --min_interruption_words > 0. Default is 2000 ms.",
     )
-    false_interruption_timeout_ms: int = field(
-        default=2000,
-        metadata={
-            "help": "How long (ms) the transcript of speech that interrupted a reply may take once that speech has "
-            "stopped. Past it the interruption stands. Only used when --min_interruption_words > 0. Default is 2000 ms."
-        },
+    enable_llm_proxy: bool = option(
+        False,
+        f"Expose a proxy-capable LLM backend ({_PROXY_LLM_BACKENDS}) as an "
+        "OpenAI-compatible HTTP endpoint on the realtime server. The server performs no authentication of "
+        "its own: enable it only on a trusted network or behind a gateway that owns access control. Off by "
+        "default.",
     )
-    enable_llm_proxy: bool = field(
-        default=False,
-        metadata={
-            "help": f"Expose a proxy-capable LLM backend ({_PROXY_LLM_BACKENDS}) as an "
-            "OpenAI-compatible HTTP endpoint on the realtime server. The server performs no authentication of "
-            "its own: enable it only on a trusted network or behind a gateway that owns access control. Off by "
-            "default."
-        },
+    llm_proxy_connect_timeout_s: float = option(
+        10.0,
+        "Connect timeout in seconds for LLM proxy requests to the upstream provider. Reads have no "
+        "timeout (generation may take minutes). Default is 10.0.",
     )
-    llm_proxy_connect_timeout_s: float = field(
-        default=10.0,
-        metadata={
-            "help": "Connect timeout in seconds for LLM proxy requests to the upstream provider. Reads have no "
-            "timeout (generation may take minutes). Default is 10.0."
-        },
-    )
-    num_pipelines: int = field(
-        default=1,
-        metadata={
-            "help": "Number of isolated pipeline instances in the pool. One uvicorn server listens on "
-            "--port and routes each incoming client to the next free pipeline (each has its own "
-            "VAD/STT/LM/TTS handlers and conversation state). Max concurrent websocket sessions equals "
-            "num_pipelines; further connections are rejected. Default is 1."
-        },
+    num_pipelines: int = option(
+        1,
+        "Number of isolated pipeline instances in the pool. One uvicorn server listens on "
+        "--port and routes each incoming client to the next free pipeline (each has its own "
+        "VAD/STT/LM/TTS handlers and conversation state). Max concurrent websocket sessions equals "
+        "num_pipelines; further connections are rejected. Default is 1.",
     )
