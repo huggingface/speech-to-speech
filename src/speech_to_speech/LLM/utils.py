@@ -21,7 +21,7 @@ SMART_PUNCT_TRANSLATION = str.maketrans(
 )
 
 SPEECHABLE_PATTERN = re.compile(
-    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、｡؟।॥\n\r\t]",
+    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、｡؟،؛۔٪٫٬«»।॥\n\r\t]",
     flags=re.UNICODE,
 )
 
@@ -102,11 +102,11 @@ def _has_unclosed_markdown_fence(text: str) -> bool:
     return opening_ticks is not None
 
 
-# NLTK's Punkt tokenizer only ends a sentence at ASCII ". ? !", so CJK, Arabic
-# and Devanagari replies would otherwise stay one sentence until the stream
+# NLTK's Punkt tokenizer only ends a sentence at ASCII ". ? !", so CJK, Arabic,
+# Urdu and Devanagari replies would otherwise stay one sentence until the stream
 # ends. Split again after those terminators, keeping closing quotes and brackets
 # with the sentence they close.
-_NON_LATIN_SENTENCE_END_PATTERN = re.compile(r"[。！？｡؟।॥]+[」』）”’\"')]*")
+_NON_LATIN_SENTENCE_END_PATTERN = re.compile(r"[。！？｡؟۔।॥]+[」』）”’\"')»]*")
 
 
 def _split_after_non_latin_terminators(sentence: str) -> list[str]:
