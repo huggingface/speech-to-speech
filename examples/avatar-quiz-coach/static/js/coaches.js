@@ -15,6 +15,43 @@
  * `lipGain` / `jawGain` say how strongly a rig's mouth shapes read.
  */
 export const COACHES = {
+  reachy: {
+    name: "Reachy Mini",
+    voice: "Aiden",
+    renderer: "robot",
+    robot: "mini",
+    lipGain: 1,
+    jawGain: 1,
+    asset: "static/avatars/reachy_mini.glb",
+    moves: "static/avatars/reachy-moves.json",
+  },
+  duck: {
+    name: "Microduck",
+    voice: "auto-clara_f",
+    fallbackVoice: "Vivian",
+    renderer: "robot",
+    robot: "duck",
+    lipGain: 1,
+    jawGain: 1,
+    // Its beak follows the mouth shapes, 60 ms ahead of the voice (measured).
+    mouth: "beak",
+    // It speaks duck: its voice plays as Microduck's own quacks, the words as subtitles.
+    quack: true,
+    leadMs: 60,
+    asset: "static/avatars/robots/duck",
+    moves: "static/avatars/reachy-moves.json",
+  },
+  reachy2: {
+    name: "Reachy 2",
+    voice: "auto-arthur_m",
+    fallbackVoice: "Eric",
+    renderer: "robot",
+    robot: "reachy2",
+    lipGain: 1,
+    jawGain: 1,
+    asset: "static/avatars/reachy2.glb",
+    moves: "static/avatars/reachy-moves.json",
+  },
   max: {
     name: "Max",
     voice: "en-arthur_m",
@@ -44,43 +81,6 @@ export const COACHES = {
     jawGain: 0.6,
     asset: "static/avatars/nyx.zip",
     camera: { y: 1.72, z: 0.64, pitchDeg: -6 },
-  },
-  reachy: {
-    name: "Reachy Mini",
-    voice: "Aiden",
-    renderer: "robot",
-    robot: "mini",
-    lipGain: 1,
-    jawGain: 1,
-    asset: "static/avatars/reachy_mini.glb",
-    moves: "static/avatars/reachy-moves.json",
-  },
-  reachy2: {
-    name: "Reachy 2",
-    voice: "auto-arthur_m",
-    fallbackVoice: "Eric",
-    renderer: "robot",
-    robot: "reachy2",
-    lipGain: 1,
-    jawGain: 1,
-    asset: "static/avatars/reachy2.glb",
-    moves: "static/avatars/reachy-moves.json",
-  },
-  duck: {
-    name: "Microduck",
-    voice: "auto-clara_f",
-    fallbackVoice: "Vivian",
-    renderer: "robot",
-    robot: "duck",
-    lipGain: 1,
-    jawGain: 1,
-    // Its beak follows the mouth shapes, 60 ms ahead of the voice (measured).
-    mouth: "beak",
-    // It speaks duck: its voice plays as Microduck's own quacks, the words as subtitles.
-    quack: true,
-    leadMs: 60,
-    asset: "static/avatars/robots/duck",
-    moves: "static/avatars/reachy-moves.json",
   },
 };
 
