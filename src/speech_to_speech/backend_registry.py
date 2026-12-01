@@ -98,6 +98,8 @@ class HandlerContext:
     pipeline_index: int
     sample_rate: int
     enable_live_transcription: bool
+    # Unused; kept in place so positional callers still bind detect_llm_output_language correctly.
+    live_transcription_update_interval: float = 0.5
     detect_llm_output_language: bool = False
 
 

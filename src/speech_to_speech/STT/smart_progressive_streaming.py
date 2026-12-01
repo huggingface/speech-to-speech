@@ -20,6 +20,8 @@ class PartialTranscription:
 
     fixed_text: str  # Sentences that won't change
     active_text: str  # Current partial transcription
+    timestamp: float  # Current position in audio
+    is_final: bool  # Always False for live partials
 
 
 class SmartProgressiveStreamingHandler:
@@ -36,16 +38,19 @@ class SmartProgressiveStreamingHandler:
     def __init__(
         self,
         model: Any,
+        emission_interval: float = 0.5,
         max_window_size: float = 15.0,
         sentence_buffer: float = 2.0,
     ) -> None:
         """
         Args:
             model: Parakeet model with sentence alignment
+            emission_interval: Unused; kept so existing positional calls still bind correctly
             max_window_size: Maximum window size before sliding (default 15s)
             sentence_buffer: Keep last N seconds of sentences in active window (default 2s)
         """
         self.model = model
+        self.emission_interval = emission_interval
         self.max_window_size = max_window_size
         self.sentence_buffer = sentence_buffer
         self.sample_rate = 16000
@@ -87,7 +92,12 @@ class SmartProgressiveStreamingHandler:
         # Skip if there is less than 500ms of audio or nothing new since the last transcription
         current_length = len(audio)
         if current_length < self.sample_rate * 0.5 or current_length == self.last_transcribed_length:
-            return PartialTranscription(fixed_text=" ".join(self.fixed_sentences), active_text="")
+            return PartialTranscription(
+                fixed_text=" ".join(self.fixed_sentences),
+                active_text="",
+                timestamp=current_length / self.sample_rate,
+                is_final=False,
+            )
 
         self.last_transcribed_length = current_length
 
@@ -128,4 +138,9 @@ class SmartProgressiveStreamingHandler:
                 audio_window = audio[window_start_samples:]
                 result = self._decode_window(audio_window)
 
-        return PartialTranscription(fixed_text=" ".join(self.fixed_sentences), active_text=result.text.strip())
+        return PartialTranscription(
+            fixed_text=" ".join(self.fixed_sentences),
+            active_text=result.text.strip(),
+            timestamp=len(audio) / self.sample_rate,
+            is_final=False,
+        )
