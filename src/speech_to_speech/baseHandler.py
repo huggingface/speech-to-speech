@@ -3,6 +3,7 @@ from __future__ import annotations
 # ruff: noqa: I001
 
 import logging
+from collections import deque
 from queue import Empty, Queue
 from threading import Event
 from time import perf_counter
@@ -58,7 +59,8 @@ class BaseHandler(Generic[InT, OutT]):
             except BaseException:
                 logger.warning("Handler cleanup failed after setup failure")
             raise
-        self._times: list[float] = []
+        # only the latest duration is read (last_time); a list grew by one entry per output forever
+        self._times: deque[float] = deque(maxlen=1)
 
     def setup(self, *arg: Any, **kwargs: Any) -> None:
         pass
