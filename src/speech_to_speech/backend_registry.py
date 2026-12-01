@@ -98,7 +98,6 @@ class HandlerContext:
     pipeline_index: int
     sample_rate: int
     enable_live_transcription: bool
-    live_transcription_update_interval: float
     detect_llm_output_language: bool = False
 
 
@@ -253,10 +252,7 @@ def _batch_stt(
     def create(context: HandlerContext, config: Mapping[str, Any]) -> Any:
         setup_kwargs = dict(config)
         if live_transcription:
-            setup_kwargs.update(
-                enable_live_transcription=context.enable_live_transcription,
-                live_transcription_update_interval=context.live_transcription_update_interval,
-            )
+            setup_kwargs["enable_live_transcription"] = context.enable_live_transcription
         if detect_language_from_text:
             setup_kwargs["detect_language_from_text"] = True
         stt = _construct(f"STT.{handler}", context, setup_kwargs)

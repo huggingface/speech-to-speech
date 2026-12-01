@@ -417,7 +417,7 @@ def test_push_to_talk_pause_expires_output_hold_without_advancing_audio_cap(cloc
     clock[0] += 100.0
 
     assert tracker._reopen_grace is not None
-    assert tracker._reopen_grace.deadline < clock[0]
+    assert tracker._reopen_grace < clock[0]
     assert tracker.processing_deadline("turn_1", 0) == pytest.approx(100.6)
     assert tracker.processing_deadline("turn_1", 0) < clock[0]
     assert tracker.can_reopen(1100)
@@ -825,8 +825,8 @@ def test_smart_turn_result_sets_processing_delay_and_reopen_grace(complete, prob
     assert output.processing_delay_s == (0.0 if delay == 0.0 else pytest.approx(delay, abs=0.05))
     grace = handler.speculative_turns._reopen_grace
     assert grace is not None
-    assert grace.revision == 0
-    assert grace_s - 0.2 < grace.deadline - time.monotonic() <= grace_s
+    assert handler.speculative_turns.current_turn() == ("turn_1", 0)
+    assert grace_s - 0.2 < grace - time.monotonic() <= grace_s
     np.testing.assert_array_equal(analyzer.calls[0], output.audio)
 
 

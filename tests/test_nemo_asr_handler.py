@@ -60,7 +60,6 @@ def _context() -> HandlerContext:
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
 
 
