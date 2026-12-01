@@ -1267,35 +1267,7 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
             return generate_transformers
 
     def _prepare_vlm_inputs(self, chat_messages: list[dict[str, Any]]) -> tuple[Any, int]:
-        """Build processor inputs for transformers VLM generation.
-
-        Converts Realtime-style content (``input_text``/``input_image``) to the
-        transformers chat-template format (``text``/``image``) and decodes image
-        URLs to PIL images.
-        """
-        converted_messages = []
-        images = []
-        for msg in chat_messages:
-            content = msg.get("content")
-            if isinstance(content, list):
-                parts = []
-                for p in content:
-                    if p.get("type") == "input_text":
-                        parts.append({"type": "text", "text": p["text"]})
-                    elif p.get("type") == "input_image":
-                        pil_img = image_url_to_pil(p["image_url"])
-                        images.append(pil_img)
-                        parts.append({"type": "image", "image": pil_img})
-                converted_messages.append({"role": msg["role"], "content": parts})
-            else:
-                converted_messages.append(msg)
-
-        text_prompt = self.processor.apply_chat_template(
-            converted_messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=self.enable_thinking,
-        )
+        images, text_prompt = self._vision_prompt(chat_messages, embed_images=True)
         inputs = self.processor(
             text=[text_prompt],
             images=images if images else None,
@@ -1305,14 +1277,10 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
         return inputs, len(inputs["input_ids"][0])
 
     def _prepare_mlx_vlm_inputs(self, chat_messages: list[dict[str, Any]]) -> tuple[list[Any], str]:
-        """Build formatted prompt and extract PIL images for MLX VLM generation.
+        return self._vision_prompt(chat_messages, embed_images=False)
 
-        Converts Realtime-style content (``input_text``/``input_image``) to the
-        HF chat-template format and uses the processor's own ``apply_chat_template``
-        for full multi-turn support.
-
-        Returns ``(images, formatted_prompt)`` ready for ``mlx_vlm.stream_generate``.
-        """
+    def _vision_prompt(self, chat_messages: list[dict[str, Any]], *, embed_images: bool) -> tuple[list[Any], str]:
+        """MLX consumes image placeholders. Transformers also expects the decoded image in its chat-template input."""
         images = []
         converted_messages = []
         for msg in chat_messages:
@@ -1323,8 +1291,9 @@ class VisionLanguageModelHandler(BaseLanguageModelHandler):
                     if p.get("type") == "input_text":
                         parts.append({"type": "text", "text": p["text"]})
                     elif p.get("type") == "input_image":
-                        images.append(image_url_to_pil(p["image_url"]))
-                        parts.append({"type": "image"})
+                        image = image_url_to_pil(p["image_url"])
+                        images.append(image)
+                        parts.append({"type": "image", "image": image} if embed_images else {"type": "image"})
                 converted_messages.append({"role": msg["role"], "content": parts})
             else:
                 converted_messages.append(msg)

@@ -82,3 +82,24 @@ def test_vision_prompt_uses_thinking_setting(enable_thinking):
     assert handler.processor.call_args.kwargs["text"] == [expected]
     _, mlx_prompt = handler._prepare_mlx_vlm_inputs(messages)
     assert mlx_prompt == expected
+
+
+def test_vision_backends_use_distinct_template_image_parts(monkeypatch):
+    from unittest.mock import MagicMock
+
+    handler = object.__new__(VisionLanguageModelHandler)
+    handler.device = "cpu"
+    handler.enable_thinking = False
+    handler.processor = MagicMock()
+    image = object()
+    monkeypatch.setattr(language_model, "image_url_to_pil", lambda url: image)
+    messages = [{"role": "user", "content": [{"type": "input_image", "image_url": "example"}]}]
+    template = handler.processor.apply_chat_template
+
+    handler._prepare_vlm_inputs(messages)
+    assert template.call_args.args[0][0]["content"] == [{"type": "image", "image": image}]
+    assert handler.processor.call_args.kwargs["images"] == [image]
+
+    images, _ = handler._prepare_mlx_vlm_inputs(messages)
+    assert template.call_args.args[0][0]["content"] == [{"type": "image"}]
+    assert images == [image]
