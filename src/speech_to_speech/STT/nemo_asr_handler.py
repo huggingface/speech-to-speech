@@ -223,18 +223,8 @@ class NemoASRSTTHandler(BaseSTTHandler):
             else:
                 language_code = self.last_language or self.language
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, text)
             return
         console.print(f"[yellow]USER: {text}")
         self._record_final_stt(vad_audio, perf_counter() - started_at_s)
-        yield Transcription(
-            text=text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, text, language_code)

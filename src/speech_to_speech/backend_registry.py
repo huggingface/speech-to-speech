@@ -354,18 +354,50 @@ def _create_local_llm(backend: Literal["transformers", "mlx-lm"]) -> HandlerFact
     return create
 
 
+def _batch_stt(
+    name: str, config: type[Any], handler: str, *, config_prefix: str, required_extra: str | None = None
+) -> BackendSpec:
+    module, cls = handler.split(".")
+    factory = _simple_handler_factory(f"speech_to_speech.STT.{module}", cls, attach_speculative_turns=True)
+    return BackendSpec(name, "stt", config, factory, config_prefix=config_prefix, required_extra=required_extra)
+
+
+def _local_tts(
+    name: str,
+    config: type[Any],
+    handler: str,
+    *,
+    config_prefix: str | None = None,
+    required_extra: str | None = None,
+    normalize_config: ConfigNormalizer | None = None,
+    pass_assistant_language_flag: bool = False,
+) -> BackendSpec:
+    module, cls = handler.split(".")
+    factory = _simple_handler_factory(
+        f"speech_to_speech.TTS.{module}",
+        cls,
+        setup_should_listen=True,
+        context_kwargs=True,
+        pass_assistant_language_flag=pass_assistant_language_flag,
+    )
+    return BackendSpec(
+        name,
+        "tts",
+        config,
+        factory,
+        config_prefix=config_prefix,
+        normalize_config=normalize_config,
+        required_extra=required_extra,
+    )
+
+
 STT_BACKENDS = build_backend_registry(
     "stt",
     [
-        BackendSpec(
+        _batch_stt(
             "zerogpu",
-            "stt",
             ZeroGPUSTTArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.zerogpu_handler",
-                "ZeroGPUSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "zerogpu_handler.ZeroGPUSTTHandler",
             config_prefix="zerogpu_stt",
             required_extra="zerogpu",
         ),
@@ -376,49 +408,24 @@ STT_BACKENDS = build_backend_registry(
             _create_audio_input,
             capabilities=BackendCapabilities(bypasses_transcription_notifier=True),
         ),
-        BackendSpec(
-            "whisper",
-            "stt",
-            WhisperSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.whisper_stt_handler",
-                "WhisperSTTHandler",
-                attach_speculative_turns=True,
-            ),
-            config_prefix="stt",
-        ),
-        BackendSpec(
+        _batch_stt("whisper", WhisperSTTHandlerArguments, "whisper_stt_handler.WhisperSTTHandler", config_prefix="stt"),
+        _batch_stt(
             "whisper-mlx",
-            "stt",
             WhisperSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.lightning_whisper_mlx_handler",
-                "LightningWhisperSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "lightning_whisper_mlx_handler.LightningWhisperSTTHandler",
             config_prefix="stt",
             required_extra="whisper-mlx",
         ),
-        BackendSpec(
+        _batch_stt(
             "mlx-audio-whisper",
-            "stt",
             MLXAudioWhisperSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.mlx_audio_whisper_handler",
-                "MLXAudioWhisperSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "mlx_audio_whisper_handler.MLXAudioWhisperSTTHandler",
             config_prefix="mlx_audio_whisper",
         ),
-        BackendSpec(
+        _batch_stt(
             "faster-whisper",
-            "stt",
             FasterWhisperSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.faster_whisper_handler",
-                "FasterWhisperSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "faster_whisper_handler.FasterWhisperSTTHandler",
             config_prefix="faster_whisper_stt",
             required_extra="faster-whisper",
         ),
@@ -429,27 +436,17 @@ STT_BACKENDS = build_backend_registry(
             _create_parakeet,
             config_prefix="parakeet_tdt",
         ),
-        BackendSpec(
+        _batch_stt(
             "parakeet-unified",
-            "stt",
             ParakeetUnifiedSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.nemo_asr_handler",
-                "NemoASRSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "nemo_asr_handler.NemoASRSTTHandler",
             config_prefix="parakeet_unified",
             required_extra="nemo",
         ),
-        BackendSpec(
+        _batch_stt(
             "nemotron-streaming",
-            "stt",
             NemotronStreamingSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.nemo_asr_handler",
-                "NemoASRSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "nemo_asr_handler.NemoASRSTTHandler",
             config_prefix="nemotron_streaming",
             required_extra="nemo",
         ),
@@ -461,50 +458,27 @@ STT_BACKENDS = build_backend_registry(
             config_prefix="orukeet",
             required_extra="nemo",
         ),
-        BackendSpec(
+        _batch_stt(
             "paraformer",
-            "stt",
             ParaformerSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.paraformer_handler",
-                "ParaformerSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "paraformer_handler.ParaformerSTTHandler",
             config_prefix="paraformer_stt",
             required_extra="paraformer",
         ),
-        BackendSpec(
+        _batch_stt(
             "sense-voice",
-            "stt",
             SenseVoiceSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.sense_voice_handler",
-                "SenseVoiceSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "sense_voice_handler.SenseVoiceSTTHandler",
             config_prefix="sense_voice_stt",
             required_extra="sensevoice",
         ),
-        BackendSpec(
-            "qwen3-asr",
-            "stt",
-            Qwen3ASRSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.qwen3_asr_handler",
-                "Qwen3ASRSTTHandler",
-                attach_speculative_turns=True,
-            ),
-            config_prefix="qwen3_asr",
+        _batch_stt(
+            "qwen3-asr", Qwen3ASRSTTHandlerArguments, "qwen3_asr_handler.Qwen3ASRSTTHandler", config_prefix="qwen3_asr"
         ),
-        BackendSpec(
+        _batch_stt(
             "openai",
-            "stt",
             OpenAICompatibleSTTHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.STT.openai_compatible_handler",
-                "OpenAICompatibleSTTHandler",
-                attach_speculative_turns=True,
-            ),
+            "openai_compatible_handler.OpenAICompatibleSTTHandler",
             config_prefix="openai_stt",
         ),
         BackendSpec(
@@ -586,122 +560,68 @@ LLM_BACKENDS = build_backend_registry(
 TTS_BACKENDS = build_backend_registry(
     "tts",
     [
-        BackendSpec(
+        _local_tts(
             "zerogpu",
-            "tts",
             ZeroGPUTTSArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.zerogpu_handler",
-                "ZeroGPUTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-                pass_assistant_language_flag=True,
-            ),
+            "zerogpu_handler.ZeroGPUTTSHandler",
             config_prefix="zerogpu_tts",
             required_extra="zerogpu",
+            pass_assistant_language_flag=True,
         ),
-        BackendSpec(
+        _local_tts(
             "chatTTS",
-            "tts",
             ChatTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.chatTTS_handler",
-                "ChatTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "chatTTS_handler.ChatTTSHandler",
             config_prefix="chat_tts",
             required_extra="chattts",
         ),
-        BackendSpec(
+        _local_tts(
             "facebookMMS",
-            "tts",
             FacebookMMSTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.facebookmms_handler",
-                "FacebookMMSTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "facebookmms_handler.FacebookMMSTTSHandler",
             normalize_config=_normalize_facebook_mms_config,
         ),
-        BackendSpec(
+        _local_tts(
             "omnivoice",
-            "tts",
             OmniVoiceTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.omnivoice_handler",
-                "OmniVoiceTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "omnivoice_handler.OmniVoiceTTSHandler",
             config_prefix="omnivoice",
             required_extra="omnivoice",
         ),
-        BackendSpec(
+        _local_tts(
             "pocket",
-            "tts",
             PocketTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.pocket_tts_handler",
-                "PocketTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "pocket_tts_handler.PocketTTSHandler",
             config_prefix="pocket_tts",
             required_extra="pocket",
         ),
-        BackendSpec(
+        _local_tts(
             "phonon",
-            "tts",
             PhononTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.phonon_tts_handler",
-                "PhononTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "phonon_tts_handler.PhononTTSHandler",
             config_prefix="phonon_tts",
             required_extra="phonon",
         ),
-        BackendSpec(
+        _local_tts(
             "kokoro",
-            "tts",
             KokoroTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.kokoro_handler",
-                "KokoroTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "kokoro_handler.KokoroTTSHandler",
             config_prefix="kokoro",
             required_extra="kokoro",
         ),
-        BackendSpec(
+        _local_tts(
             "kitten",
-            "tts",
             KittenTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.kitten_tts_handler",
-                "KittenTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "kitten_tts_handler.KittenTTSHandler",
             config_prefix="kitten",
             required_extra="kitten",
         ),
-        BackendSpec(
+        _local_tts(
             "qwen3",
-            "tts",
             Qwen3TTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.qwen3_tts_handler",
-                "Qwen3TTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-                pass_assistant_language_flag=True,
-            ),
+            "qwen3_tts_handler.Qwen3TTSHandler",
             config_prefix="qwen3_tts",
+            pass_assistant_language_flag=True,
         ),
         BackendSpec(
             "openai",
@@ -710,52 +630,17 @@ TTS_BACKENDS = build_backend_registry(
             _create_openai_tts,
             config_prefix="openai_tts",
         ),
-        BackendSpec(
-            "drama3",
-            "tts",
-            Drama3TTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.drama3_handler",
-                "Drama3TTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
-            config_prefix="drama3",
+        _local_tts("drama3", Drama3TTSHandlerArguments, "drama3_handler.Drama3TTSHandler", config_prefix="drama3"),
+        _local_tts(
+            "irodori", IrodoriTTSHandlerArguments, "irodori_tts_handler.IrodoriTTSHandler", config_prefix="irodori"
         ),
-        BackendSpec(
-            "irodori",
-            "tts",
-            IrodoriTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.irodori_tts_handler",
-                "IrodoriTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
-            config_prefix="irodori",
+        _local_tts(
+            "minimax", MiniMaxTTSHandlerArguments, "minimax_tts_handler.MiniMaxTTSHandler", config_prefix="minimax_tts"
         ),
-        BackendSpec(
-            "minimax",
-            "tts",
-            MiniMaxTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.minimax_tts_handler",
-                "MiniMaxTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
-            config_prefix="minimax_tts",
-        ),
-        BackendSpec(
+        _local_tts(
             "supertonic",
-            "tts",
             SupertonicTTSHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.TTS.supertonic_tts_handler",
-                "SupertonicTTSHandler",
-                setup_should_listen=True,
-                context_kwargs=True,
-            ),
+            "supertonic_tts_handler.SupertonicTTSHandler",
             config_prefix="supertonic_tts",
             required_extra="supertonic",
         ),
