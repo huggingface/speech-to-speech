@@ -520,6 +520,7 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         return fixed_text
 
     def _process_mlx(self, audio_input: np.ndarray) -> str:
+        """Decode a complete recording or its remaining audio using MLX."""
         import mlx.core as mx
 
         result = self.model.decode_chunk(mx.array(audio_input, dtype=mx.float32), verbose=False)
