@@ -370,3 +370,12 @@ class TestToolToCodePrompt:
         assert "Literal['left', 'right']" in result
         assert "speed: float = None" in result
         assert "*" not in result.split("\n")[0]
+
+    def test_description_with_triple_quotes(self):
+        tool = self._make_tool(
+            "quote",
+            'Say """hello"""',
+            {"type": "object", "properties": {}},
+        )
+        result = tool.to_code_prompt()
+        compile(result, "<tool-prompt>", "exec")
