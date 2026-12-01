@@ -618,6 +618,7 @@ Limits:
 - A reply interrupted before any of it was delivered is cancelled as usual and generated again if the turn is dismissed.
 - The server keeps the delivered audio of the newest reply, up to ten minutes (19 MB) per session. A longer reply is recovered only if playback had reached its last ten minutes.
 - Viseme events are not sent again with replayed audio.
+- On WebSocket, a playback report that arrives after the interrupting turn's transcript comes too late: the turn is settled from the server's estimate. The resumed reply can then skip a little unheard audio, or, with `2` or more, a one-word answer to a reply the client had finished playing can be dismissed. Clients that send `conversation.item.truncate` on `speech_started` report well before any transcript.
 
 ### Changing reasoning effort from a client
 
