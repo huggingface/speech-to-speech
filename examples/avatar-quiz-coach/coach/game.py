@@ -194,7 +194,7 @@ class Game:
     verified: bool
     practice: bool
     question_ids: list[int]
-    coach: str = "Max"
+    coach: str = "Reachy Mini"
     created: float = field(default_factory=time.time)
     position: int = 0
     attempt: int = 1

@@ -87,6 +87,6 @@ export const COACHES = {
 /** @param {string} key */
 export function coachFor(key) {
   return /** @type {typeof COACHES.max | typeof COACHES.ada | typeof COACHES.reachy} */ (
-    COACHES[/** @type {keyof typeof COACHES} */ (key)] || COACHES.max
+    COACHES[/** @type {keyof typeof COACHES} */ (key)] || COACHES.reachy
   );
 }

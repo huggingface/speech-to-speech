@@ -12,8 +12,8 @@ import { Quacker } from "./quack.js";
 
 const $ = (/** @type {string} */ s) => /** @type {HTMLElement} */ (document.querySelector(s));
 const params = new URLSearchParams(location.search);
-const key = params.get("coach") || "max";
-const coach = /** @type {any} */ (COACHES)[key] || COACHES.max;
+const key = params.get("coach") || "reachy";
+const coach = /** @type {any} */ (COACHES)[key] || COACHES.reachy;
 
 const t0 = performance.now();
 /** @type {any} */

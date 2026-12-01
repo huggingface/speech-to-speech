@@ -73,7 +73,7 @@ const S = {
   /** Seconds of audio received per response id, and ids whose audio is complete. */
   lineAudio: new Map(),
   lineDone: new Set(),
-  coachKey: "max",
+  coachKey: "reachy",
   /** @type {any} */ coach: null,
   phase: "lobby",
   difficulty: "pro",
@@ -103,8 +103,8 @@ const S = {
 
 async function boot() {
   S.cfg = await fetch("api/config").then((r) => r.json()).catch(() => ({ mode: "manual" }));
-  const wanted = new URLSearchParams(location.search).get("coach") || store.get("coach", "max");
-  S.coachKey = wanted in COACHES ? wanted : "max";
+  const wanted = new URLSearchParams(location.search).get("coach") || store.get("coach", "reachy");
+  S.coachKey = wanted in COACHES ? wanted : "reachy";
   S.coach = COACHES[/** @type {keyof typeof COACHES} */ (S.coachKey)];
   document.querySelectorAll(".coach-name").forEach((el) => (el.textContent = S.coach.name));
   if (/** @type {any} */ (S.coach).quack) {
@@ -141,7 +141,7 @@ async function boot() {
 
 function setupUi() {
   $("#coach-pick").querySelectorAll("button").forEach((b) => {
-    const key = /** @type {HTMLElement} */ (b).dataset.coach || "max";
+    const key = /** @type {HTMLElement} */ (b).dataset.coach || "reachy";
     const active = key === S.coachKey;
     b.classList.toggle("on", active);
     b.setAttribute("aria-selected", String(active));

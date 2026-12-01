@@ -384,7 +384,7 @@ def _client_pack(pack: dict[str, Any]) -> dict[str, Any]:
 class StartRequest(BaseModel):
     pack_id: str
     player: str = ""
-    coach: str = Field(default="Max", max_length=20)
+    coach: str = Field(default="Reachy Mini", max_length=20)
     question_ids: list[int] | None = None
 
 
@@ -402,7 +402,7 @@ def start_game(req: StartRequest, request: Request) -> dict[str, Any]:
         ids = [i for i in dict.fromkeys(req.question_ids) if i in valid] or None
     player, verified = _player(request, req.player)
     game = GAMES.create(pack, player, verified, ids)
-    game.coach = re.sub(r"[^A-Za-z ]", "", req.coach)[:20] or "Max"
+    game.coach = re.sub(r"[^A-Za-z ]", "", req.coach)[:20] or "Reachy Mini"
     opening = game.opening()
     game.history.append({"role": "coach", "text": opening})
     return {
