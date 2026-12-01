@@ -77,6 +77,8 @@ export class RealtimeVoice extends EventTarget {
     this.lastSpeechStart = 0;
     /** What the response.create in flight was for, to retry it right if the server refuses it. @type {{ instructions?: string, extra?: any, capture?: string } | null} */
     this.pendingCreate = null;
+    /** How each reply was asked for, to redo one. @type {Map<string, { instructions?: string, extra?: any, capture?: string } | null>} */
+    this.madeWith = new Map();
     this.speaking = false;
     /** Assistant message item of each response (for truncation). @type {Map<string, string>} */
     this.items = new Map();
@@ -334,6 +336,24 @@ export class RealtimeVoice extends EventTarget {
     if (out) this.deleteItemId(out);
   }
 
+  /** Switch the voice for the next replies. @param {string} voice */
+  setVoice(voice) {
+    this.voice = voice;
+    this.send({ type: "session.update", session: { type: "realtime", audio: { output: { format: { type: "audio/pcm", rate: RATE }, voice } } } });
+  }
+
+  /**
+   * Ask again for a reply that failed: drop it from the history, then request
+   * it the same way (a plain reply when the model started it on its own).
+   * @param {string} responseId
+   */
+  redo(responseId) {
+    const made = this.madeWith.get(responseId);
+    if (made?.capture) return;
+    this.deleteItem(responseId);
+    this.respond(made?.instructions, made?.extra);
+  }
+
   /** Remove a reply from the conversation history. @param {string} responseId */
   deleteItem(responseId) {
     const itemId = this.items.get(responseId);
@@ -397,8 +417,11 @@ export class RealtimeVoice extends EventTarget {
         break;
       case "response.created": {
         this.awaitingCreate = false;
+        const made = this.pendingCreate;
         this.pendingCreate = null;
         this.activeResponse = ev.response?.id || "resp";
+        if (this.madeWith.size > 50) this.madeWith.clear();
+        this.madeWith.set(this.activeResponse, made);
         const key = ev.response?.metadata?.viva_capture;
         if (key) {
           this.captures.set(this.activeResponse, { key, chunks: [], text: "" });
@@ -493,6 +516,11 @@ export class RealtimeVoice extends EventTarget {
           break;
         }
         this.awaitingCreate = false;
+        if (/speech server returned HTTP 4\d\d/.test(err.message || "") && this.activeResponse) {
+          // The speech server refused this voice (it doesn't know it): the
+          // reply's words came, its audio won't.
+          this.emit("voice-rejected", { responseId: this.activeResponse, voice: this.voice });
+        }
         this.emit("error", { message: err.message || "Voice server error", code });
         break;
       }

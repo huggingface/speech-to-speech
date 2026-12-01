@@ -64,6 +64,8 @@ const S = {
   /** @type {RealtimeVoice | null} */ fillersFor: null,
   /** Grader tool calls not yet answered. */
   toolsPending: 0,
+  /** Replies to redo once they end, because the speech server refused their voice. @type {Set<string>} */
+  redoReplies: new Set(),
   /** The next question's own turn, asked once the verdict reply is written. @type {{ text: string, question: string, run: number, replyId: string } | null} */
   pendingAsk: null,
   /** The server lost the quiz (it restarted): going back to the lobby. */
@@ -742,6 +744,13 @@ function wireVoice(voice) {
       }
       return;
     }
+    if (S.redoReplies.delete(id)) {
+      // Its audio was refused: ask for it again, in the fallback voice (a
+      // question turn waiting on it waits on the new one instead).
+      if (S.pendingAsk?.replyId === id) S.pendingAsk.replyId = "";
+      voice.redo(id);
+      return;
+    }
     const ask = S.pendingAsk;
     if (ask && ask.replyId === id) {
       if (ask.run !== S.runId || S.phase !== "quiz" || asksQuestion(spoken || "", ask.question)) {
@@ -835,6 +844,16 @@ function wireVoice(voice) {
     if (rms > 0.02) S.snap.lastLoud = performance.now();
     else if (S.snap.text) maybeSpeculate();
     $("#mic-ring").style.setProperty("--lvl", String(0.9 + Math.min(0.3, rms * 4)));
+  });
+  voice.addEventListener("voice-rejected", (e) => {
+    // The speech server doesn't have this coach's voice: switch to its
+    // fallback and say the line again once the silent reply ends.
+    const d = /** @type {any} */ (e).detail;
+    const fallback = /** @type {any} */ (S.coach).fallbackVoice;
+    if (!fallback || d.voice === fallback || S.cfg.voice) return;
+    console.warn(`[voice] ${d.voice} is not available here; switching to ${fallback}`);
+    voice.setVoice(fallback);
+    S.redoReplies.add(d.responseId);
   });
   voice.addEventListener("error", (e) => {
     const d = /** @type {any} */ (e).detail;

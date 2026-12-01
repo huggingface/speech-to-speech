@@ -18,6 +18,9 @@ export const COACHES = {
   max: {
     name: "Max",
     voice: "en-arthur_m",
+    // Used when the speech server doesn't have the voice above (production
+    // only has Qwen3-TTS's built-in speakers).
+    fallbackVoice: "Ryan",
     renderer: "talkinghead",
     lipGain: 1.35,
     jawGain: 1,
@@ -35,6 +38,7 @@ export const COACHES = {
   ada: {
     name: "Ada",
     voice: "en-maya_f",
+    fallbackVoice: "Serena",
     renderer: "splat",
     lipGain: 1,
     jawGain: 0.6,
@@ -54,6 +58,7 @@ export const COACHES = {
   reachy2: {
     name: "Reachy 2",
     voice: "auto-arthur_m",
+    fallbackVoice: "Eric",
     renderer: "robot",
     robot: "reachy2",
     lipGain: 1,
@@ -64,6 +69,7 @@ export const COACHES = {
   duck: {
     name: "Microduck",
     voice: "auto-clara_f",
+    fallbackVoice: "Vivian",
     renderer: "robot",
     robot: "duck",
     lipGain: 1,
