@@ -177,7 +177,7 @@ def test_worker_deadline_is_failure_not_successful_partial_history(adapter, tmp_
             streamer.end()
 
     tree = ast.parse((Path(__file__).parents[1] / "src/speech_to_speech/zerogpu/_worker.py").read_text())
-    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_tokens"]
+    tree.body = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {"_tokens", "_generation_options"}]
     namespace = dict(
         _assert_gpu=lambda model: None,
         llm_model=Model(),
@@ -312,3 +312,40 @@ def test_current_date_flags_reach_zero_gpu_handler(adapter):
 def test_zero_gpu_rejects_invalid_timezone(adapter):
     with pytest.raises(ValueError, match="Unknown --llm_timezone 'Not/AZone'"):
         _registry_handler(llm_current_date=True, llm_timezone="Not/AZone")
+
+
+def test_enable_thinking_is_forwarded_to_template_and_worker(adapter, monkeypatch):
+    from speech_to_speech.LLM.language_model import StreamContext
+
+    module, worker = adapter
+    seen = []
+
+    class RecordingTokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            seen.append(("template", kwargs))
+            return [1, 2, 3]
+
+        def encode(self, text):
+            return list(text.encode())
+
+    def tokens(messages, kwargs, *, cancelled=None):
+        seen.append(("tokens", kwargs))
+        yield "Hello."
+
+    worker.tokens = tokens
+    config = RuntimeConfig()
+    config.chat.add_item(make_user_message("Hello"))
+    h = handler(module, CancelScope())
+    h.enable_thinking = True
+    h.tokenizer = RecordingTokenizer()
+
+    def fake_stream(self, source, *args, **kwargs):
+        list(source)
+        if False:
+            yield
+
+    monkeypatch.setattr(type(h), "_stream_tokens", fake_stream)
+    list(h._generate(config.chat, "en", None, StreamContext()))
+    assert any(kind == "template" and kwargs.get("enable_thinking") is True for kind, kwargs in seen)
+    assert any(kind == "tokens" and kwargs.get("enable_thinking") is True for kind, kwargs in seen)
+
