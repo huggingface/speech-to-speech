@@ -58,7 +58,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         language: Optional[str] = None,
         gen_kwargs: dict[str, Any] = {},
         enable_live_transcription: bool = False,
-        live_transcription_update_interval: float = 0.5,
     ) -> None:
         """
         Initialize the Parakeet TDT model.
@@ -78,7 +77,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
             logger.warning("Parakeet does not accept a language constraint; ignoring configured language %r", language)
         self._language_detector = warm_language_detector(tuple(SUPPORTED_LANGUAGES))
         self.enable_live_transcription = enable_live_transcription
-        self.live_transcription_update_interval = live_transcription_update_interval
         self.compute_lock = Lock()
         self.sample_rate = 16000
 
@@ -113,7 +111,6 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
 
             self.streaming_handler = SmartProgressiveStreamingHandler(
                 self.model,
-                emission_interval=self.live_transcription_update_interval,
                 max_window_size=15.0,
                 sentence_buffer=2.0,
             )

@@ -40,7 +40,6 @@ def _make_handler(kind, name, config, stop_event):
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=config.get("enable_live_transcription", False),
-        live_transcription_update_interval=config.get("live_transcription_update_interval", 0.5),
     )
     return create_backend_handler(selection, context)
 

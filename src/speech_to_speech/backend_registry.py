@@ -98,7 +98,6 @@ class HandlerContext:
     pipeline_index: int
     sample_rate: int
     enable_live_transcription: bool
-    live_transcription_update_interval: float
     detect_llm_output_language: bool = False
 
 
@@ -271,11 +270,7 @@ def _create_audio_input(context: HandlerContext, _config: Mapping[str, Any]) -> 
 
 def _create_parakeet(context: HandlerContext, config: Mapping[str, Any]) -> Any:
     handler_class = _load_handler("speech_to_speech.STT.parakeet_tdt_handler", "ParakeetTDTSTTHandler")
-    setup_kwargs = {
-        **config,
-        "enable_live_transcription": context.enable_live_transcription,
-        "live_transcription_update_interval": context.live_transcription_update_interval,
-    }
+    setup_kwargs = {**config, "enable_live_transcription": context.enable_live_transcription}
     handler = handler_class(
         context.stop_event,
         queue_in=context.queue_in,

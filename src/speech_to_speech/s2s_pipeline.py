@@ -488,7 +488,6 @@ def _build_handlers(
         pipeline_index=pipeline_index,
         sample_rate=vad_handler_kwargs.sample_rate,
         enable_live_transcription=module_kwargs.enable_live_transcription,
-        live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
     )
     stt_handler = create_backend_handler(stt_backend, stt_context)
     if resource_ledger is not None:
@@ -525,7 +524,6 @@ def _build_handlers(
             pipeline_index=pipeline_index,
             sample_rate=vad_handler_kwargs.sample_rate,
             enable_live_transcription=module_kwargs.enable_live_transcription,
-            live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
             detect_llm_output_language=module_kwargs.detect_llm_output_language,
         )
 
