@@ -63,6 +63,7 @@ class VADIterator(SpeechBuffer):
         self.temp_end = 0
         self.last_speech_end_sample: int | None = None
         self.current_sample = 0
+        # The part of the active speech that scored at or above confident_threshold.
         self.confident_speech_samples = 0
         self.last_utterance_confident_speech_samples = 0
 
@@ -96,11 +97,7 @@ class VADIterator(SpeechBuffer):
             return None
 
         if not self.triggered:
-            if self.speech_pad_samples > 0:
-                self._remember_pre_speech(x, self.speech_pad_samples)
-            else:
-                self._pre_speech_buffer.clear()
-                self._pre_speech_samples = 0
+            self._remember_pre_speech(x, self.speech_pad_samples)
             if speech_prob < self.threshold - 0.15:
                 self._model_idle_samples += window_size_samples
                 if self._model_idle_samples >= self._model_reset_idle_samples:

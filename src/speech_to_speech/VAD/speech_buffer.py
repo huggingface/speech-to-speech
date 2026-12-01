@@ -6,6 +6,8 @@ import torch
 
 
 class SpeechBuffer:
+    """Subclasses call _reset_buffer() from reset_states() to create this state."""
+
     def _reset_buffer(self) -> None:
         self.triggered = False
         self.buffer: list[torch.Tensor] = []
