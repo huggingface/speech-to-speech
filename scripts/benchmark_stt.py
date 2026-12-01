@@ -39,11 +39,7 @@ PRESETS = {
     "mlx-audio-whisper": {"model_name": "mlx-community/whisper-large-v3-turbo"},
     "faster-whisper": {"model_name": "large-v3", "device": "auto", "compute_type": "float16"},
     "parakeet-tdt": {"device": "mps", "enable_live_transcription": False},
-    "parakeet-tdt-progressive": {
-        "device": "mps",
-        "enable_live_transcription": True,
-        "live_transcription_update_interval": 0.25,
-    },
+    "parakeet-tdt-progressive": {"device": "mps", "enable_live_transcription": True},
 }
 
 
