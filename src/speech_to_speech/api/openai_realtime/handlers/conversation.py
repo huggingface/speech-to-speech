@@ -99,6 +99,67 @@ def _stable_transcript_words(previous: str, current: str) -> list[tuple[str, str
     return current_words[: max(0, common_count - 1)]
 
 
+def _stable_transcript_chars(previous: str, current: str) -> str:
+    """Find the raw prefix confirmed by two spaceless hypotheses.
+
+    Chinese, Japanese and similar scripts have no word separators, so the
+    word path above never confirms anything. Compare characters instead and
+    hold back the last matching one, mirroring the word path's
+    speculative-edge rule.
+    """
+    limit = min(len(previous), len(current))
+    common = 0
+    while common < limit and previous[common].casefold() == current[common].casefold():
+        common += 1
+    # The last matching character was at the speculative edge of the previous
+    # hypothesis. Hold it back until another update adds context after it.
+    return current[: max(0, common - 1)]
+
+
+def _next_transcription_delta(previous: str, hypothesis: str, emitted_prefix: str) -> str | None:
+    """Return the next append-only transcription delta, or ``None`` to withhold.
+
+    Words confirmed by two hypotheses stream first. Scripts without word
+    separators never split into more than one word, so when both hypotheses
+    are spaceless, fall back to a character-level confirmed prefix with the
+    same hold-back rule.
+    """
+    if len(previous.split()) <= 1 and len(hypothesis.split()) <= 1:
+        # Spaceless regime: a single token can never be confirmed by the
+        # word path (its stable list needs a following word), so compare
+        # characters instead.
+        stable_chars = _stable_transcript_chars(previous, hypothesis)
+        if emitted_prefix and not stable_chars.startswith(emitted_prefix):
+            # A character that already reached the wire was later revised.
+            logger.debug(
+                "Withholding revised stable transcription (emitted=%s, hypothesis=%s)",
+                transcript_for_log(emitted_prefix),
+                transcript_for_log(hypothesis),
+            )
+            return None
+        return stable_chars[len(emitted_prefix) :]
+
+    stable_words = _stable_transcript_words(previous, hypothesis)
+    emitted_words = _transcript_words(emitted_prefix)
+    emitted_comparison = [word[1] for word in emitted_words]
+    stable_comparison = [word[1] for word in stable_words]
+    if stable_comparison[: len(emitted_comparison)] != emitted_comparison:
+        # A word that already reached the wire was later revised. Realtime
+        # has no retraction event, so wait for a future hypothesis that
+        # extends the committed prefix or for the authoritative completion.
+        logger.debug(
+            "Withholding revised stable transcription (emitted=%s, hypothesis=%s)",
+            transcript_for_log(emitted_prefix),
+            transcript_for_log(hypothesis),
+        )
+        return None
+
+    new_words = stable_words[len(emitted_words) :]
+    if not new_words:
+        return None
+    return (" " if emitted_words else "") + " ".join(word[0] for word in new_words)
+
+
 class ConversationHandler(RealtimeBaseHandler):
     """Owns conversation item injection and pipeline-to-protocol translation."""
 
@@ -509,27 +570,10 @@ class ConversationHandler(RealtimeBaseHandler):
         if not previous:
             return events
 
-        stable_words = _stable_transcript_words(previous, hypothesis)
-        emitted_words = _transcript_words(input_item.transcript_prefix)
-        emitted_comparison = [word[1] for word in emitted_words]
-        stable_comparison = [word[1] for word in stable_words]
-        if stable_comparison[: len(emitted_comparison)] != emitted_comparison:
-            # A word that already reached the wire was later revised. Realtime
-            # has no retraction event, so wait for a future hypothesis that
-            # extends the committed prefix or for the authoritative completion.
-            logger.debug(
-                "Withholding revised stable transcription for item=%s (emitted=%s, hypothesis=%s)",
-                item_id,
-                transcript_for_log(input_item.transcript_prefix),
-                transcript_for_log(hypothesis),
-            )
+        delta = _next_transcription_delta(previous, hypothesis, input_item.transcript_prefix)
+        if not delta:
             return events
 
-        new_words = stable_words[len(emitted_words) :]
-        if not new_words:
-            return events
-
-        delta = (" " if emitted_words else "") + " ".join(word[0] for word in new_words)
         input_item.transcript_prefix += delta
         events.append(
             ConversationItemInputAudioTranscriptionDeltaEvent(
