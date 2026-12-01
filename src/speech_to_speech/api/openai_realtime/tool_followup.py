@@ -16,7 +16,7 @@ def tool_call_ids(value: Any) -> set[str]:
         return set()
     try:
         decoded = json.loads(value)
-    except ValueError:
+    except (ValueError, RecursionError):
         return set()
     if not isinstance(decoded, list) or not all(isinstance(item, str) and item for item in decoded):
         return set()
