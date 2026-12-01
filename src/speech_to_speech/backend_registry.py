@@ -222,46 +222,67 @@ def _load_handler(module_name: str, class_name: str) -> type[Any]:
     return getattr(module, class_name)
 
 
-def _simple_handler_factory(
-    module_name: str,
-    class_name: str,
-    *,
-    setup_should_listen: bool = False,
-    attach_speculative_turns: bool = False,
-    context_kwargs: bool = False,
-    pass_assistant_language_flag: bool = False,
-) -> HandlerFactory:
-    def create(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-        handler_class = _load_handler(module_name, class_name)
-        setup_kwargs = dict(config)
-        if context_kwargs:
-            setup_kwargs.update(
-                cancel_scope=context.cancel_scope,
-                speculative_turns=context.speculative_turns,
-            )
-        if pass_assistant_language_flag:
-            setup_kwargs["detect_llm_output_language"] = context.detect_llm_output_language
-        handler = handler_class(
-            context.stop_event,
-            queue_in=context.queue_in,
-            queue_out=context.queue_out,
-            setup_args=(context.should_listen,) if setup_should_listen else (),
-            setup_kwargs=setup_kwargs,
-        )
-        if attach_speculative_turns:
-            handler.speculative_turns = context.speculative_turns
-        return handler
-
-    return create
-
-
-def _create_audio_input(context: HandlerContext, _config: Mapping[str, Any]) -> Any:
-    handler_class = _load_handler("speech_to_speech.LLM.audio_input_notifier", "AudioInputNotifier")
+def _construct(
+    target: str, context: HandlerContext, kwargs: dict[str, Any], *, setup_args: tuple[Any, ...] | None = None
+) -> Any:
+    module, handler = target.rsplit(".", 1)
+    handler_class = _load_handler(f"speech_to_speech.{module}", handler)
     return handler_class(
         context.stop_event,
         queue_in=context.queue_in,
         queue_out=context.queue_out,
-        setup_kwargs={
+        setup_kwargs=kwargs,
+        **({"setup_args": setup_args} if setup_args is not None else {}),
+    )
+
+
+def _batch_stt(
+    name: str,
+    config: type[Any],
+    target: str,
+    prefix: str,
+    extra: str | None = None,
+    *,
+    live: bool = False,
+    detect_language: bool = False,
+) -> BackendSpec:
+    def create(context: HandlerContext, options: Mapping[str, Any]) -> Any:
+        kwargs = dict(options)
+        if live:
+            kwargs.update(
+                enable_live_transcription=context.enable_live_transcription,
+                live_transcription_update_interval=context.live_transcription_update_interval,
+            )
+        if detect_language:
+            kwargs["detect_language_from_text"] = True
+        instance = _construct(f"STT.{target}", context, kwargs, setup_args=None if live else ())
+        instance.speculative_turns = context.speculative_turns
+        return instance
+
+    return BackendSpec(name, "stt", config, create, config_prefix=prefix, required_extra=extra)
+
+
+def _nemo_stt(name: str, config: type[Any], prefix: str, *, detect_language: bool = False) -> BackendSpec:
+    return _batch_stt(
+        name, config, "nemo_asr_handler.NemoASRSTTHandler", prefix, "nemo", detect_language=detect_language
+    )
+
+
+def _streaming_stt(name: str, config: type[Any], target: str, prefix: str) -> BackendSpec:
+    def create(context: HandlerContext, options: Mapping[str, Any]) -> Any:
+        kwargs = dict(options)
+        kwargs.pop("gen_kwargs", None)
+        kwargs.update(speculative_turns=context.speculative_turns, pipeline_index=context.pipeline_index)
+        return _construct(f"STT.{target}", context, kwargs)
+
+    return BackendSpec(name, "stt", config, create, prefix, capabilities=BackendCapabilities(streams_audio_chunks=True))
+
+
+def _create_audio_input(context: HandlerContext, _config: Mapping[str, Any]) -> Any:
+    return _construct(
+        "LLM.audio_input_notifier.AudioInputNotifier",
+        context,
+        {
             "sample_rate": context.sample_rate,
             "speculative_turns": context.speculative_turns,
             "text_output_queue": context.text_output_queue,
@@ -269,138 +290,63 @@ def _create_audio_input(context: HandlerContext, _config: Mapping[str, Any]) -> 
     )
 
 
-def _create_parakeet(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-    handler_class = _load_handler("speech_to_speech.STT.parakeet_tdt_handler", "ParakeetTDTSTTHandler")
-    setup_kwargs = {
-        **config,
-        "enable_live_transcription": context.enable_live_transcription,
-        "live_transcription_update_interval": context.live_transcription_update_interval,
-    }
-    handler = handler_class(
-        context.stop_event,
-        queue_in=context.queue_in,
-        queue_out=context.queue_out,
-        setup_kwargs=setup_kwargs,
-    )
-    handler.speculative_turns = context.speculative_turns
-    return handler
-
-
-def _create_orukeet(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-    return _simple_handler_factory(
-        "speech_to_speech.STT.nemo_asr_handler",
-        "NemoASRSTTHandler",
-        attach_speculative_turns=True,
-    )(context, {**config, "detect_language_from_text": True})
-
-
-def _create_openai_tts(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-    handler_class = _load_handler(
-        "speech_to_speech.TTS.openai_compatible_handler",
-        "OpenAICompatibleTTSHandler",
-    )
-    return handler_class(
-        context.stop_event,
-        queue_in=context.queue_in,
-        queue_out=context.queue_out,
-        setup_args=(context.should_listen,),
-        setup_kwargs={
-            **config,
-            "cancel_scope": context.cancel_scope,
-            "speculative_turns": context.speculative_turns,
-            "detect_llm_output_language": context.detect_llm_output_language,
-        },
-    )
-
-
-def _create_streaming_stt(class_name: str) -> HandlerFactory:
-    def create(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-        handler_class = _load_handler("speech_to_speech.STT.streaming_handler", class_name)
-        setup_kwargs = dict(config)
-        setup_kwargs.pop("gen_kwargs", None)
-        return handler_class(
-            context.stop_event,
-            queue_in=context.queue_in,
-            queue_out=context.queue_out,
-            setup_kwargs={
-                **setup_kwargs,
-                "speculative_turns": context.speculative_turns,
-                "pipeline_index": context.pipeline_index,
-            },
-        )
-
-    return create
-
-
-def _create_local_llm(backend: Literal["transformers", "mlx-lm"]) -> HandlerFactory:
-    def create(context: HandlerContext, config: Mapping[str, Any]) -> Any:
-        setup_kwargs = dict(config)
-        is_vlm = setup_kwargs.pop("is_vlm", False)
-        if backend == "mlx-lm":
-            setup_kwargs["backend"] = "mlx"
-        setup_kwargs.update(
-            cancel_scope=context.cancel_scope,
-            speculative_turns=context.speculative_turns,
-        )
-        class_name = "VisionLanguageModelHandler" if is_vlm else "LanguageModelHandler"
-        handler_class = _load_handler("speech_to_speech.LLM.language_model", class_name)
-        return handler_class(
-            context.stop_event,
-            queue_in=context.queue_in,
-            queue_out=context.queue_out,
-            setup_kwargs=setup_kwargs,
-        )
-
-    return create
-
-
-def _batch_stt(
-    name: str, config: type[Any], handler: str, *, config_prefix: str, required_extra: str | None = None
-) -> BackendSpec:
-    module, cls = handler.split(".")
-    factory = _simple_handler_factory(f"speech_to_speech.STT.{module}", cls, attach_speculative_turns=True)
-    return BackendSpec(name, "stt", config, factory, config_prefix=config_prefix, required_extra=required_extra)
-
-
 def _local_tts(
     name: str,
     config: type[Any],
-    handler: str,
+    target: str,
+    prefix: str | None,
+    extra: str | None = None,
     *,
-    config_prefix: str | None = None,
-    required_extra: str | None = None,
-    normalize_config: ConfigNormalizer | None = None,
-    pass_assistant_language_flag: bool = False,
+    normalize: ConfigNormalizer | None = None,
+    assistant_language: bool = False,
 ) -> BackendSpec:
-    module, cls = handler.split(".")
-    factory = _simple_handler_factory(
-        f"speech_to_speech.TTS.{module}",
-        cls,
-        setup_should_listen=True,
-        context_kwargs=True,
-        pass_assistant_language_flag=pass_assistant_language_flag,
+    def create(context: HandlerContext, options: Mapping[str, Any]) -> Any:
+        kwargs = dict(options, cancel_scope=context.cancel_scope, speculative_turns=context.speculative_turns)
+        if assistant_language:
+            kwargs["detect_llm_output_language"] = context.detect_llm_output_language
+        return _construct(f"TTS.{target}", context, kwargs, setup_args=(context.should_listen,))
+
+    return BackendSpec(
+        name, "tts", config, create, config_prefix=prefix, normalize_config=normalize, required_extra=extra
     )
+
+
+def _llm(
+    name: str,
+    config: type[Any],
+    target: str,
+    prefix: str,
+    extra: str | None = None,
+    *,
+    local: bool = False,
+    proxy: bool = False,
+    audio: bool = False,
+) -> BackendSpec:
+    def create(context: HandlerContext, options: Mapping[str, Any]) -> Any:
+        kwargs = dict(options, cancel_scope=context.cancel_scope, speculative_turns=context.speculative_turns)
+        module, handler = target.rsplit(".", 1)
+        if local:
+            if kwargs.pop("is_vlm", False):
+                handler = "VisionLanguageModelHandler"
+            if name == "mlx-lm":
+                kwargs["backend"] = "mlx"
+        return _construct(f"LLM.{module}.{handler}", context, kwargs, setup_args=None if local else ())
+
     return BackendSpec(
         name,
-        "tts",
+        "llm",
         config,
-        factory,
-        config_prefix=config_prefix,
-        normalize_config=normalize_config,
-        required_extra=required_extra,
+        create,
+        prefix,
+        required_extra=extra,
+        capabilities=BackendCapabilities(supports_llm_proxy=proxy, supports_audio_input=audio),
     )
 
 
 STT_BACKENDS = build_backend_registry(
     "stt",
     [
-        _batch_stt(
-            "zerogpu",
-            ZeroGPUSTTArguments,
-            "zerogpu_handler.ZeroGPUSTTHandler",
-            config_prefix="zerogpu_stt",
-            required_extra="zerogpu",
-        ),
+        _batch_stt("zerogpu", ZeroGPUSTTArguments, "zerogpu_handler.ZeroGPUSTTHandler", "zerogpu_stt", extra="zerogpu"),
         BackendSpec(
             "none",
             "stt",
@@ -408,94 +354,69 @@ STT_BACKENDS = build_backend_registry(
             _create_audio_input,
             capabilities=BackendCapabilities(bypasses_transcription_notifier=True),
         ),
-        _batch_stt("whisper", WhisperSTTHandlerArguments, "whisper_stt_handler.WhisperSTTHandler", config_prefix="stt"),
+        _batch_stt("whisper", WhisperSTTHandlerArguments, "whisper_stt_handler.WhisperSTTHandler", "stt"),
         _batch_stt(
             "whisper-mlx",
             WhisperSTTHandlerArguments,
             "lightning_whisper_mlx_handler.LightningWhisperSTTHandler",
-            config_prefix="stt",
-            required_extra="whisper-mlx",
+            "stt",
+            extra="whisper-mlx",
         ),
         _batch_stt(
             "mlx-audio-whisper",
             MLXAudioWhisperSTTHandlerArguments,
             "mlx_audio_whisper_handler.MLXAudioWhisperSTTHandler",
-            config_prefix="mlx_audio_whisper",
+            "mlx_audio_whisper",
         ),
         _batch_stt(
             "faster-whisper",
             FasterWhisperSTTHandlerArguments,
             "faster_whisper_handler.FasterWhisperSTTHandler",
-            config_prefix="faster_whisper_stt",
-            required_extra="faster-whisper",
+            "faster_whisper_stt",
+            extra="faster-whisper",
         ),
-        BackendSpec(
+        _batch_stt(
             "parakeet-tdt",
-            "stt",
             ParakeetTDTSTTHandlerArguments,
-            _create_parakeet,
-            config_prefix="parakeet_tdt",
+            "parakeet_tdt_handler.ParakeetTDTSTTHandler",
+            "parakeet_tdt",
+            live=True,
         ),
-        _batch_stt(
-            "parakeet-unified",
-            ParakeetUnifiedSTTHandlerArguments,
-            "nemo_asr_handler.NemoASRSTTHandler",
-            config_prefix="parakeet_unified",
-            required_extra="nemo",
-        ),
-        _batch_stt(
-            "nemotron-streaming",
-            NemotronStreamingSTTHandlerArguments,
-            "nemo_asr_handler.NemoASRSTTHandler",
-            config_prefix="nemotron_streaming",
-            required_extra="nemo",
-        ),
-        BackendSpec(
-            "orukeet",
-            "stt",
-            OrukeetSTTHandlerArguments,
-            _create_orukeet,
-            config_prefix="orukeet",
-            required_extra="nemo",
-        ),
+        _nemo_stt("parakeet-unified", ParakeetUnifiedSTTHandlerArguments, "parakeet_unified"),
+        _nemo_stt("nemotron-streaming", NemotronStreamingSTTHandlerArguments, "nemotron_streaming"),
+        _nemo_stt("orukeet", OrukeetSTTHandlerArguments, "orukeet", detect_language=True),
         _batch_stt(
             "paraformer",
             ParaformerSTTHandlerArguments,
             "paraformer_handler.ParaformerSTTHandler",
-            config_prefix="paraformer_stt",
-            required_extra="paraformer",
+            "paraformer_stt",
+            extra="paraformer",
         ),
         _batch_stt(
             "sense-voice",
             SenseVoiceSTTHandlerArguments,
             "sense_voice_handler.SenseVoiceSTTHandler",
-            config_prefix="sense_voice_stt",
-            required_extra="sensevoice",
+            "sense_voice_stt",
+            extra="sensevoice",
         ),
-        _batch_stt(
-            "qwen3-asr", Qwen3ASRSTTHandlerArguments, "qwen3_asr_handler.Qwen3ASRSTTHandler", config_prefix="qwen3_asr"
-        ),
+        _batch_stt("qwen3-asr", Qwen3ASRSTTHandlerArguments, "qwen3_asr_handler.Qwen3ASRSTTHandler", "qwen3_asr"),
         _batch_stt(
             "openai",
             OpenAICompatibleSTTHandlerArguments,
             "openai_compatible_handler.OpenAICompatibleSTTHandler",
-            config_prefix="openai_stt",
+            "openai_stt",
         ),
-        BackendSpec(
+        _streaming_stt(
             "openai-realtime",
-            "stt",
             OpenAIRealtimeSTTHandlerArguments,
-            _create_streaming_stt("OpenAIRealtimeSTTHandler"),
-            config_prefix="openai_realtime_stt",
-            capabilities=BackendCapabilities(streams_audio_chunks=True),
+            "streaming_handler.OpenAIRealtimeSTTHandler",
+            "openai_realtime_stt",
         ),
-        BackendSpec(
+        _streaming_stt(
             "vllm-realtime",
-            "stt",
             VLLMRealtimeSTTHandlerArguments,
-            _create_streaming_stt("VLLMRealtimeSTTHandler"),
-            config_prefix="vllm_realtime_stt",
-            capabilities=BackendCapabilities(streams_audio_chunks=True),
+            "streaming_handler.VLLMRealtimeSTTHandler",
+            "vllm_realtime_stt",
         ),
     ],
 )
@@ -503,56 +424,30 @@ STT_BACKENDS = build_backend_registry(
 LLM_BACKENDS = build_backend_registry(
     "llm",
     [
-        BackendSpec(
-            "zerogpu",
-            "llm",
-            ZeroGPULLMArguments,
-            _simple_handler_factory(
-                "speech_to_speech.LLM.zerogpu_handler",
-                "ZeroGPULLMHandler",
-                context_kwargs=True,
-            ),
-            config_prefix="zerogpu_llm",
-            required_extra="zerogpu",
-        ),
-        BackendSpec(
-            "transformers",
-            "llm",
-            LanguageModelHandlerArguments,
-            _create_local_llm("transformers"),
-            config_prefix="llm",
-        ),
-        BackendSpec(
+        _llm("zerogpu", ZeroGPULLMArguments, "zerogpu_handler.ZeroGPULLMHandler", "zerogpu_llm", "zerogpu"),
+        _llm("transformers", LanguageModelHandlerArguments, "language_model.LanguageModelHandler", "llm", local=True),
+        _llm(
             "mlx-lm",
-            "llm",
             MLXLanguageModelHandlerArguments,
-            _create_local_llm("mlx-lm"),
-            config_prefix="llm",
-            required_extra="mlx-lm",
+            "language_model.LanguageModelHandler",
+            "llm",
+            "mlx-lm",
+            local=True,
         ),
-        BackendSpec(
+        _llm(
             "responses-api",
-            "llm",
             ResponsesApiLanguageModelHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.LLM.responses_api_language_model",
-                "ResponsesApiModelHandler",
-                context_kwargs=True,
-            ),
-            config_prefix="responses_api",
-            capabilities=BackendCapabilities(supports_llm_proxy=True),
+            "responses_api_language_model.ResponsesApiModelHandler",
+            "responses_api",
+            proxy=True,
         ),
-        BackendSpec(
+        _llm(
             "chat-completions",
-            "llm",
             ChatCompletionsLanguageModelHandlerArguments,
-            _simple_handler_factory(
-                "speech_to_speech.LLM.chat_completions_language_model",
-                "ChatCompletionsApiModelHandler",
-                context_kwargs=True,
-            ),
-            config_prefix="responses_api",
-            capabilities=BackendCapabilities(supports_audio_input=True, supports_llm_proxy=True),
+            "chat_completions_language_model.ChatCompletionsApiModelHandler",
+            "responses_api",
+            proxy=True,
+            audio=True,
         ),
     ],
 )
@@ -564,85 +459,54 @@ TTS_BACKENDS = build_backend_registry(
             "zerogpu",
             ZeroGPUTTSArguments,
             "zerogpu_handler.ZeroGPUTTSHandler",
-            config_prefix="zerogpu_tts",
-            required_extra="zerogpu",
-            pass_assistant_language_flag=True,
+            "zerogpu_tts",
+            assistant_language=True,
+            extra="zerogpu",
         ),
-        _local_tts(
-            "chatTTS",
-            ChatTTSHandlerArguments,
-            "chatTTS_handler.ChatTTSHandler",
-            config_prefix="chat_tts",
-            required_extra="chattts",
-        ),
+        _local_tts("chatTTS", ChatTTSHandlerArguments, "chatTTS_handler.ChatTTSHandler", "chat_tts", extra="chattts"),
         _local_tts(
             "facebookMMS",
             FacebookMMSTTSHandlerArguments,
             "facebookmms_handler.FacebookMMSTTSHandler",
-            normalize_config=_normalize_facebook_mms_config,
+            None,
+            normalize=_normalize_facebook_mms_config,
         ),
         _local_tts(
             "omnivoice",
             OmniVoiceTTSHandlerArguments,
             "omnivoice_handler.OmniVoiceTTSHandler",
-            config_prefix="omnivoice",
-            required_extra="omnivoice",
+            "omnivoice",
+            extra="omnivoice",
         ),
         _local_tts(
-            "pocket",
-            PocketTTSHandlerArguments,
-            "pocket_tts_handler.PocketTTSHandler",
-            config_prefix="pocket_tts",
-            required_extra="pocket",
+            "pocket", PocketTTSHandlerArguments, "pocket_tts_handler.PocketTTSHandler", "pocket_tts", extra="pocket"
         ),
         _local_tts(
-            "phonon",
-            PhononTTSHandlerArguments,
-            "phonon_tts_handler.PhononTTSHandler",
-            config_prefix="phonon_tts",
-            required_extra="phonon",
+            "phonon", PhononTTSHandlerArguments, "phonon_tts_handler.PhononTTSHandler", "phonon_tts", extra="phonon"
+        ),
+        _local_tts("kokoro", KokoroTTSHandlerArguments, "kokoro_handler.KokoroTTSHandler", "kokoro", extra="kokoro"),
+        _local_tts(
+            "kitten", KittenTTSHandlerArguments, "kitten_tts_handler.KittenTTSHandler", "kitten", extra="kitten"
         ),
         _local_tts(
-            "kokoro",
-            KokoroTTSHandlerArguments,
-            "kokoro_handler.KokoroTTSHandler",
-            config_prefix="kokoro",
-            required_extra="kokoro",
+            "qwen3", Qwen3TTSHandlerArguments, "qwen3_tts_handler.Qwen3TTSHandler", "qwen3_tts", assistant_language=True
         ),
         _local_tts(
-            "kitten",
-            KittenTTSHandlerArguments,
-            "kitten_tts_handler.KittenTTSHandler",
-            config_prefix="kitten",
-            required_extra="kitten",
-        ),
-        _local_tts(
-            "qwen3",
-            Qwen3TTSHandlerArguments,
-            "qwen3_tts_handler.Qwen3TTSHandler",
-            config_prefix="qwen3_tts",
-            pass_assistant_language_flag=True,
-        ),
-        BackendSpec(
             "openai",
-            "tts",
             OpenAICompatibleTTSHandlerArguments,
-            _create_openai_tts,
-            config_prefix="openai_tts",
+            "openai_compatible_handler.OpenAICompatibleTTSHandler",
+            "openai_tts",
+            assistant_language=True,
         ),
-        _local_tts("drama3", Drama3TTSHandlerArguments, "drama3_handler.Drama3TTSHandler", config_prefix="drama3"),
-        _local_tts(
-            "irodori", IrodoriTTSHandlerArguments, "irodori_tts_handler.IrodoriTTSHandler", config_prefix="irodori"
-        ),
-        _local_tts(
-            "minimax", MiniMaxTTSHandlerArguments, "minimax_tts_handler.MiniMaxTTSHandler", config_prefix="minimax_tts"
-        ),
+        _local_tts("drama3", Drama3TTSHandlerArguments, "drama3_handler.Drama3TTSHandler", "drama3"),
+        _local_tts("irodori", IrodoriTTSHandlerArguments, "irodori_tts_handler.IrodoriTTSHandler", "irodori"),
+        _local_tts("minimax", MiniMaxTTSHandlerArguments, "minimax_tts_handler.MiniMaxTTSHandler", "minimax_tts"),
         _local_tts(
             "supertonic",
             SupertonicTTSHandlerArguments,
             "supertonic_tts_handler.SupertonicTTSHandler",
-            config_prefix="supertonic_tts",
-            required_extra="supertonic",
+            "supertonic_tts",
+            extra="supertonic",
         ),
     ],
 )
