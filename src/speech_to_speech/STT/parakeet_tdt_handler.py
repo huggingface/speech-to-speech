@@ -498,74 +498,32 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
 
     def _process_mlx_final(self, audio_input: np.ndarray) -> str:
         """Process final audio using MLX backend with streaming handler."""
-        # If we have fixed sentences from progressive updates, only transcribe the new part
-        if (
-            self.streaming_handler is not None
-            and hasattr(self.streaming_handler, "fixed_sentences")
-            and self.streaming_handler.fixed_sentences
-        ):
-            self._clear_live_transcription_line()
-
-            # Get fixed text from previous progressive updates
-            fixed_text = " ".join(self.streaming_handler.fixed_sentences).strip()
-
-            # Calculate where fixed part ends in audio
-            fixed_end_time = self.streaming_handler.fixed_end_time
-            sample_rate = 16000
-            fixed_end_sample = int(fixed_end_time * sample_rate)
-            if fixed_end_sample > len(audio_input):
-                logger.warning(
-                    "Ignoring stale progressive fixed text: fixed_end_sample=%d exceeds final audio samples=%d",
-                    fixed_end_sample,
-                    len(audio_input),
-                )
-                return self._process_mlx(audio_input)
-
-            # Only transcribe the part after fixed sentences
-            if fixed_end_sample < len(audio_input):
-                remaining_audio = audio_input[fixed_end_sample:]
-
-                import mlx.core as mx
-
-                audio_mx = mx.array(remaining_audio, dtype=mx.float32)
-                result = self.model.decode_chunk(audio_mx, verbose=False)
-
-                if hasattr(result, "text"):
-                    new_text = result.text.strip()
-                else:
-                    new_text = str(result).strip()
-
-                # Combine fixed + new
-                pred_text = f"{fixed_text} {new_text}".strip() if new_text else fixed_text
-            else:
-                # All audio already transcribed in progressive updates
-                pred_text = fixed_text
-
-            # Reset streaming handler for next utterance
-            self.streaming_handler.reset()
-        else:
-            # No progressive updates, transcribe everything
+        streamer = self.streaming_handler
+        if streamer is None or not getattr(streamer, "fixed_sentences", None):
             return self._process_mlx(audio_input)
 
-        return pred_text
+        self._clear_live_transcription_line()
+        fixed_text = " ".join(streamer.fixed_sentences).strip()
+        fixed_end = int(streamer.fixed_end_time * 16000)
+        if fixed_end > len(audio_input):
+            logger.warning(
+                "Ignoring stale progressive fixed text: fixed_end_sample=%d exceeds final audio samples=%d",
+                fixed_end,
+                len(audio_input),
+            )
+            return self._process_mlx(audio_input)
+
+        if fixed_end < len(audio_input):
+            remaining = self._process_mlx(audio_input[fixed_end:])
+            fixed_text = f"{fixed_text} {remaining}".strip()
+        streamer.reset()
+        return fixed_text
 
     def _process_mlx(self, audio_input: np.ndarray) -> str:
-        """Process audio using MLX backend."""
         import mlx.core as mx
 
-        # Convert numpy array to mx.array
-        audio_mx = mx.array(audio_input, dtype=mx.float32)
-
-        # Call decode_chunk directly with the audio array
-        result = self.model.decode_chunk(audio_mx, verbose=False)
-
-        # Extract text from result
-        if hasattr(result, "text"):
-            pred_text = result.text.strip()
-        else:
-            pred_text = str(result).strip()
-
-        return pred_text
+        result = self.model.decode_chunk(mx.array(audio_input, dtype=mx.float32), verbose=False)
+        return result.text.strip() if hasattr(result, "text") else str(result).strip()
 
     def _process_nano_parakeet(self, audio_input: np.ndarray) -> str:
         """Process audio using nano-parakeet backend."""

@@ -518,3 +518,39 @@ def test_superseded_progressive_attempt_cleans_recreated_latency(monkeypatch, ou
     for output in outputs:
         assert not handler.should_emit_output(output)
     assert store._pending_turn == {(turn_id, revision + 1): current}
+
+
+def test_progressive_interval_can_change_between_updates():
+    model = SimpleNamespace(transcribe=lambda audio, timestamps: SimpleNamespace(text=""))
+    handler = SmartProgressiveStreamingHandler(model, emission_interval=0.5)
+    updates = handler.transcribe_progressive(np.zeros(32000))
+    assert next(updates).timestamp == 0.5
+
+    handler.emission_interval = 0.25
+    remaining = list(updates)
+    assert [update.timestamp for update in remaining] == [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    assert [update.is_final for update in remaining] == [False] * 5 + [True]
+
+
+def test_progressive_final_stops_even_if_the_caller_extends_the_recording():
+    model = SimpleNamespace(transcribe=lambda audio, timestamps: SimpleNamespace(text=""))
+    audio = np.zeros(4000)
+    updates = SmartProgressiveStreamingHandler(model, emission_interval=0.5).transcribe_progressive(audio)
+    assert next(updates).is_final
+    audio.resize(8000, refcheck=False)
+    assert list(updates) == []
+
+
+def test_negative_provider_alignment_slices_the_original_recording():
+    decoded_lengths = []
+
+    def transcribe(audio, timestamps):
+        decoded_lengths.append(len(audio))
+        segments = [{"end": -0.1}, {"end": 0.9}] if len(decoded_lengths) == 1 else []
+        return SimpleNamespace(text="", timestamp={"segment": segments})
+
+    handler = SmartProgressiveStreamingHandler(
+        SimpleNamespace(transcribe=transcribe), emission_interval=0.5, max_window_size=0.5, sentence_buffer=0.1
+    )
+    list(handler.transcribe_progressive(np.zeros(32000)))
+    assert decoded_lengths == [8000, 0, 0, 0, 1600]
