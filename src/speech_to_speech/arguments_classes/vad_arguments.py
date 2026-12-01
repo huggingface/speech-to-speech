@@ -68,7 +68,7 @@ class VADHandlerArguments:
     )
     max_speech_ms: float = option(
         float("inf"),
-        "Maximum length of continuous speech before forcing a split. Default is infinite, allowing for uninterrupted speech segments.",
+        "Maximum length of one speech segment, in ms. A longer segment is discarded (logged at INFO), not split. Default is infinite (no limit).",
     )
     speech_pad_ms: int = option(
         500,
