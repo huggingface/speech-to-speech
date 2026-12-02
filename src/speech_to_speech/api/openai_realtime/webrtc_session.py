@@ -417,6 +417,7 @@ class WebRTCSession(SessionTransport):
             session_id,
             response_key,
             len(pcm) // 2,
+            pcm,
         )
         if events:
             await self.send_events(events)

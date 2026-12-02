@@ -63,6 +63,7 @@ class SpeculativeTurnTracker:
         self._phase: TurnPhase | None = None
         self._last_final_audio_ms: int | None = None
         self._processing_deadline: float | None = None
+        self._expedited_turn_id: str | None = None
         self._unanswered_reopen_ms = 7000
         self._last_response_closed_at: float | None = None
         self.wait_observer: Callable[[str, int, float, float], None] | None = None
@@ -168,7 +169,19 @@ class SpeculativeTurnTracker:
         with self._condition:
             if turn_id is None or revision is None or self._current != (turn_id, revision):
                 return None
+            if turn_id == self._expedited_turn_id:
+                return 0.0  # Due at once.
             return self._processing_deadline
+
+    def expedite(self, turn_id: str | None) -> None:
+        """Process this turn's speech as soon as it ends, without Smart Turn's delay.
+
+        A reply the turn interrupted waits on its transcript, so the usual
+        saving from delaying a turn that may continue is not worth the pause.
+        """
+        with self._condition:
+            self._expedited_turn_id = turn_id
+            self._condition.notify_all()
 
     def start_turn(self) -> tuple[str, int]:
         """Advance the conversation cursor and return the new turn metadata."""
@@ -421,6 +434,7 @@ class SpeculativeTurnTracker:
             self._phase = None
             self._last_final_audio_ms = None
             self._processing_deadline = None
+            self._expedited_turn_id = None
             self._last_response_closed_at = None
             self._committed.clear()
             self._pending_reopen = None

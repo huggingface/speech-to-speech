@@ -595,6 +595,31 @@ With `interrupt_response: false` the server still sends `input_audio_buffer.spee
 
 This is not the same as `--block-mic-during-playback`. That option stops sending microphone audio while the assistant speaks, so nothing is heard or transcribed until playback ends.
 
+### False-interruption recovery (`--min_interruption_words`)
+
+A cough, a noise or a short "mm-hm" cuts a reply like any barge-in. When that "turn" then transcribes to nothing, no response is created and the assistant stays silent. With `--min_interruption_words N` the reply carries on instead. `1` recovers from turns with no words, such as a cough or a failed transcription. `2` or more also dismisses shorter utterances, in any language. `0` (default) turns it off. Set it as a server default, or per session in `session.update` under `audio.input.turn_detection` (`min_interruption_words`, `false_interruption_timeout_ms`). Clients need no changes.
+
+- Speech that starts during a reply stops playback at once, with the standard events: `response.done` with status `cancelled`, then `input_audio_buffer.speech_started`. Playback stops as fast as without the option.
+- The reply is suspended instead of cancelled: generation keeps running and its output is held back.
+- The interrupting turn's own transcript decides, and it is transcribed as soon as the speech ends, without Smart Turn's processing delay. With at least `min_interruption_words` words the interruption stands: generation is cancelled and the turn is answered as usual.
+- With fewer words, an empty or failed transcription, or a segment the VAD dropped, the turn is closed as an unanswered turn. Its input item is published as usual (`speech_stopped`, `committed`, `conversation.item.created`, then the transcription event with what was heard, an empty transcript for a segment the VAD dropped), but it stays out of the model's context. The client can retrieve and delete the item like any other; an item whose transcription failed cannot be retrieved, with or without this option. The rest of the reply follows as a new response with a new item: first the audio the client had not played, restarted up to 600 ms earlier at a quiet gap between words, then what the generation produced meanwhile, then its live output. All of it is sent like live output, so speech interrupts it as fast.
+- A turn is only dismissed while the reply has something to carry on with. If the client had played all of it, or its unplayed audio is no longer kept, the turn is answered like any other, whatever its word count. For a reply that had finished generating, what counts is audio the client had not played: that is enough even when all its words already count as heard, and transcript that never got audio is not.
+- `false_interruption_timeout_ms` (default 2000) is how long the transcript may take once the interrupting speech has stopped. After that the interruption stands and the reply is not resumed, so a slow transcript never arrives under a resumed reply. (LiveKit Agents' `false_interruption_timeout` works the other way and resumes when it expires.) It also stands after 30 s in any case, for speech that never ends (a microphone muted mid-noise).
+- The interruption also stands if the client acts before the turn is settled: `response.cancel`, `response.create`, `conversation.item.create` or `delete`, `output_audio_buffer.clear`, or turning the option or `interrupt_response` off. A client that sends `response.cancel` on every `speech_started` therefore gets no recovery. A reply the client stopped itself while no interruption was being settled, with `response.cancel`, `output_audio_buffer.clear` or `conversation.item.truncate`, is not sent again either.
+
+Where playback stopped comes from the client's `conversation.item.truncate`, or from the server's estimate when the client sends none. The estimate assumes playback starts when audio is sent, so it can take a reply for played while a buffering client is still playing it. The client's report for that speech still counts until the turn is settled: it has to arrive before the transcript does, within `false_interruption_timeout_ms` of the end of the speech, and before the client acts or turns the option off. Each item keeps the transcript heard of it, the cancelled item its heard part and the new item the rest, so `conversation.item.retrieve`, `truncate` and `delete` address them separately. The model is shown the two as one assistant message.
+
+Limits:
+
+- It needs a speech-to-text backend: with `--stt none` the option is rejected.
+- Speech recognition often hears a cough as a short word ("Oh.", "P"), so `1` only recovers from noise that transcribes to nothing. `2` also recovers from those, but then a one-word command such as "Stop!" is dismissed like a one-word backchannel.
+- A reply that already delivered a function call is interrupted as usual: the client is running the call, and its output carries the conversation on.
+- The suspended reply keeps generating until the interrupting turn's transcript arrives, so the answer to a real interruption can start slightly later than without the option.
+- A reply interrupted before any of it was delivered is cancelled as usual and generated again if the turn is dismissed.
+- The server keeps the delivered audio of the newest reply, up to ten minutes (19 MB) per session. A longer reply is recovered only if playback had reached its last ten minutes.
+- Viseme events are not sent again with replayed audio.
+- On WebSocket, a playback report that arrives after the interrupting turn's transcript comes too late: the turn is settled from the server's estimate. The resumed reply can then skip a little unheard audio, or, with `2` or more, a one-word answer to a reply the client had finished playing can be dismissed. Clients that send `conversation.item.truncate` on `speech_started` report well before any transcript.
+
 ### Changing reasoning effort from a client
 
 Clients pick the LLM's reasoning effort with the OpenAI Realtime `reasoning` object. In `session.update` it applies to the rest of the session and is echoed in `session.updated`; in `response.create` it applies to that response only:
