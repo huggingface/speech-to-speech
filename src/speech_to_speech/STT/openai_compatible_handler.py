@@ -499,7 +499,7 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
         if self._publish_output(request, output):
             if request.trace_context is not None:
                 request.trace_context.accepted_stt_result(result.request_ids)
-            self._times.append(elapsed)
+            self._last_time = elapsed
             logger.info(
                 "OpenAI-compatible STT request completed turn=%s rev=%s mode=%s in %.3fs",
                 source.turn_id,
