@@ -123,6 +123,8 @@ supertonic = [
 ]
 webrtc = [
     "aiortc>=1.9.0,<1.16",
+    # cryptography 51 (OpenSSL 4.1) breaks the DTLS handshake in aiortc < 1.17.1 (aiortc#1525).
+    "cryptography<51",
 ]
 whisper-mlx = [
     "lightning-whisper-mlx>=0.0.10; platform_system == 'Darwin'",
@@ -144,6 +146,7 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "aiortc>=1.9.0,<1.16",
+    "cryptography<51",
 ]
 
 [tool.pytest.ini_options]
