@@ -2,38 +2,54 @@ from __future__ import annotations
 
 from queue import Queue
 from threading import Event
-from time import sleep
 from typing import Iterator
 
+import pytest
+
+from speech_to_speech import baseHandler
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.pipeline.messages import PIPELINE_END
 
 
-class _ChunkingHandler(BaseHandler[int, int]):
-    """Yields one output per requested chunk, as a TTS handler yields one per audio block."""
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _SteppingHandler(BaseHandler[int, int]):
+    """Advances a fake clock before each output and records the timing seen at emission."""
+
+    def setup(self, clock: _Clock, steps: list[float]) -> None:
+        self.clock = clock
+        self.steps = steps
+        self.seen: list[float] = []
 
     def process(self, input: int) -> Iterator[int]:
-        sleep(0.05)  # only the first output of each input is slow
-        yield from range(input)
+        for index, step in enumerate(self.steps):
+            self.clock.now += step
+            yield index
+
+    def before_emit_output(self, output: int) -> None:
+        self.seen.append(self.last_time)
 
 
-def _run(*inputs: int) -> tuple[_ChunkingHandler, list[object]]:
+def test_handler_keeps_only_the_latest_output_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock()
+    monkeypatch.setattr(baseHandler, "perf_counter", clock)
     queue_in: Queue = Queue()
     queue_out: Queue = Queue()
-    handler = _ChunkingHandler(Event(), queue_in, queue_out)
-    for item in (*inputs, PIPELINE_END):
-        queue_in.put(item)
+    handler = _SteppingHandler(Event(), queue_in, queue_out, setup_kwargs={"clock": clock, "steps": [0.25, 0.5]})
+    assert handler.last_time == 0.0
+
+    queue_in.put(1)
+    queue_in.put(PIPELINE_END)
     handler.run()
-    outputs = []
-    while not queue_out.empty():
-        outputs.append(queue_out.get_nowait())
-    return handler, outputs
 
-
-def test_handler_reports_the_latest_output_timing():
-    # Only the latest duration is kept and read; the old list grew by one float per output.
-    handler, outputs = _run(3)
-
-    assert outputs == [0, 1, 2, PIPELINE_END]
-    # The first output waited 50 ms; the last one did not.
-    assert 0.0 <= handler.last_time < 0.05
+    assert [queue_out.get_nowait() for _ in range(3)] == [0, 1, PIPELINE_END]
+    assert handler.seen == [0.25, 0.5]
+    assert handler.last_time == 0.5
+    # The per-output history that grew for the server's lifetime is gone.
+    assert not hasattr(handler, "_times")
