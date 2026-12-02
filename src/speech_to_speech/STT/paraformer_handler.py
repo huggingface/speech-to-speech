@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Iterator
 
@@ -30,9 +31,9 @@ class ParaformerSTTHandler(BaseSTTHandler):
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
         logger.info("Loading Paraformer STT model: %s", model_name)
-        if len(model_name.split("/")) > 1:
-            model_name = model_name.split("/")[-1]
-        self.language = model_name.split("-")[1] if "-" in model_name else "zh"
+        # Only the last part names the language; FunASR still needs the full path or ID.
+        checkpoint = Path(model_name).name
+        self.language = checkpoint.split("-")[1] if "-" in checkpoint else "zh"
         self.device = resolve_device(device, TORCH_DEVICES, "Paraformer STT")
         try:
             from funasr import AutoModel
