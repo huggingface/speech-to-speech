@@ -321,6 +321,7 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
     result = _build_runtime(arguments, stop_event)
     try:
         from speech_to_speech.api.openai_realtime.audio_client import RealtimeAudioClient
+        from speech_to_speech.api.openai_realtime.auth import resolve_api_key
         from speech_to_speech.api.openai_realtime.server import RealtimeServer
         from speech_to_speech.s2s_pipeline import build_llm_proxy_config
 
@@ -335,6 +336,8 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
             if args.module_kwargs.enable_llm_proxy
             else None,
             warm_auto_language_detector=not local,
+            # The loopback client of local does not send a key, so only serve requires one.
+            api_key=None if local else resolve_api_key(args.realtime_server_kwargs.api_key),
         )
         result._resources.append(result.server)
         result._handlers.append(result.server)

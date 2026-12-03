@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from speech_to_speech import configured_runtime as runtime
+from speech_to_speech.api.openai_realtime.auth import API_KEY_ENV
 from speech_to_speech.config import ConfigurationError, load_config, resolve_config
 
 BASE = """schema_version: 1
@@ -213,6 +214,34 @@ def test_local_uses_one_client_and_preserves_explicit_settings(config, builder, 
     assert result.client.config.model == "custom"
     assert result.client.config.input_device == 0
     result.stop()
+
+
+def test_server_api_key_comes_from_yaml_and_local_stays_open(tmp_path, builder, monkeypatch):
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(BASE + "runtime:\n  server: {api_key: {env: SERVER_KEY_FOR_TEST}}\n")
+    config = resolve_config(load_config(path), include_client=True, environ={"SERVER_KEY_FOR_TEST": "yaml-key"})
+    config.pipelines = {"primary": config.pipelines["primary"]}
+    assert config.runtime["server"]["api_key"] == "yaml-key"
+
+    served = runtime.build_configured_server(config, Event())
+    assert served.server.api_key == "yaml-key"
+    served.stop()
+    local = runtime.build_configured_server(config, Event(), local=True)
+    assert local.server.api_key is None
+    local.stop()
+
+
+def test_server_api_key_falls_back_to_the_environment(config, builder, monkeypatch):
+    monkeypatch.setenv(API_KEY_ENV, "env-key")
+    config.pipelines = {"primary": config.pipelines["primary"]}
+
+    served = runtime.build_configured_server(config, Event())
+    assert served.server.api_key == "env-key"
+    served.stop()
+    local = runtime.build_configured_server(config, Event(), local=True)
+    assert local.server.api_key is None
+    local.stop()
 
 
 @pytest.mark.parametrize(

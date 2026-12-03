@@ -299,6 +299,8 @@ For native incremental audio and partial transcripts, see
 
 `serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`.
 
+`serve` accepts any client by default. To require an API key, set `SPEECH_TO_SPEECH_API_KEY` (or pass `--api_key`, or set `runtime.server.api_key` in a [YAML configuration](./docs/configuration.md)). Every HTTP request and WebSocket handshake must then send `Authorization: Bearer <key>`, which the OpenAI Python SDK sends from its `api_key` and `talk` sends from `--api-key`, or, from a browser, the `openai-insecure-api-key.<key>` WebSocket subprotocol. Anything else gets HTTP 401. `local` never asks for a key.
+
 The command only decides how the server and client run. Where replies are generated is set by `--llm_backend`, which is local by default for every command.
 
 The packaged `local` client buffers 196 ms of received audio when using the
@@ -404,7 +406,7 @@ With `--enable_llm_proxy`, the realtime server also exposes the remote LLM it is
 * `POST /v1/chat/completions` when running `--llm_backend chat-completions`
 * `POST /v1/responses` when running `--llm_backend responses-api`
 
-The server performs no authentication and no throttling of its own. Enable the proxy only on a trusted network, or deploy the server behind a gateway that owns access control. The s2s-endpoint compute replica is such a gateway: it opens these paths only to clients that created their session with an HF token, checks the API key against that token, and applies a rate limit per user. Point the stock OpenAI SDK at whichever host you talk to; this server ignores the API key (a gateway in front decides what it must be):
+The server performs no throttling of its own, and no authentication unless it was started with an [API key](#commands). Enable the proxy only on a trusted network, with an API key, or behind a gateway that owns access control. The s2s-endpoint compute replica is such a gateway: it opens these paths only to clients that created their session with an HF token, checks the API key against that token, and applies a rate limit per user. Point the stock OpenAI SDK at whichever host you talk to; without its own API key this server ignores the one the client sends (a gateway in front decides what it must be):
 
 ```python
 from openai import OpenAI
