@@ -46,6 +46,14 @@ ORUKEET_TEXT_DETECTION_LANGUAGES = (
     "lt",
 )
 PARAKEET_TDT_LANGUAGES = tuple(code for code in ORUKEET_TEXT_DETECTION_LANGUAGES if code != "el")
+# The 25 languages listed on the nvidia/parakeet-tdt-0.6b-v3 model card. This is what the
+# checkpoint recognizes, which is not the same as the text detector's candidate list above.
+PARAKEET_TDT_V3_RECOGNITION_LANGUAGES = frozenset(
+    {
+        "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it",
+        "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk",
+    }
+)  # fmt: skip
 
 _LINGUA_CODE_MAP = {"no": "nb"}
 _WARMUP_TEXTS = (
