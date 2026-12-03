@@ -983,3 +983,18 @@ def test_parse_arguments_maps_request_timeout_for_responses_api():
 
     assert args.llm_backend.name == "responses-api"
     assert args.llm_backend.config["request_timeout_s"] == 90.0
+
+
+def test_deprecated_init_chat_role_is_accepted_and_warns(caplog):
+    with caplog.at_level("WARNING"):
+        args = parse_arguments(["--init_chat_role", "system"])
+
+    assert args.module_kwargs is not None
+    assert any("--init_chat_role is deprecated" in record.message for record in caplog.records)
+
+
+def test_init_chat_role_does_not_warn_when_unset(caplog):
+    with caplog.at_level("WARNING"):
+        ResponsesApiLanguageModelHandlerArguments()
+
+    assert not any("init_chat_role" in record.message for record in caplog.records)
