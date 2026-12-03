@@ -193,3 +193,23 @@ def test_server_config_is_private_and_points_speech_at_the_stand_in(tmp_path, mo
     assert config["openai_tts_base_url"] == config["openai_stt_base_url"] == "http://127.0.0.1:9999/v1"
     assert config["responses_api_api_key"] == "secret-value"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("candidate_set", ["conversations", "first-turns", None])
+def test_compare_cli_warns_only_for_different_declared_scenario_sets(tmp_path, capsys, candidate_set):
+    counts = summarize([])
+    before = tmp_path / "before.json"
+    after = tmp_path / "after.json"
+    before.write_text(json.dumps({"label": "before", "summary": counts, "scenario_set": "first-turns"}))
+    candidate = {"label": "after", "summary": counts}
+    if candidate_set is not None:
+        candidate["scenario_set"] = candidate_set
+    after.write_text(json.dumps(candidate))
+
+    assert main(["compare", str(before), str(after)]) == 0
+    output = capsys.readouterr().out
+    assert "| Metric | before | after |" in output
+    if candidate_set == "conversations":
+        assert "before uses scenario set 'first-turns', while after uses 'conversations'" in output
+    else:
+        assert "WARNING:" not in output
