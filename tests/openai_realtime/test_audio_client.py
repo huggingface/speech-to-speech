@@ -2194,7 +2194,7 @@ def test_voice_status_is_rewritten_in_place_below_the_conversation():
     from rich.console import Console
 
     output = StringIO()
-    terminal = Console(file=output, force_terminal=True, no_color=True, width=40)
+    terminal = Console(file=output, force_terminal=True, no_color=True, width=40, height=25)
     renderer = _FriendlyEventRenderer(conversation_only=True, console=terminal)
     renderer.show_status("Voice [1/38]: default")
     renderer.show_status("Voice [2/38]: Zoey — switching")
@@ -2323,7 +2323,8 @@ def _terminal_renderer(width=40):
     from rich.console import Console
 
     output = StringIO()
-    terminal = Console(file=output, force_terminal=True, no_color=True, width=width)
+    # Rich falls back to 80 columns on TERM=dumb unless both dimensions are given.
+    terminal = Console(file=output, force_terminal=True, no_color=True, width=width, height=25)
     return _FriendlyEventRenderer(conversation_only=True, console=terminal), output
 
 

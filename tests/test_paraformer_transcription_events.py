@@ -46,6 +46,22 @@ def test_setup_extracts_language_from_model_name(monkeypatch, model_name, expect
     assert handler.language == expected
 
 
+@pytest.mark.parametrize("model_name", ["paraformer-zh", "funasr/paraformer-en", "TMPDIR/paraformer-zh"])
+def test_setup_passes_the_full_checkpoint_to_funasr(monkeypatch, tmp_path, model_name):
+    """#929: a local directory or namespaced ID must reach FunASR unchanged."""
+    model_name = model_name.replace("TMPDIR", str(tmp_path))
+    fake_model = MagicMock()
+    fake_model.generate.return_value = [{"text": "warmup"}]
+    fake_funasr = MagicMock()
+    fake_funasr.AutoModel = MagicMock(return_value=fake_model)
+    monkeypatch.setitem(sys.modules, "funasr", fake_funasr)
+
+    handler = object.__new__(ParaformerSTTHandler)
+    handler.setup(model_name=model_name, device="cpu")
+
+    fake_funasr.AutoModel.assert_called_once_with(model=model_name, device="cpu")
+
+
 def test_progressive_paraformer_transcription_is_partial(monkeypatch):
     monkeypatch.setattr(paraformer_handler.console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(paraformer_handler.torch.mps, "empty_cache", lambda: None)
