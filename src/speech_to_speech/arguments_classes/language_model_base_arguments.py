@@ -8,7 +8,6 @@ from speech_to_speech.arguments_classes._fields import option
 class LanguageModelBaseArguments:
     model_name: str = option("Qwen/Qwen3.5-4B", "The pretrained language model to use.")
     user_role: str = option("user", "Role assigned to the user in the chat context. Default is 'user'.")
-    init_chat_role: str = option("system", "Initial role for setting up the chat context. Default is 'system'.")
     init_chat_prompt: str = option(
         "You are a helpful and friendly AI assistant. You are polite, respectful, and aim to provide concise responses of less than 20 words.",
         "The initial chat prompt to establish context for the language model.",
