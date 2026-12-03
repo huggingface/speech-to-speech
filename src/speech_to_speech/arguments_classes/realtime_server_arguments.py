@@ -20,7 +20,9 @@ class RealtimeServerArguments:
             "help": "API key that every HTTP request and WebSocket handshake must present, as "
             "'Authorization: Bearer <key>' or the 'openai-insecure-api-key.<key>' WebSocket subprotocol. "
             "When unset, SPEECH_TO_SPEECH_API_KEY is used; prefer the variable, since command lines are "
-            "visible to other local users. Default is None: no authentication."
+            "visible to other local users. Use letters, digits and !#$%%&'*+-.^_`|~ only, for example "
+            "the output of `openssl rand -hex 32`; an empty key or other characters stop serve at startup. "
+            "Default is None: no authentication."
         },
     )
 

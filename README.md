@@ -301,6 +301,8 @@ For native incremental audio and partial transcripts, see
 
 `serve` accepts any client by default. To require an API key, set `SPEECH_TO_SPEECH_API_KEY` (or pass `--api_key`, or set `runtime.server.api_key` in a [YAML configuration](./docs/configuration.md)). Every HTTP request and WebSocket handshake must then send `Authorization: Bearer <key>`, which the OpenAI Python SDK sends from its `api_key` and `talk` sends from `--api-key`, or, from a browser, the `openai-insecure-api-key.<key>` WebSocket subprotocol. Anything else gets HTTP 401. `local` never asks for a key.
 
+Generate the key with `openssl rand -hex 32`. Browsers only send subprotocols made of letters, digits and ``!#$%&'*+-.^_`|~``, so `serve` refuses to start with a key that has any other character (for example the `/` and `=` of base64), and with a key that is set but empty, such as a secret that did not reach the container.
+
 The command only decides how the server and client run. Where replies are generated is set by `--llm_backend`, which is local by default for every command.
 
 The packaged `local` client buffers 196 ms of received audio when using the

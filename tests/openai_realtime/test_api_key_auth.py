@@ -214,9 +214,46 @@ async def test_handshake_is_closed_with_policy_violation_without_denial_extensio
     assert [(message["type"], message.get("code")) for message in sent] == [("websocket.close", 1008)]
 
 
-def test_middleware_requires_a_key():
+@pytest.mark.parametrize("api_key", ["", "chave-ação", "abc,def"])
+def test_middleware_requires_a_valid_key(api_key):
     with pytest.raises(ValueError):
-        APIKeyMiddleware(lambda scope, receive, send: None, api_key="")
+        APIKeyMiddleware(lambda scope, receive, send: None, api_key=api_key)
+
+
+async def _reject_http_directly(path: str) -> None:
+    async def route(scope, receive, send):
+        raise AssertionError("the route must not run")
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        pass
+
+    scope = {"type": "http", "method": "GET", "path": path, "headers": [], "client": ("127.0.0.1", 50000)}
+    await APIKeyMiddleware(route, api_key=SECRET)(scope, receive, send)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Servers hand the middleware a percent-decoded path, so a client
+        # controls every character in it, line breaks included.
+        pytest.param("/\nforged CRITICAL line", id="line-feed"),
+        pytest.param("/\r\nforged CRITICAL line", id="carriage-return"),
+        pytest.param("/" + "a" * 10_000, id="long"),
+    ],
+)
+async def test_rejection_log_keeps_one_bounded_line(caplog, path):
+    caplog.set_level(logging.WARNING, logger="speech_to_speech.api.openai_realtime.auth")
+
+    await _reject_http_directly(path)
+
+    [record] = caplog.records
+    message = record.getMessage()
+    assert "\n" not in message
+    assert "\r" not in message
+    assert len(message) < 400
 
 
 # ---------------------------------------------------------------------------
@@ -231,12 +268,47 @@ def test_middleware_requires_a_key():
         pytest.param(None, {API_KEY_ENV: "from-env"}, "from-env", id="env-fallback"),
         pytest.param(None, {API_KEY_ENV: "from-env\n"}, "from-env", id="env-trailing-newline"),
         pytest.param(None, {}, None, id="unset"),
-        pytest.param("", {API_KEY_ENV: ""}, None, id="empty"),
-        pytest.param("  ", {}, None, id="blank"),
+        pytest.param("sk-AZaz09!#$%&'*+.^_`|~", {}, "sk-AZaz09!#$%&'*+.^_`|~", id="every-token-character"),
     ],
 )
 def test_resolve_api_key(configured, environ, expected):
     assert resolve_api_key(configured, environ) == expected
+
+
+@pytest.mark.parametrize(
+    ("configured", "environ"),
+    [
+        # A key that was asked for but came out empty (a missing secret, an
+        # unset variable in a compose file) must not start an open server.
+        pytest.param("", {}, id="empty-option"),
+        pytest.param("  ", {}, id="blank-option"),
+        pytest.param("  ", {API_KEY_ENV: "from-env"}, id="blank-option-with-env"),
+        pytest.param("", {API_KEY_ENV: "from-env"}, id="empty-option-with-env"),
+        pytest.param(None, {API_KEY_ENV: ""}, id="empty-env"),
+        pytest.param(None, {API_KEY_ENV: " \n"}, id="blank-env"),
+    ],
+)
+def test_resolve_api_key_refuses_a_blank_key(configured, environ):
+    with pytest.raises(ValueError, match="empty"):
+        resolve_api_key(configured, environ)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        # Clients cannot send these: HTTP libraries refuse non-ASCII header
+        # values, and browsers only accept tokens as WebSocket subprotocols.
+        pytest.param("chave-ação", id="non-ascii"),
+        pytest.param("abc,def", id="comma"),
+        pytest.param("abc/def+ghi=", id="base64"),
+        pytest.param("two words", id="space"),
+        pytest.param("tab\tkey", id="control"),
+    ],
+)
+def test_resolve_api_key_refuses_a_key_clients_cannot_send(key):
+    with pytest.raises(ValueError, match="openssl rand -hex 32") as refused:
+        resolve_api_key(key, {})
+    assert key not in str(refused.value)
 
 
 def test_resolve_api_key_reads_the_process_environment(monkeypatch):

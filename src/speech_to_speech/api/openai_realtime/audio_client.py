@@ -34,6 +34,7 @@ from rich.cells import cell_len
 from rich.console import Console
 from websockets.exceptions import ConnectionClosed
 
+from speech_to_speech.api.openai_realtime.auth import is_refused_handshake
 from speech_to_speech.api.openai_realtime.echo_canceller import EchoCanceller
 from speech_to_speech.api.openai_realtime.tool_followup import (
     TOOL_FOLLOWUP_BATCH_PENDING,
@@ -1661,7 +1662,12 @@ async def listen_and_play_realtime(
             except Exception as exc:
                 if stop_event.is_set():
                     return
-                if connected or time.monotonic() - retry_started >= config.connection_retry_timeout_s:
+                # A refused key will not change on retry, unlike a server that is still starting.
+                if (
+                    connected
+                    or is_refused_handshake(exc)
+                    or time.monotonic() - retry_started >= config.connection_retry_timeout_s
+                ):
                     raise
                 logger.debug("Realtime loopback server is not ready yet: %s", exc)
                 await asyncio.sleep(0.1)

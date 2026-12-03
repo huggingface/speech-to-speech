@@ -244,6 +244,24 @@ def test_server_api_key_falls_back_to_the_environment(config, builder, monkeypat
     local.stop()
 
 
+@pytest.mark.parametrize("secret", ["", "abc/def="])
+def test_unusable_yaml_api_key_is_refused_before_loading_models(tmp_path, builder, monkeypatch, secret):
+    # A secret that arrives empty must not start an open server, and the
+    # mistake should surface before any model is loaded.
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(BASE + "runtime:\n  server: {api_key: {env: SERVER_KEY_FOR_TEST}}\n")
+    config = resolve_config(load_config(path), include_client=True, environ={"SERVER_KEY_FOR_TEST": secret})
+    config.pipelines = {"primary": config.pipelines["primary"]}
+
+    with pytest.raises(ConfigurationError):
+        runtime.build_configured_server(config, Event())
+    assert builder == []
+    local = runtime.build_configured_server(config, Event(), local=True)
+    assert local.server.api_key is None
+    local.stop()
+
+
 @pytest.mark.parametrize(
     "settings,conversation_only",
     [

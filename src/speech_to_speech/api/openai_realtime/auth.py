@@ -13,30 +13,61 @@ presented key is ever logged.
 import hmac
 import logging
 import os
+import re
 from collections.abc import Mapping
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocket
+from websockets.exceptions import InvalidStatus
 
 logger = logging.getLogger(__name__)
 
 API_KEY_ENV = "SPEECH_TO_SPEECH_API_KEY"
 API_KEY_SUBPROTOCOL_PREFIX = "openai-insecure-api-key."
 _WEBSOCKET_DENIAL_EXTENSION = "websocket.http.response"
+# RFC 9110 token characters: the only ones a browser accepts in a WebSocket
+# subprotocol, and all of them are safe in an Authorization header.
+_API_KEY_PATTERN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Statuses of a handshake that the server refused rather than failed to answer:
+# 401 from this middleware, 403 from servers without the denial extension.
+_REFUSED_HANDSHAKE_STATUSES = (401, 403)
+
+
+def validate_api_key(key: str) -> str:
+    """Return *key* if every client can present it, else raise ``ValueError``.
+
+    The messages never include the key.
+    """
+    if not key:
+        raise ValueError(f"The API key is set but empty; unset it (and {API_KEY_ENV}) to run without authentication.")
+    if not _API_KEY_PATTERN.fullmatch(key):
+        raise ValueError(
+            "The API key may only use letters, digits and !#$%&'*+-.^_`|~, which every client can send; "
+            "generate one with `openssl rand -hex 32`."
+        )
+    return key
 
 
 def resolve_api_key(configured: str | None, environ: Mapping[str, str] | None = None) -> str | None:
-    """Return the configured key, else ``SPEECH_TO_SPEECH_API_KEY``.
+    """Return the configured key, else ``SPEECH_TO_SPEECH_API_KEY``, else ``None``.
 
-    Surrounding whitespace is dropped, and an empty result means no key, so an
-    empty variable or option leaves authentication off instead of accepting an
-    empty token.
+    Only a key that is absent everywhere leaves authentication off. Surrounding
+    whitespace is dropped, and a key that is set but blank (a missing secret, an
+    unset variable in a compose file) raises instead of starting an open
+    server, as does a key that clients cannot send.
     """
     env = os.environ if environ is None else environ
-    key = (configured or env.get(API_KEY_ENV) or "").strip()
-    return key or None
+    key = configured if configured is not None else env.get(API_KEY_ENV)
+    if key is None:
+        return None
+    return validate_api_key(key.strip())
+
+
+def is_refused_handshake(exc: BaseException) -> bool:
+    """Whether a client's WebSocket handshake error is a refusal that retrying will not fix."""
+    return isinstance(exc, InvalidStatus) and exc.response.status_code in _REFUSED_HANDSHAKE_STATUSES
 
 
 def _presented_keys(scope: Scope) -> list[str]:
@@ -63,15 +94,14 @@ class APIKeyMiddleware:
     """
 
     def __init__(self, app: ASGIApp, api_key: str) -> None:
-        if not api_key:
-            raise ValueError("APIKeyMiddleware requires a non-empty API key")
         self.app = app
-        self._api_key = api_key.encode()
+        self._api_key = validate_api_key(api_key).encode("ascii")
 
     def _is_authorized(self, scope: Scope) -> bool:
-        # Bytes keep compare_digest valid for any header value; on two str
-        # arguments it raises TypeError for non-ASCII input.
-        return any(hmac.compare_digest(key.encode(), self._api_key) for key in _presented_keys(scope))
+        # Starlette decodes header values as latin-1, so encoding back gives the
+        # exact bytes the client sent. Comparing bytes also keeps compare_digest
+        # from raising TypeError on non-ASCII input.
+        return any(hmac.compare_digest(key.encode("latin-1"), self._api_key) for key in _presented_keys(scope))
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket") or self._is_authorized(scope):
@@ -79,9 +109,13 @@ class APIKeyMiddleware:
             return
 
         client = scope.get("client")
+        # The path arrives percent-decoded and is chosen by an unauthenticated
+        # client: %r escapes line breaks, and the precision caps its length.
         logger.warning(
-            f"Rejected unauthenticated {scope['type']} request to {scope['path']} "
-            f"from {client[0] if client else 'unknown client'}"
+            "Rejected unauthenticated %s request to %.200r from %.100r",
+            scope["type"],
+            scope["path"],
+            client[0] if client else "unknown client",
         )
         response = JSONResponse(
             {

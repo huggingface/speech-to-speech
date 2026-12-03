@@ -200,8 +200,25 @@ def test_serve_reads_the_api_key_from_the_flag_or_the_environment(monkeypatch):
     assert parse_arguments(["--api_key", "flag-key"], command="serve").realtime_server_kwargs.api_key == "flag-key"
 
 
-def test_local_keeps_its_loopback_server_open(monkeypatch):
-    monkeypatch.setenv(API_KEY_ENV, "env-key")
+@pytest.mark.parametrize(
+    ("argv", "environ_value"),
+    [
+        pytest.param(["--api_key", ""], None, id="empty-flag"),
+        pytest.param([], "", id="empty-environment"),
+        pytest.param(["--api_key", "abc/def="], None, id="flag-clients-cannot-send"),
+    ],
+)
+def test_serve_refuses_to_start_with_an_unusable_api_key(monkeypatch, argv, environ_value):
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    if environ_value is not None:
+        monkeypatch.setenv(API_KEY_ENV, environ_value)
+    with pytest.raises(ValueError, match="API key"):
+        parse_arguments(argv, command="serve")
+
+
+@pytest.mark.parametrize("environ_value", ["env-key", ""])
+def test_local_keeps_its_loopback_server_open(monkeypatch, environ_value):
+    monkeypatch.setenv(API_KEY_ENV, environ_value)
     assert parse_arguments([], command="local").realtime_server_kwargs.api_key is None
     with pytest.raises(ValueError, match="api_key"):
         parse_arguments(["--api_key", "flag-key"], command="local")

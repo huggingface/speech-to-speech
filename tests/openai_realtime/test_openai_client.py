@@ -17,6 +17,7 @@ the beta path expects the older ``response.audio.delta`` variants.
 import asyncio
 import base64
 import json
+import logging
 import socket
 import sys
 import threading
@@ -1115,6 +1116,23 @@ class TestSDKApiKey:
                 pass
         assert refused.value.response.status_code == 401
         assert keyed_server_env.unit.session is None
+
+    @pytest.mark.asyncio
+    async def test_packaged_client_stops_at_the_first_401(self, keyed_server_env, caplog):
+        # A refused key is permanent, so the client must not keep retrying it
+        # until connection_retry_timeout_s like a server that is still starting.
+        caplog.set_level(logging.WARNING, logger="speech_to_speech.api.openai_realtime.auth")
+        config = RealtimeAudioClientConfig(
+            url=f"ws://127.0.0.1:{keyed_server_env.port}/v1/realtime",
+            api_key="wrong-key",
+            connection_retry_timeout_s=30.0,
+        )
+
+        with pytest.raises(InvalidStatus) as refused:
+            await asyncio.wait_for(listen_and_play_realtime(config), timeout=10.0)
+
+        assert refused.value.response.status_code == 401
+        assert len([r for r in caplog.records if r.getMessage().startswith("Rejected unauthenticated")]) == 1
 
     @pytest.mark.asyncio
     async def test_browser_subprotocol_key_opens_a_session(self, keyed_server_env):
