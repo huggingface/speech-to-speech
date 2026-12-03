@@ -13,6 +13,7 @@ from threading import Event, Thread
 import httpx2
 import numpy as np
 import pytest
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
 from speech_to_speech.backend_registry import TTS_BACKENDS, HandlerContext, create_backend_handler
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -362,6 +363,18 @@ def test_failures_are_attributed_and_do_not_become_success(monkeypatch, body, co
     ) == [AUDIO_RESPONSE_DONE]
     list(handler.process(TTSInput(text="Next response", response_key="response-2")))
     assert len(requests) == 2
+
+
+def test_http_rejection_does_not_hint_at_openai_voice_flags(monkeypatch):
+    _transport(monkeypatch, b"unknown voice", content_type="text/plain", status_code=400)
+    handler = _handler()
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": "Aiden"}})
+
+    list(handler.process(TTSInput(text="Hello", response=response, response_key="response-1")))
+
+    failure = handler.queue_out.get_nowait()
+    assert isinstance(failure, ResponseFailedEvent)
+    assert failure.message == "speech server returned HTTP 400"
 
 
 def test_worker_preserves_audio_and_completion_identity(monkeypatch):
