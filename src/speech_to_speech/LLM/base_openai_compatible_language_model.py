@@ -327,6 +327,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self._prefetch_worker_slots = BoundedSemaphore(PREFETCH_PROVIDER_WORKER_LIMIT)
         self._prefetch_workers_lock = Lock()
         self._prefetch_workers: set[Thread] = set()
+        self._detached_streaming: dict[Thread, tuple[asyncio.Runner | None, AsyncOpenAI | None]] = {}
         self.compactor = build_compactor(self._build_compaction_generate_fn()) if compact_history else None
         self.warmup()
 
@@ -468,17 +469,21 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self._async_runner = None
         self._async_client = None
         try:
-            if runner is not None:
-                try:
-                    if client is not None:
-                        runner.run(client.close())
-                finally:
-                    runner.close()
+            self._close_streaming_client(runner, client)
         finally:
             client = getattr(self, "client", None)
             if client is not None:
                 del self.client
                 client.close()
+
+    @staticmethod
+    def _close_streaming_client(runner: asyncio.Runner | None, client: AsyncOpenAI | None) -> None:
+        if runner is not None:
+            try:
+                if client is not None:
+                    runner.run(client.close())
+            finally:
+                runner.close()
 
     # ── speculative-turn / cancellation gating ─────────────────────────────────
 
@@ -515,7 +520,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 worker = current_thread()
                 with self._prefetch_workers_lock:
                     self._prefetch_workers.discard(worker)
-                self._prefetch_worker_slots.release()
+                    detached = self._detached_streaming.pop(worker, None)
+                try:
+                    if detached is not None:
+                        self._close_streaming_client(*detached)
+                except Exception:
+                    logger.exception("Failed to close a detached streaming client")
+                finally:
+                    self._prefetch_worker_slots.release()
 
         worker = Thread(target=run, name=name, daemon=True)
         with self._prefetch_workers_lock:
@@ -723,13 +735,22 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 # loop is free for the next request.
                 worker.join(PREFETCH_WORKER_RELEASE_TIMEOUT_S)
                 if worker.is_alive():
-                    self._replace_streaming_client()
+                    self._replace_streaming_client(worker)
 
-    def _replace_streaming_client(self) -> None:
-        """Leave the loop and client to a worker that has not let go of them."""
+    def _replace_streaming_client(self, worker: Thread) -> None:
+        """Hand the loop and client to a worker that has not let go of them.
+
+        The worker closes them when it exits.
+        """
         logger.error("A prefetch worker is still using the streaming client; later requests get a new one")
+        runner, client = self._async_runner, self._async_client
         self._async_runner = None
         self._async_client = None
+        with self._prefetch_workers_lock:
+            if worker in self._prefetch_workers:
+                self._detached_streaming[worker] = (runner, client)
+                return
+        self._close_streaming_client(runner, client)
 
     def _turn_output_allowed(
         self, turn_id: str | None, turn_revision: int | None, *, hold_for_grace: bool = True
