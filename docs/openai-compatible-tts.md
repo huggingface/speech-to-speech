@@ -87,6 +87,11 @@ speech-to-speech local \
   --openai_tts_voice_override narrator
 ```
 
+If the server answers HTTP 400, 404 or 422 to a request that used a client-requested
+voice, the failure message names that voice and points to `--openai_tts_voice` and
+`--openai_tts_voice_override`. It is only a hint, because the status code alone does
+not prove that the voice was the cause.
+
 ## Playback buffering
 
 Sometimes the first audio chunks arrive unevenly: an initial burst can be
