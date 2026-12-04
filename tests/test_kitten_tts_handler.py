@@ -265,7 +265,7 @@ def test_generation_errors_use_base_handler_privacy_gate(caplog, enabled):
     handler.pipeline_index = None
     handler.queue_in = Queue()
     handler.queue_out = Queue()
-    handler._times = []
+    handler._last_time = 0.0
     handler.queue_in.put(TTSInput(text="Hello"))
     handler.queue_in.put(PIPELINE_END)
     set_log_transcripts(enabled)

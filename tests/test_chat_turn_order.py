@@ -211,7 +211,7 @@ def test_next_worker_request_reads_accepted_history_before_audio_finishes(monkey
     handler.queue_in, handler.queue_out = Queue(), Queue()
     handler.stop_event = Event()
     handler.pipeline_index = None
-    handler._times = []
+    handler._last_time = 0.0
     logical_events = Queue()
     processor = object.__new__(LMOutputProcessor)
     processor.setup(speculative_turns=tracker, text_output_queue=logical_events)
