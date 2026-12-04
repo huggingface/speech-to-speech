@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from queue import Empty, Queue
 from threading import Event as ThreadingEvent
@@ -16,12 +16,14 @@ from openai.types.realtime import (
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
     InputAudioBufferCommitEvent,
+    InputAudioBufferTimeoutTriggered,
     OutputAudioBufferClearEvent,
     ResponseCancelEvent,
     ResponseCreateEvent,
     SessionUpdateEvent,
 )
 
+from speech_to_speech.api.openai_realtime.idle_timer import idle_response_params
 from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig, mount_llm_proxy
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
 from speech_to_speech.api.openai_realtime.service import (
@@ -55,6 +57,7 @@ from speech_to_speech.pipeline.log_context import pipeline_log_ctx
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
 from speech_to_speech.pipeline.speculative_turns import TurnOutputHeld
 from speech_to_speech.pipeline.transcript_logging import log_exception
+from speech_to_speech.utils.utils import _generate_id
 
 # aiortc (the 'webrtc' extra) is optional. Import it here, at module load,
 # rather than lazily in the calls endpoint: the av/cryptography C extensions
@@ -82,6 +85,9 @@ SEND_LOOP_WAIT_TIMEOUT_S = 1.0
 # write (response announcement, speculative reopen grace), so re-check them at
 # the old poll cadence instead of the idle safety net (#692).
 SEND_LOOP_HOLD_RETRY_S = 0.01
+# While model audio is still playing, the idle window keeps restarting; how
+# often the loop re-checks whether playback has ended.
+IDLE_PLAYBACK_RECHECK_S = 0.05
 # How often the WebSocket receive loop stops waiting for the client to check
 # whether the server is shutting down.
 CLIENT_RECEIVE_POLL_S = 0.1
@@ -383,6 +389,8 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
         # Already released (e.g. duplicate close callbacks racing).
         return
     old_session.released_at = time.monotonic()
+    # The caller is gone: any pending prompt would be sent to a closed socket.
+    unit.idle_timer.disarm()
     # The send loop can be parked on output from an unclaimed internal
     # prefetch or a suspended reply. Invalidate that response while its
     # connection state is still registered, and drop the per-session held item
@@ -415,6 +423,109 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
     task = asyncio.create_task(_release_unit_after_drain(unit, old_session, session_id))
     _release_tasks.add(task)
     task.add_done_callback(_release_tasks.discard)
+
+
+def _arm_idle_timer(unit: PipelineUnit, session_id: str | None) -> None:
+    """Start the idle window now that the model has stopped speaking.
+
+    Called from both response-complete paths: a stale response still ends the
+    model's audio, so the caller is just as silent afterwards.
+    """
+    session = unit.session
+    if not session_id or session is None or session.released_at is not None:
+        return
+    try:
+        cfg = unit.service._state(session_id).runtime_config
+    except KeyError:  # Unregistered while the unit drains.
+        return
+    unit.idle_timer.arm(time.monotonic(), cfg.idle_timeout_ms)
+
+
+async def _check_idle_timeout(
+    unit: PipelineUnit,
+    session: SessionState | None,
+    transport: SessionTransport,
+    templates: Sequence[str] | None = None,
+) -> None:
+    """Check in on the caller once they have been silent for the idle timeout.
+
+    The window is held, restarting from now, while the client still plays model
+    audio, the caller is mid-turn, or a tool call awaits its output. OpenAI counts it from the end of playback,
+    and a cancelled response still completes, and so re-arms the timer, while
+    the caller who interrupted it is talking.
+    """
+    if session is None or not session.session_id or session.released_at is not None or not unit.idle_timer.armed:
+        return
+    try:
+        st = unit.service._state(session.session_id)
+    except KeyError:  # Unregistered while the unit drains.
+        return
+    now = time.monotonic()
+    if (
+        transport.has_pending_audio()
+        or st.current_input_item_id is not None
+        or st.pending_input_terminals
+        # A check-in would take the turn the tool's follow-up needs.
+        or st.runtime_config.chat.has_pending_tool_calls()
+    ):
+        unit.idle_timer.arm(now, st.runtime_config.idle_timeout_ms)
+    elif unit.idle_timer.expired_at(now, st.in_response or st.response_pending):
+        await _fire_idle_timeout(unit, session.session_id, transport, templates)
+
+
+async def _fire_idle_timeout(
+    unit: PipelineUnit,
+    session_id: str,
+    transport: SessionTransport,
+    templates: Sequence[str] | None = None,
+) -> None:
+    """Prompt a caller who has gone quiet, per turn_detection.idle_timeout_ms.
+
+    Mirrors OpenAI: announce the timeout, then create a response. Nothing is
+    committed: the input stream feeds VAD directly, so no audio is buffered.
+    """
+    service = unit.service
+    st = service._state(session_id)
+    silent_ms = unit.idle_timer.silent_span_ms(time.monotonic())
+    end_ms = int(st.input_buffer_ms)
+    start_ms = max(0, end_ms - silent_ms)
+
+    await transport.send_events(
+        [
+            InputAudioBufferTimeoutTriggered(
+                type="input_audio_buffer.timeout_triggered",
+                event_id=service._next_event_id(),
+                item_id=st.current_item_id or _generate_id("item"),
+                audio_start_ms=start_ms,
+                audio_end_ms=end_ms,
+            )
+        ]
+    )
+    session = unit.session
+    if session is None or session.released_at is not None or session.session_id != session_id:
+        return  # Released while the event was sent: nothing may be queued after cleanup.
+
+    # Steer this one response: with no new input the model tends to restate
+    # its previous turn rather than check in.
+    result = service.handle_response_create(
+        session_id,
+        ResponseCreateEvent(
+            type="response.create",
+            response=idle_response_params(st.runtime_config.session.instructions, templates),
+        ),
+    )
+    if result is not None:
+        response_key = st.current_response_key
+        if result.type != "error":
+            unit.cancel_scope.new_response()
+        await transport.send_events([result])
+        if result.type == "response.created":
+            # handle_response_create held this response's output back until its
+            # response.created reached the client. Releasing the barrier is what
+            # lets the send loop emit the check-in's audio — skip it and the
+            # serial output hold parks here, silencing the rest of the session.
+            service.response.mark_response_created_sent(session_id, response_key)
+    logger.info("Pipeline %d: idle timeout after %dms, prompting caller", unit.index, silent_ms)
 
 
 def _cancel_response_pipeline(unit: PipelineUnit, session_id: str) -> None:
@@ -697,6 +808,14 @@ def _send_loop_wait_timeout(unit: PipelineUnit) -> float:
         # A suspended reply is dropped at its deadline even if nothing else arrives.
         deadline = min(st.suspended.give_up_at, st.suspended.deadline or st.suspended.give_up_at)
         return min(SEND_LOOP_WAIT_TIMEOUT_S, max(SEND_LOOP_HOLD_RETRY_S, deadline - time.monotonic()))
+    idle_deadline = unit.idle_timer.deadline
+    if idle_deadline is not None:
+        # The idle check-in fires from this loop, so wake for its deadline too.
+        if session.transport is not None and session.transport.has_pending_audio():
+            # The window opens up to this late after playback ends;
+            # ask the transport for its playback end if that ever matters.
+            return IDLE_PLAYBACK_RECHECK_S
+        return min(SEND_LOOP_WAIT_TIMEOUT_S, max(SEND_LOOP_HOLD_RETRY_S, idle_deadline - time.monotonic()))
     return SEND_LOOP_WAIT_TIMEOUT_S
 
 
@@ -740,6 +859,7 @@ def create_app(
     pool: list[PipelineUnit],
     stop_event: ThreadingEvent,
     llm_proxy_config: LLMProxyConfig | None = None,
+    idle_filler_templates: Sequence[str] | None = None,
     *,
     warm_auto_language_detector: bool = False,
 ) -> FastAPI:
@@ -779,6 +899,9 @@ def create_app(
         """
         for unit in pool:
             if unit.session is None:
+                # A pooled unit outlives sessions; never inherit a deadline
+                # armed for whoever held it last.
+                unit.idle_timer.disarm()
                 unit.session = SessionState(transport=transport)
                 return unit
         return None
@@ -1157,6 +1280,9 @@ def create_app(
                             pending_items.insert(len(pending_items) if parked_index is None else parked_index, text_msg)
                             events = []
 
+                    if is_speech_start and session_id:
+                        # The caller is talking, so there is nothing to prompt about.
+                        unit.idle_timer.disarm()
                     interrupt_enabled = False
                     if isinstance(text_msg, SpeechStartedEvent) and session_id:
                         active_cfg = unit.service._state(session_id).runtime_config
@@ -1222,6 +1348,9 @@ def create_app(
                     if settled_input:
                         await transport.send_events(settled_input)
                 await _settle_suspended_reply(unit, session, transport)
+
+                if transport is not None:
+                    await _check_idle_timeout(unit, session, transport, idle_filler_templates)
 
                 try:
                     if session is not None and session.pending_output_item is not None:
@@ -1312,6 +1441,7 @@ def create_app(
                             unit.cancel_scope.response_done(audio_generation)
                             unit.should_listen.set()
                             logger.info(f"Pipeline {unit.index}: stale response complete, listening re-enabled")
+                            _arm_idle_timer(unit, session_id)
                             continue
                         if session_id is not None and _response_key_is_obsolete(unit, session_id, response_key):
                             _discard_obsolete_response_key(unit, session_id, response_key)
@@ -1326,6 +1456,7 @@ def create_app(
                         unit.cancel_scope.response_done(audio_generation)
                         unit.should_listen.set()
                         logger.info(f"Pipeline {unit.index}: response complete, listening re-enabled")
+                        _arm_idle_timer(unit, session_id)
                         continue
 
                     # SESSION_END travels from input_queue through every handler to

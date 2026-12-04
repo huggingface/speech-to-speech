@@ -20,6 +20,7 @@ from openai.types.realtime import (
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
+    InputAudioBufferTimeoutTriggered,
     OutputAudioBufferClearEvent,
     RealtimeConversationItemFunctionCall,
     RealtimeConversationItemFunctionCallOutput,
@@ -161,6 +162,7 @@ ServerEvent = Union[
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
     InputAudioBufferCommittedEvent,
+    InputAudioBufferTimeoutTriggered,
     ConversationItemCreatedEvent,
     ConversationItemDeletedEvent,
     ConversationItemRetrieved,
@@ -277,6 +279,11 @@ class ConnState(BaseModel):
     # supersedes never reaches a client that cannot retract it.
     pending_input_terminals: dict[str, PendingInputTerminal] = Field(default_factory=dict)
     input_audio_duration_s: float = 0.0
+    # Cumulative audio written to the input buffer this session. Unlike
+    # input_audio_duration_s (per-utterance, reset each item) this never
+    # resets: input_audio_buffer.timeout_triggered reports offsets measured
+    # from the beginning of the buffer.
+    input_buffer_ms: float = 0.0
     last_item_id: Optional[str] = None
     acknowledged_item_ids: list[str] = Field(default_factory=list)
     deleted_input_turn_ids: dict[str, None] = Field(default_factory=dict)

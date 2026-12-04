@@ -5120,6 +5120,22 @@ def test_interrupt_response_enabled(runtime_config, turn_detection, expected):
     assert runtime_config.interrupt_response_enabled is expected
 
 
+@pytest.mark.parametrize(
+    "turn_detection, expected",
+    [
+        pytest.param(None, None, id="no-turn-detection"),
+        pytest.param(ServerVad(type="server_vad", idle_timeout_ms=8000), 8000, id="server-vad"),
+        pytest.param(ServerVad(type="server_vad"), None, id="server-vad-unset"),
+        pytest.param({"type": "server_vad", "idle_timeout_ms": 5000}, 5000, id="dict"),
+        # OpenAI supports the idle timeout only in server_vad mode.
+        pytest.param({"type": "semantic_vad", "idle_timeout_ms": 5000}, None, id="semantic-vad-ignored"),
+    ],
+)
+def test_idle_timeout_ms(runtime_config, turn_detection, expected):
+    runtime_config.session.audio.input.turn_detection = turn_detection
+    assert runtime_config.idle_timeout_ms == expected
+
+
 # ===================================================================
 # Usage metrics tracking (tokens + audio duration)
 # ===================================================================

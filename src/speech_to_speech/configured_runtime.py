@@ -331,6 +331,7 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
             pool=next(iter(result.pools.values())),
             host="127.0.0.1" if local else args.realtime_server_kwargs.host,
             port=args.realtime_server_kwargs.port,
+            idle_filler_templates=args.realtime_server_kwargs.idle_filler_templates,
             llm_proxy_config=build_llm_proxy_config(args.module_kwargs, args.llm_backend)
             if args.module_kwargs.enable_llm_proxy
             else None,

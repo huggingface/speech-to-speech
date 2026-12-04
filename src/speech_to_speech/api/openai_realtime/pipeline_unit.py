@@ -5,6 +5,7 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from speech_to_speech.api.openai_realtime.idle_timer import IdleTimer
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.api.openai_realtime.transports import SessionTransport
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -138,6 +139,9 @@ class PipelineUnit(BaseModel):
     # output_queue and text_output_queue (both NotifyingQueue).
     output_signal: OutputSignal
     handlers: list[Any]
+    # Armed when a response finishes and the session set
+    # turn_detection.idle_timeout_ms; disarmed as soon as the caller speaks.
+    idle_timer: IdleTimer = Field(default_factory=IdleTimer)
 
     session: Optional[SessionState] = None
 

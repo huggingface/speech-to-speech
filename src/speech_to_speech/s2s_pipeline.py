@@ -819,6 +819,7 @@ def build_pipeline(
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
+        idle_filler_templates=args.realtime_server_kwargs.idle_filler_templates,
         warm_auto_language_detector=warm_auto_language_detector,
     )
 

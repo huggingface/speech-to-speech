@@ -1,5 +1,6 @@
 import logging
 import threading
+from collections.abc import Sequence
 from threading import Event
 
 import uvicorn
@@ -27,6 +28,7 @@ class RealtimeServer:
         host: str = "0.0.0.0",
         port: int = 8765,
         llm_proxy_config: LLMProxyConfig | None = None,
+        idle_filler_templates: Sequence[str] | None = None,
         *,
         warm_auto_language_detector: bool = False,
     ) -> None:
@@ -37,6 +39,7 @@ class RealtimeServer:
         self.host = host
         self.port = port
         self.llm_proxy_config = llm_proxy_config
+        self.idle_filler_templates = idle_filler_templates
         self.warm_auto_language_detector = warm_auto_language_detector
 
     def run(self) -> None:
@@ -45,6 +48,7 @@ class RealtimeServer:
             pool=self.pool,
             stop_event=self.stop_event,
             llm_proxy_config=self.llm_proxy_config,
+            idle_filler_templates=self.idle_filler_templates,
             warm_auto_language_detector=self.warm_auto_language_detector,
         )
 

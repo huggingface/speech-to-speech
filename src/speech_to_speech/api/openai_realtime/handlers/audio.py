@@ -358,6 +358,10 @@ class AudioHandler(RealtimeBaseHandler):
                 st.input_audio_resampler_rate = src_rate
             pcm_bytes = st.input_audio_resampler.push(pcm_bytes)
 
+        # Advance the session-wide buffer position before the remainder is
+        # prepended, so carried-over bytes are not counted twice.
+        st.input_buffer_ms += (len(pcm_bytes) / BYTES_PER_SAMPLE) * 1000.0 / PIPELINE_SAMPLE_RATE
+
         pcm_bytes = st.audio_remainder + pcm_bytes
 
         chunks = []

@@ -20,12 +20,14 @@ from openai.types.realtime import RealtimeConversationItemFunctionCall, Realtime
 from starlette.testclient import TestClient
 
 import speech_to_speech.api.openai_realtime.websocket_router as router_module
+from speech_to_speech.api.openai_realtime.pipeline_unit import SessionState
 from speech_to_speech.api.openai_realtime.service import CHUNK_SIZE_BYTES
 from speech_to_speech.api.openai_realtime.tool_followup import (
     TOOL_FOLLOWUP_COVERED,
     TOOL_FOLLOWUP_METADATA_KEY,
     TOOL_INPUT_METADATA_KEY,
 )
+from speech_to_speech.api.openai_realtime.transports import SessionTransport
 from speech_to_speech.api.openai_realtime.websocket_router import create_app
 from speech_to_speech.LLM.chat import make_assistant_message, make_user_message
 from speech_to_speech.LLM.language_model import LanguageModelHandler
@@ -2228,3 +2230,134 @@ def test_response_cancel_does_not_park_generation_done_during_reopen_grace():
             time.sleep(0.03)
             assert unit.session.pending_text_output_items == []
             assert router_module._send_loop_wait_timeout(unit) == router_module.SEND_LOOP_WAIT_TIMEOUT_S
+
+
+# ===================================================================
+# Idle check-in
+# ===================================================================
+
+
+class _RecordingTransport(SessionTransport):
+    kind = "websocket"
+
+    def __init__(self):
+        self.sent: list[dict] = []
+        self.playing = False
+
+    async def send_events(self, events):
+        self.sent.extend(e.model_dump() for e in events)
+
+    async def send_audio_chunk(self, service, session_id, pcm, response_key=None):
+        raise AssertionError("the idle path sends no audio itself")
+
+    def has_pending_audio(self):
+        return self.playing
+
+    def discard_pending_audio(self):
+        pass
+
+    async def close(self):
+        pass
+
+
+class TestIdleCheckIn:
+    """The check-in response must be announced like a client-requested one.
+
+    handle_response_create arms an exposure barrier
+    (`response_created_pending_key`) that keeps a response's output private
+    until its response.created has actually reached the client. Only
+    mark_response_created_sent clears it. A check-in that skips that step
+    leaves the barrier armed for good: the send loop's serial output hold
+    parks on that response's audio and every later response queues behind it,
+    so the session never speaks again.
+    """
+
+    def _session(self, idle_timeout_ms=None):
+        unit = _make_unit(0)
+        session_id = unit.service.register()
+        unit.session = SessionState(transport=_RecordingTransport(), session_id=session_id)
+        if idle_timeout_ms is not None:
+            unit.service._state(session_id).runtime_config.session.audio.input.turn_detection = {
+                "type": "server_vad",
+                "idle_timeout_ms": idle_timeout_ms,
+            }
+        return unit, unit.service, session_id
+
+    def _timed_out(self, unit):
+        """Arm a 1 ms window and let it lapse, as after a finished response."""
+        router_module._arm_idle_timer(unit, unit.session.session_id)
+        assert unit.idle_timer.armed
+        time.sleep(0.005)
+
+    def _check(self, unit):
+        transport = unit.session.transport
+        asyncio.run(router_module._check_idle_timeout(unit, unit.session, transport))
+        return [e["type"] for e in transport.sent]
+
+    def test_fires_once_the_caller_has_been_silent(self):
+        unit, _service, _session_id = self._session(idle_timeout_ms=1)
+        self._timed_out(unit)
+        assert self._check(unit)[:2] == ["input_audio_buffer.timeout_triggered", "response.created"]
+
+    def test_window_is_held_while_model_audio_still_plays(self):
+        """OpenAI counts the timeout from the end of playback, not from response.done."""
+        unit, _service, _session_id = self._session(idle_timeout_ms=1)
+        self._timed_out(unit)
+        unit.session.transport.playing = True
+        assert self._check(unit) == []
+        assert router_module._send_loop_wait_timeout(unit) == router_module.IDLE_PLAYBACK_RECHECK_S
+        unit.session.transport.playing = False
+        time.sleep(0.005)
+        assert self._check(unit)[0] == "input_audio_buffer.timeout_triggered"
+
+    def test_window_is_held_while_the_caller_is_mid_turn(self):
+        """A barge-in cancels the response, whose completion re-arms the timer while the caller still talks."""
+        unit, service, session_id = self._session(idle_timeout_ms=1)
+        service._state(session_id).current_input_item_id = "item_caller"
+        self._timed_out(unit)
+        assert self._check(unit) == []
+        assert unit.idle_timer.armed
+
+    def test_window_is_held_while_a_tool_call_awaits_its_output(self, monkeypatch):
+        """A check-in would take the turn the tool's follow-up response needs."""
+        unit, service, session_id = self._session(idle_timeout_ms=1)
+        chat = service._state(session_id).runtime_config.chat
+        monkeypatch.setattr(chat, "has_pending_tool_calls", lambda: True)
+        self._timed_out(unit)
+        assert self._check(unit) == []
+        assert unit.idle_timer.armed
+
+    def test_released_session_neither_arms_nor_fires(self):
+        unit, service, session_id = self._session(idle_timeout_ms=1)
+        self._timed_out(unit)
+        unit.session.released_at = time.monotonic()
+        assert self._check(unit) == []
+        unit.idle_timer.disarm()
+        router_module._arm_idle_timer(unit, session_id)
+        assert not unit.idle_timer.armed
+
+    def test_unregistered_session_neither_arms_nor_fires(self):
+        """A quarantined unit keeps its session while the service has forgotten it."""
+        unit, service, session_id = self._session(idle_timeout_ms=1)
+        self._timed_out(unit)
+        service.unregister(session_id)
+        assert self._check(unit) == []
+        unit.idle_timer.disarm()
+        router_module._arm_idle_timer(unit, session_id)
+        assert not unit.idle_timer.armed
+
+    def test_check_in_releases_the_output_barrier(self):
+        unit, service, session_id = self._session()
+        transport = _RecordingTransport()
+
+        asyncio.run(router_module._fire_idle_timeout(unit, session_id, transport))
+
+        assert any(e["type"] == "response.created" for e in transport.sent)
+        response_key = service._state(session_id).current_response_key
+        assert service.response.is_response_output_blocked(session_id, response_key) is False
+
+    def test_send_loop_wakes_for_the_idle_deadline(self):
+        """The check-in fires from the send loop, so its wait must not overshoot the deadline."""
+        unit, _service, _session_id = self._session()
+        unit.idle_timer.arm(time.monotonic(), 200)
+        assert router_module._send_loop_wait_timeout(unit) <= 0.2

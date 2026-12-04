@@ -179,6 +179,20 @@ class RuntimeConfig(BaseModel):
         return val if val is not None else True
 
     @property
+    def idle_timeout_ms(self) -> int | None:
+        """Silence after which the server should prompt the caller, or None.
+
+        Reads 'turn_detection.idle_timeout_ms' from the session config.
+        Returns None when unset, and for non-'server_vad' turn detection:
+        OpenAI supports the idle timeout only in server VAD mode.
+        """
+        td = _turn_detection_of(self.session)
+        if _turn_detection_value(td, "type") != "server_vad":
+            return None
+        val = _turn_detection_value(td, "idle_timeout_ms")
+        return int(val) if val is not None else None
+
+    @property
     def min_interruption_words(self) -> int | None:
         """Per-session override for false-interruption word threshold, or ``None`` for server default."""
         val = _turn_detection_value(_turn_detection_of(self.session), "min_interruption_words")

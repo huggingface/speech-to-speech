@@ -983,3 +983,24 @@ def test_parse_arguments_maps_request_timeout_for_responses_api():
 
     assert args.llm_backend.name == "responses-api"
     assert args.llm_backend.config["request_timeout_s"] == 90.0
+
+
+def test_idle_filler_templates_default_to_the_built_in_pool():
+    from speech_to_speech.api.openai_realtime.idle_timer import IDLE_TEMPLATES
+
+    assert RealtimeServerArguments().idle_filler_templates == list(IDLE_TEMPLATES)
+
+
+def test_idle_filler_templates_are_overridable_from_the_cli():
+    args = parse_arguments(
+        [
+            "--idle_filler_templates",
+            "Ahem... anyone home?",
+            "Well... shall I carry on?",
+        ]
+    )
+
+    assert args.realtime_server_kwargs.idle_filler_templates == [
+        "Ahem... anyone home?",
+        "Well... shall I carry on?",
+    ]
