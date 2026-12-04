@@ -37,8 +37,13 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{args.token_env} is not set", file=sys.stderr)
             return 2
         headers["Authorization"] = f"Bearer {token}"
+    instructions = Path(args.instructions_file).read_text().strip() if args.instructions_file else None
     config = RunnerConfig(
-        url=args.url, headers=headers, concurrency=args.concurrency, extra_instructions=args.extra_instructions
+        url=args.url,
+        headers=headers,
+        concurrency=args.concurrency,
+        extra_instructions=args.extra_instructions,
+        instructions=instructions,
     )
     started = datetime.now(timezone.utc).isoformat()
     results = asyncio.run(run_set(config, SCENARIO_SETS[args.set], args.reps, seed=args.seed))
@@ -50,6 +55,7 @@ def _run(args: argparse.Namespace) -> int:
         "started_at": started,
         "notes": args.notes,
         "extra_instructions": args.extra_instructions,
+        "instructions_file": args.instructions_file,
     }
     report = build_report(meta, results)
     Path(args.out).write_text(json.dumps(report, indent=1))
@@ -130,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--concurrency", type=int, default=3, help="keep below the server's num_pipelines")
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--token-env", help="env var holding a bearer token for the server, if it needs one")
+    run.add_argument("--instructions-file", help="text file whose content replaces the scenario instructions")
     run.add_argument(
         "--extra-instructions",
         default="",

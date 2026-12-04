@@ -168,7 +168,7 @@ def test_runner_sends_the_long_running_result_two_turns_later():
     assert (s["correct_arguments"], s["scored_argument_calls"]) == (1, 1)
 
 
-def test_runner_appends_extra_instructions_to_the_session():
+def test_runner_sends_appended_or_replaced_instructions():
     import websockets
 
     from speech_to_speech.evals.tool_conversations.scenarios import INSTRUCTIONS
@@ -180,10 +180,11 @@ def test_runner_appends_extra_instructions_to_the_session():
             url = f"ws://127.0.0.1:{ws_server.sockets[0].getsockname()[1]}"
             await run_set(RunnerConfig(url=url), ((Turn("Hi.", None),),), reps=1)
             await run_set(RunnerConfig(url=url, extra_instructions="Use tools."), ((Turn("Hi.", None),),), reps=1)
+            await run_set(RunnerConfig(url=url, instructions="You are a lamp."), ((Turn("Hi.", None),),), reps=1)
 
     asyncio.run(scenario())
     sent = [e["session"]["instructions"] for e in server.received if e["type"] == "session.update"]
-    assert sent == [INSTRUCTIONS, f"{INSTRUCTIONS} Use tools."]
+    assert sent == [INSTRUCTIONS, f"{INSTRUCTIONS} Use tools.", "You are a lamp."]
 
 
 def test_server_config_is_private_and_points_speech_at_the_stand_in(tmp_path, monkeypatch):

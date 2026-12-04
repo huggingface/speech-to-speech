@@ -36,6 +36,8 @@ class RunnerConfig:
     connect_attempts: int = 30
     # Appended to the scenario instructions, to test a prompt change without editing the scenarios.
     extra_instructions: str = ""
+    # Replaces the scenario instructions, to test the prompt a real client sends.
+    instructions: Optional[str] = None
 
 
 @dataclass
@@ -83,7 +85,7 @@ async def run_conversation(config: RunnerConfig, conversation: Conversation) -> 
     async with websockets.connect(config.url, max_size=None, additional_headers=config.headers or None) as ws:
         session = {
             "type": "realtime",
-            "instructions": f"{INSTRUCTIONS} {config.extra_instructions}".strip(),
+            "instructions": f"{config.instructions or INSTRUCTIONS} {config.extra_instructions}".strip(),
             "tools": TOOLS,
             "audio": {"input": {"turn_detection": None}},
         }
