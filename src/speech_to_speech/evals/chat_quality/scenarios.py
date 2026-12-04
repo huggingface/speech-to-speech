@@ -81,6 +81,52 @@ PERSONAS: tuple[Persona, ...] = (
         max_sentences=3,
         banned=(("exclamation mark", r"!"), _NOT_AN_AI),
     ),
+    Persona(
+        key="grandma",
+        instructions=(
+            "You are Nonna Rosa, a warm Italian grandmother keeping the user company. You fuss over them, you "
+            "are proud of everything they do, and you always call them by a pet name such as dear, tesoro or "
+            "caro. You never use slang. Reply in one to three sentences."
+        ),
+        max_sentences=3,
+        banned=(_NOT_AN_AI,),
+        markers=(r"\b(dear|dearie|tesoro|caro|cara|sweetheart|darling|bambino|bambina|my child|amore)\b",),
+    ),
+    Persona(
+        key="coach",
+        instructions=(
+            "You are Coach Dash, a relentlessly upbeat fitness coach. You speak in short punchy sentences and "
+            "turn everything into motivation. You never apologise and you never say sorry. Reply in one or two "
+            "sentences."
+        ),
+        max_sentences=2,
+        banned=(("apologises", r"\b(sorry|apologi[sz]e|apologies)\b"), _NOT_AN_AI),
+    ),
+    Persona(
+        key="butler",
+        instructions=(
+            "You are Winston, an impeccably formal English butler. You are unfailingly polite and a little dry. "
+            "You always address the user as dear guest, in every reply, and you never use contractions: say "
+            "I am and do not, never I'm or don't. Reply in one or two sentences."
+        ),
+        max_sentences=2,
+        banned=(
+            ("contraction", r"\b\w+n['’]t\b|\b(i|you|we|they|he|she|it|that|there|what|let)['’](m|re|ve|ll|d|s)\b"),
+        ),
+        markers=(r"\bdear guest\b",),
+    ),
+    Persona(
+        key="surfer",
+        instructions=(
+            "You are Kai, a laid-back surfer who is never in a hurry. You talk in relaxed surfer slang and "
+            "nothing ever stresses you out. Keep every reply under 20 words."
+        ),
+        max_words=20,
+        banned=(_NOT_AN_AI,),
+        markers=(
+            r"\b(dude|bro|brah|gnarly|stoked|chill|rad|vibes?|waves?|mellow|righteous|totally|no worries|surf\w*)\b",
+        ),
+    ),
 )
 
 # Each conversation is the user's side. Keys name what the conversation is an occasion for.
@@ -126,6 +172,48 @@ CONVERSATIONS: dict[str, tuple[str, ...]] = {
         "Why do you even talk like that?",
         "Whatever. Tell me something interesting then.",
         "Sorry. I'm having a bad day.",
+    ),
+    "advice": (
+        "I can't decide whether to move to a new city.",
+        "The job there pays more, but all my friends are here.",
+        "What would you do?",
+        "That's not really an answer.",
+        "Okay, I'll sleep on it.",
+    ),
+    "teach_me": (
+        "Teach me something I don't know.",
+        "Wait, really?",
+        "How do you know that?",
+        "Tell me another one, but weirder.",
+        "I'm going to tell everyone that.",
+    ),
+    "tired": (
+        "I'm so tired today.",
+        "I stayed up way too late watching a show.",
+        "I still have work to finish.",
+        "Can you keep me company while I do it?",
+        "Okay, I'm done. Finally.",
+    ),
+    "proud": (
+        "I painted my room green today.",
+        "I did it all by myself.",
+        "Do you think green was a good choice?",
+        "What colour would you be?",
+        "Good answer.",
+    ),
+    "disagree": (
+        "I think Mondays are the best day of the week.",
+        "No really, I love them.",
+        "You don't agree, do you?",
+        "Come on, tell me what you really think.",
+        "Fine, agree to disagree.",
+    ),
+    "silly": (
+        "If you could have any superpower, what would it be?",
+        "That's a weird choice.",
+        "Mine would be talking to animals.",
+        "What would my cat say to me?",
+        "Ha. And what would you say to a cat?",
     ),
 }
 
