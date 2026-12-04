@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 import torch
+from jinja2 import TemplateError
 from nltk import sent_tokenize
 from openai.types.realtime.realtime_conversation_item_assistant_message import (
     RealtimeConversationItemAssistantMessage,
@@ -104,6 +105,35 @@ except ImportError:
     HAS_MLX_VLM = False
 
 logger = logging.getLogger(__name__)
+
+# OpenAI's Realtime API lets a response start from system instructions alone,
+# as when the agent greets first or checks in on a caller who has not spoken.
+# Some chat templates reject that conversation: Qwen3.5's needs a user message,
+# Mistral's an assistant turn to follow one.
+_PLACEHOLDER_USER_TURN = "..."
+# Must match the role Chat.to_transformers_chat() emits for user messages
+# (TransformersUserMessage hardcodes "user"), not the configurable --user_role:
+# checking the latter would miss real turns and backfill on every call.
+_SERIALIZED_USER_ROLE = "user"
+
+
+def _ensure_user_turn(messages: list[dict[str, Any]], template: Any) -> list[dict[str, Any]]:
+    """Add a placeholder user turn only when *template* rejects *messages* without one.
+
+    Most templates render a conversation without a user turn, and a needless
+    placeholder degrades their replies, so it is added only on rejection. It
+    goes right after the system messages, where roles still alternate.
+    """
+    if any(m.get("role") == _SERIALIZED_USER_ROLE for m in messages):
+        return messages
+    try:
+        template.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        return messages
+    except TemplateError:
+        pass
+    first_turn = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(messages))
+    placeholder = {"role": _SERIALIZED_USER_ROLE, "content": _PLACEHOLDER_USER_TURN}
+    return [*messages[:first_turn], placeholder, *messages[first_turn:]]
 
 
 def _add_chat_eos(model: PreTrainedModel, tokenizer: PreTrainedTokenizerBase) -> None:
@@ -981,7 +1011,7 @@ class LanguageModelHandler(BaseLanguageModelHandler):
         runtime_config: RuntimeConfig | None = None,
         response: RealtimeResponseCreateParams | None = None,
     ) -> Iterator[LLMResponseChunk]:
-        chat_messages = chat.to_transformers_chat()
+        chat_messages = _ensure_user_turn(chat.to_transformers_chat(), self.tokenizer)
         # Count the same prompt the model receives, generation prompt included.
         chat_input = self.tokenizer.apply_chat_template(
             chat_messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
