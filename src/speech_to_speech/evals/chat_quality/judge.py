@@ -13,6 +13,8 @@ import json
 import logging
 import random
 import re
+import shlex
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Optional
 
@@ -75,6 +77,48 @@ def openai_ask(config: JudgeConfig) -> Ask:
             extra_body=config.extra_body,
         )
         return (completion.choices[0].message.content or "") if completion.choices else ""
+
+    return ask
+
+
+def command_ask(command: str, *, timeout_s: float = 300.0) -> Ask:
+    """Judge through a command-line agent instead of an API.
+
+    ``command`` is split like a shell line and run once per judgement, with ``{prompt}`` replaced by
+    the system and user text. It runs in an empty temporary directory, so an agent has no files to
+    read. If the output is a JSON object with a ``response`` field, that field is the reply;
+    otherwise the whole output is.
+    """
+    argv = shlex.split(command)
+    if not any("{prompt}" in part for part in argv):
+        raise ValueError("the judge command needs a {prompt} placeholder")
+
+    async def ask(system: str, user: str) -> str:
+        prompt = f"{system}\n\n{user}"
+        with tempfile.TemporaryDirectory() as empty:
+            process = await asyncio.create_subprocess_exec(
+                *(part.replace("{prompt}", prompt) for part in argv),
+                cwd=empty,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), timeout_s)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+                raise
+        if process.returncode != 0:
+            raise RuntimeError(f"judge command exited {process.returncode}: {stderr.decode(errors='replace')[:200]}")
+        output = stdout.decode(errors="replace")
+        try:
+            envelope = json.loads(output)
+        except json.JSONDecodeError:
+            return output
+        if isinstance(envelope, dict) and isinstance(envelope.get("response"), str):
+            return envelope["response"]
+        return output
 
     return ask
 
@@ -161,11 +205,18 @@ async def duel(
     *,
     concurrency: int = 4,
     seed: int = 0,
+    skip: set[tuple[str, str, int]] | None = None,
 ) -> list[dict[str, Any]]:
-    """One blind preference per conversation both reports completed. ``winner`` is "a", "b" or "tie"."""
+    """One blind preference per conversation both reports completed. ``winner`` is "a", "b" or "tie".
+
+    Conversations whose key is in ``skip`` are left out, so an interrupted duel can be resumed. The
+    order shown depends only on the seed and the conversation, not on what is skipped.
+    """
     by_key = {_key(row): row for row in results_b if row.get("turns")}
     pairs = [(row, by_key[_key(row)]) for row in results_a if row.get("turns") and _key(row) in by_key]
     rng = random.Random(seed)
+    ordered = [(a, b, rng.random() < 0.5) for a, b in pairs]
+    todo = [job for job in ordered if _key(job[0]) not in (skip or set())]
     outcomes: list[dict[str, Any]] = []
 
     def job(row_a: dict[str, Any], row_b: dict[str, Any], a_first: bool) -> Callable[[], Awaitable[None]]:
@@ -196,5 +247,5 @@ async def duel(
 
         return run
 
-    await _gather_limited([job(a, b, rng.random() < 0.5) for a, b in pairs], concurrency)
+    await _gather_limited([job(a, b, a_first) for a, b, a_first in todo], concurrency)
     return sorted(outcomes, key=lambda o: (o["persona"], o["conversation"], o["rep"]))

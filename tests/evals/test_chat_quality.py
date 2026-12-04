@@ -145,3 +145,28 @@ def test_runner_sends_the_persona_prompt_and_every_user_turn():
     assert "tools" not in server.sessions[0]
     assert [turn["reply"] for turn in row["turns"]] == [f"echo {user}" for user in CONVERSATIONS["bad_news"]]
     assert "crash" not in row
+
+
+def test_command_judge_passes_the_prompt_and_unwraps_a_response_envelope():
+    import sys
+
+    from speech_to_speech.evals.chat_quality.judge import command_ask
+
+    script = "import json,sys,os; print(json.dumps({'response': sys.argv[1][-5:] + '|' + str(len(os.listdir('.')))}))"
+    ask = command_ask(f"{sys.executable} -c {json.dumps(script)} {{prompt}}")
+    assert asyncio.run(ask("system text", "user text ends HERE!")) == "HERE!|0"
+    raw = command_ask(f"{sys.executable} -c \"import sys; print('plain ' + sys.argv[1][:6])\" {{prompt}}")
+    assert asyncio.run(raw("system", "user")).strip() == "plain system"
+
+
+def test_duel_can_skip_finished_conversations_without_changing_the_order_shown():
+    a = [_row("reachy", ["one"], rep=rep) for rep in range(10)]
+    b = [_row("reachy", ["two"], rep=rep) for rep in range(10)]
+
+    async def ask(system, user):
+        return '{"winner": "A", "reason": ""}'
+
+    full = asyncio.run(duel(a, b, ask, seed=3))
+    rest = asyncio.run(duel(a, b, ask, seed=3, skip={("reachy", "small_talk", rep) for rep in range(4)}))
+    assert [o["rep"] for o in rest] == list(range(4, 10))
+    assert rest == full[4:]

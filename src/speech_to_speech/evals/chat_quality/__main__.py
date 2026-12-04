@@ -19,7 +19,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from speech_to_speech.evals.chat_quality.judge import JudgeConfig, duel, grade, openai_ask
+from speech_to_speech.evals.chat_quality.judge import Ask, JudgeConfig, command_ask, duel, grade, openai_ask
 from speech_to_speech.evals.chat_quality.report import build_report, render_comparison, render_duel
 from speech_to_speech.evals.chat_quality.runner import RunnerConfig, run_all
 from speech_to_speech.evals.chat_quality.scenarios import CONVERSATIONS, PERSONA_BY_KEY
@@ -35,7 +35,13 @@ def _save(path: str, report: dict) -> None:
     Path(path).write_text(json.dumps(report, indent=1, ensure_ascii=False))
 
 
-def _judge_config(args: argparse.Namespace) -> JudgeConfig | None:
+def _judge(args: argparse.Namespace) -> tuple[Ask, dict] | None:
+    """The judge to ask and how to describe it in reports, or None after printing why not."""
+    if bool(args.judge_command) == bool(args.judge_model):
+        print("give exactly one of --judge-model or --judge-command", file=sys.stderr)
+        return None
+    if args.judge_command:
+        return command_ask(args.judge_command), {"command": args.judge_name or args.judge_command.split()[0]}
     key = None
     if args.judge_api_key_env:
         key = os.environ.get(args.judge_api_key_env, "").strip()
@@ -43,13 +49,8 @@ def _judge_config(args: argparse.Namespace) -> JudgeConfig | None:
             print(f"{args.judge_api_key_env} is not set", file=sys.stderr)
             return None
     extra = json.loads(args.judge_extra_body) if args.judge_extra_body else None
-    return JudgeConfig(
-        model=args.judge_model,
-        base_url=args.judge_base_url,
-        api_key=key,
-        concurrency=args.judge_concurrency,
-        extra_body=extra,
-    )
+    config = JudgeConfig(model=args.judge_model, base_url=args.judge_base_url, api_key=key, extra_body=extra)
+    return openai_ask(config), config.to_dict()
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -79,36 +80,44 @@ def _run(args: argparse.Namespace) -> int:
 
 
 def _grade(args: argparse.Namespace) -> int:
-    config = _judge_config(args)
-    if config is None:
+    judge = _judge(args)
+    if judge is None:
         return 2
+    ask, described = judge
     report = _load(args.report)
-    asyncio.run(grade(report["results"], openai_ask(config), concurrency=config.concurrency))
+    todo = [row for row in report["results"] if not row.get("grade")] if args.resume else report["results"]
+    asyncio.run(grade(todo, ask, concurrency=args.judge_concurrency))
     meta = {k: v for k, v in report.items() if k not in ("schema", "summary", "results")}
-    meta["judge"] = config.to_dict()
+    meta["judge"] = described
     report = build_report(meta, report["results"])
-    _save(args.report, report)
+    _save(args.out or args.report, report)
     print(render_comparison([report], by_persona=True))
     return 0
 
 
 def _duel(args: argparse.Namespace) -> int:
-    config = _judge_config(args)
-    if config is None:
+    judge = _judge(args)
+    if judge is None:
         return 2
+    ask, described = judge
     report_a, report_b = _load(args.report_a), _load(args.report_b)
+    done: list[dict] = []
+    if args.resume and args.out and Path(args.out).exists():
+        done = [o for o in _load(args.out)["outcomes"] if o["winner"] is not None]
     outcomes = asyncio.run(
         duel(
             report_a["results"],
             report_b["results"],
-            openai_ask(config),
-            concurrency=config.concurrency,
+            ask,
+            concurrency=args.judge_concurrency,
             seed=args.seed,
+            skip={(o["persona"], o["conversation"], o["rep"]) for o in done},
         )
     )
+    outcomes = sorted(done + outcomes, key=lambda o: (o["persona"], o["conversation"], o["rep"]))
     labels = (report_a.get("label") or "a", report_b.get("label") or "b")
     if args.out:
-        _save(args.out, {"a": labels[0], "b": labels[1], "judge": config.to_dict(), "outcomes": outcomes})
+        _save(args.out, {"a": labels[0], "b": labels[1], "judge": described, "outcomes": outcomes})
     print(render_duel(*labels, outcomes))
     return 0
 
@@ -119,7 +128,13 @@ def _compare(args: argparse.Namespace) -> int:
 
 
 def _add_judge_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--judge-model", required=True)
+    parser.add_argument("--judge-model", help="model name on an OpenAI-compatible endpoint")
+    parser.add_argument(
+        "--judge-command",
+        help="judge through a command-line agent instead: a command with a {prompt} placeholder",
+    )
+    parser.add_argument("--judge-name", help="how to name a --judge-command judge in reports")
+    parser.add_argument("--resume", action="store_true", help="only judge what has no verdict yet")
     parser.add_argument("--judge-base-url", help="OpenAI-compatible base URL, ending in /v1")
     parser.add_argument("--judge-api-key-env", help="env var holding the judge API key")
     parser.add_argument("--judge-concurrency", type=int, default=4)
@@ -149,6 +164,7 @@ def main(argv: list[str] | None = None) -> int:
 
     grade_cmd = commands.add_parser("grade", help="add judge scores to a report, in place")
     grade_cmd.add_argument("report")
+    grade_cmd.add_argument("--out", help="write the graded report here instead of in place")
     _add_judge_arguments(grade_cmd)
     grade_cmd.set_defaults(func=_grade)
 
