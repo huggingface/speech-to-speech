@@ -34,6 +34,8 @@ class RunnerConfig:
     headers: dict[str, str] = field(default_factory=dict)
     concurrency: int = 3
     connect_attempts: int = 30
+    # Appended to the scenario instructions, to test a prompt change without editing the scenarios.
+    extra_instructions: str = ""
 
 
 @dataclass
@@ -81,7 +83,7 @@ async def run_conversation(config: RunnerConfig, conversation: Conversation) -> 
     async with websockets.connect(config.url, max_size=None, additional_headers=config.headers or None) as ws:
         session = {
             "type": "realtime",
-            "instructions": INSTRUCTIONS,
+            "instructions": f"{INSTRUCTIONS} {config.extra_instructions}".strip(),
             "tools": TOOLS,
             "audio": {"input": {"turn_detection": None}},
         }

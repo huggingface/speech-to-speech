@@ -1,7 +1,7 @@
 #!/bin/bash
 # Start one model under vLLM in Docker with the flags the hosted deployment uses.
 #
-#   serve_vllm.sh gemma|qwen-fp8|qwen-nvfp4 [mtp|nomtp]
+#   serve_vllm.sh gemma|qwen-fp8|qwen-nvfp4 [mtp|nomtp] [extra vllm args...]
 #
 # WORK holds the Hugging Face cache (WORK/hf) and logs (WORK/logs). The server listens on :8000.
 set -euo pipefail
@@ -56,5 +56,5 @@ fi
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 docker run -d --name "$NAME" --gpus all --ipc host --dns 1.1.1.1 -p 8000:8000 \
   -e HF_HOME=/hf -e HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" -v "$WORK/hf:/hf" \
-  "$IMAGE" "${args[@]}" "${common[@]}"
+  "$IMAGE" "${args[@]}" "${common[@]}" "${@:3}"
 echo "started $NAME: $model $mtp; follow with: docker logs -f $NAME"

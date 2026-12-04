@@ -37,7 +37,9 @@ def _run(args: argparse.Namespace) -> int:
             print(f"{args.token_env} is not set", file=sys.stderr)
             return 2
         headers["Authorization"] = f"Bearer {token}"
-    config = RunnerConfig(url=args.url, headers=headers, concurrency=args.concurrency)
+    config = RunnerConfig(
+        url=args.url, headers=headers, concurrency=args.concurrency, extra_instructions=args.extra_instructions
+    )
     started = datetime.now(timezone.utc).isoformat()
     results = asyncio.run(run_set(config, SCENARIO_SETS[args.set], args.reps, seed=args.seed))
     meta = {
@@ -47,6 +49,7 @@ def _run(args: argparse.Namespace) -> int:
         "reps": args.reps,
         "started_at": started,
         "notes": args.notes,
+        "extra_instructions": args.extra_instructions,
     }
     report = build_report(meta, results)
     Path(args.out).write_text(json.dumps(report, indent=1))
@@ -127,6 +130,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--concurrency", type=int, default=3, help="keep below the server's num_pipelines")
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--token-env", help="env var holding a bearer token for the server, if it needs one")
+    run.add_argument(
+        "--extra-instructions",
+        default="",
+        help="text appended to the scenario instructions, to test a prompt change",
+    )
     run.add_argument("--notes", default="", help="free text stored in the report (model, template, commit)")
     run.set_defaults(func=_run)
 
