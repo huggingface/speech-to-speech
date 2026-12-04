@@ -723,6 +723,8 @@ speech-to-speech serve \
 
 Available voice presets: `alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`. Custom voice files and Hugging Face paths also work.
 
+Select another language with `--pocket_tts_language`, for example `spanish` or `german`. Those two checkpoints cannot read digits, so the handler spells numbers out before synthesis: "3,3 millones" is sent as "tres coma tres millones", "1,5 Millionen" as "eins Komma fünf Millionen". This covers integers, thousands separators, decimal commas and negative numbers. Ordinals, currency and unit symbols, times and dates written with separators are not expanded.
+
 ### Pocket TTS Farsi v2
 
 Select [mehdi-hf/pocket-tts-farsi-v2](https://huggingface.co/mehdi-hf/pocket-tts-farsi-v2)
