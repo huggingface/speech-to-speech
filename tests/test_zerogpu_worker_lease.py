@@ -84,6 +84,22 @@ def test_concurrent_stages_share_allocation_and_keep_results_separate(broker_typ
     assert broker.leases_started == 1
 
 
+def test_completed_request_artifacts_are_cleaned_up(broker_type, tmp_path):
+    locations = []
+
+    def runner(ident):
+        directory = tmp_path / ident
+        request = requests(directory)[0]
+        locations.append((directory, request.name.split(".")[0]))
+        complete(directory, request, "done")
+        yield {"status": "ready"}
+
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    assert list(broker.submit("tokens", {})) == [{"kind": "result", "value": "done"}]
+    directory, ident = locations[0]
+    assert not list(directory.glob(f"{ident}.*"))
+
+
 def test_retired_lease_retries_only_unaccepted_command(broker_type, tmp_path):
     leases = []
 
