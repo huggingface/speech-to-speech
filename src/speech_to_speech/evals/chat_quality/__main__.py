@@ -22,7 +22,7 @@ from pathlib import Path
 from speech_to_speech.evals.chat_quality.judge import Ask, JudgeConfig, command_ask, duel, grade, openai_ask
 from speech_to_speech.evals.chat_quality.report import build_report, render_comparison, render_duel
 from speech_to_speech.evals.chat_quality.runner import RunnerConfig, run_all
-from speech_to_speech.evals.chat_quality.scenarios import CONVERSATIONS, PERSONA_BY_KEY
+from speech_to_speech.evals.chat_quality.scenarios import PERSONA_BY_KEY, conversations_for
 
 DEFAULT_URL = "ws://127.0.0.1:8765/v1/realtime"
 
@@ -155,7 +155,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--label", default="", help="name shown in tables")
     run.add_argument("--reps", type=int, default=3, help="repetitions of each persona x conversation")
     run.add_argument("--personas", nargs="+", choices=sorted(PERSONA_BY_KEY))
-    run.add_argument("--conversations", nargs="+", choices=sorted(CONVERSATIONS))
+    run.add_argument(
+        "--conversations",
+        nargs="+",
+        choices=sorted({key for persona in PERSONA_BY_KEY for key in conversations_for(persona)}),
+    )
     run.add_argument("--concurrency", type=int, default=3, help="keep below the server's num_pipelines")
     run.add_argument("--seed", type=int, default=0)
     run.add_argument("--token-env", help="env var holding a bearer token for the server, if it needs one")

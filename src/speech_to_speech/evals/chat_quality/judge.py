@@ -124,7 +124,13 @@ def command_ask(command: str, *, timeout_s: float = 300.0) -> Ask:
 
 
 def transcript(row: dict[str, Any]) -> str:
-    return "\n".join(f"User: {turn['user']}\nAssistant: {turn['reply']}" for turn in row.get("turns", []))
+    """The conversation as the judge reads it. Tool calls are shown, since acting is part of the role."""
+
+    def reply(turn: dict[str, Any]) -> str:
+        calls = "".join(f" [used {name}]" for name in turn.get("calls") or [])
+        return f"{turn['reply']}{calls}".strip() or "(said nothing)"
+
+    return "\n".join(f"User: {turn['user']}\nAssistant: {reply(turn)}" for turn in row.get("turns", []))
 
 
 def _json_object(text: str) -> dict[str, Any] | None:

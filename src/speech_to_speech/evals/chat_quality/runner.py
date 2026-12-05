@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from speech_to_speech.evals.chat_quality.scenarios import CONVERSATIONS, PERSONA_BY_KEY
+from speech_to_speech.evals.chat_quality.scenarios import PERSONA_BY_KEY, conversations_for
 
 RESPONSE_TIMEOUT_S = 120.0
 
@@ -22,7 +22,11 @@ class RunnerConfig:
     connect_attempts: int = 30
 
 
-async def _reply(ws: Any) -> tuple[str, str | None]:
+MAX_TOOL_ROUNDS = 3
+
+
+async def _reply(ws: Any) -> tuple[str, list[tuple[str, str]], str | None]:
+    """One response: its spoken text, its tool calls as (name, call id), and its status."""
     await ws.send(json.dumps({"type": "response.create"}))
     while True:
         event = json.loads(await asyncio.wait_for(ws.recv(), RESPONSE_TIMEOUT_S))
@@ -30,29 +34,51 @@ async def _reply(ws: Any) -> tuple[str, str | None]:
             continue
         body = event.get("response") or {}
         text = ""
+        calls: list[tuple[str, str]] = []
         for item in body.get("output") or []:
             if item.get("type") == "message":
                 for part in item.get("content") or []:
                     text += part.get("text") or part.get("transcript") or ""
-        return text.strip(), body.get("status")
+            elif item.get("type") == "function_call":
+                calls.append((item["name"], item["call_id"]))
+        return text.strip(), calls, body.get("status")
 
 
 async def run_conversation(config: RunnerConfig, persona_key: str, conversation_key: str) -> dict[str, Any]:
     import websockets
 
+    persona = PERSONA_BY_KEY[persona_key]
     turns: list[dict[str, Any]] = []
     async with websockets.connect(config.url, max_size=None, additional_headers=config.headers or None) as ws:
-        session = {
+        session: dict[str, Any] = {
             "type": "realtime",
-            "instructions": PERSONA_BY_KEY[persona_key].instructions,
+            "instructions": persona.instructions,
             "audio": {"input": {"turn_detection": None}},
         }
+        if persona.tools:
+            session["tools"] = list(persona.tools)
         await ws.send(json.dumps({"type": "session.update", "session": session}))
-        for user in CONVERSATIONS[conversation_key]:
+        for user, expected_tool in conversations_for(persona_key)[conversation_key]:
             item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": user}]}
             await ws.send(json.dumps({"type": "conversation.item.create", "item": item}))
-            reply, status = await _reply(ws)
-            turns.append({"user": user, "reply": reply, "status": status})
+            spoken: list[str] = []
+            called: list[str] = []
+            status = None
+            for _ in range(MAX_TOOL_ROUNDS):
+                text, calls, status = await _reply(ws)
+                if text:
+                    spoken.append(text)
+                called += [name for name, _call_id in calls]
+                if not calls:
+                    break
+                for name, call_id in calls:
+                    output = json.dumps(persona.tool_results.get(name, {}))
+                    result = {"type": "function_call_output", "call_id": call_id, "output": output}
+                    await ws.send(json.dumps({"type": "conversation.item.create", "item": result}))
+            turn: dict[str, Any] = {"user": user, "reply": " ".join(spoken), "status": status}
+            if persona.tools:
+                turn |= {"calls": called, "expected_tool": expected_tool}
+            turns.append(turn)
     return {"turns": turns}
 
 
@@ -68,7 +94,8 @@ async def run_all(
     jobs = [
         (persona, conversation, rep)
         for persona in (personas or tuple(PERSONA_BY_KEY))
-        for conversation in (conversations or tuple(CONVERSATIONS))
+        for conversation in conversations_for(persona)
+        if conversations is None or conversation in conversations
         for rep in range(reps)
     ]
     random.Random(seed).shuffle(jobs)

@@ -5,7 +5,7 @@ from speech_to_speech.evals.chat_quality.checks import check_conversation, check
 from speech_to_speech.evals.chat_quality.judge import duel, grade, parse_grade, parse_winner
 from speech_to_speech.evals.chat_quality.report import build_report, render_comparison, render_duel, sign_test
 from speech_to_speech.evals.chat_quality.runner import RunnerConfig, run_all
-from speech_to_speech.evals.chat_quality.scenarios import CONVERSATIONS, PERSONA_BY_KEY
+from speech_to_speech.evals.chat_quality.scenarios import CONVERSATIONS, PERSONA_BY_KEY, conversations_for
 
 
 def _row(persona, replies, rep=0, conversation="small_talk"):
@@ -170,3 +170,59 @@ def test_duel_can_skip_finished_conversations_without_changing_the_order_shown()
     rest = asyncio.run(duel(a, b, ask, seed=3, skip={("reachy", "small_talk", rep) for rep in range(4)}))
     assert [o["rep"] for o in rest] == list(range(4, 10))
     assert rest == full[4:]
+
+
+class _ToolServer:
+    """Calls a tool on the first response to each user turn, then speaks once the result is back."""
+
+    def __init__(self):
+        self.sessions = []
+        self.outputs = []
+
+    async def handler(self, ws):
+        pending_call = False
+        async for message in ws:
+            event = json.loads(message)
+            if event["type"] == "session.update":
+                self.sessions.append(event["session"])
+            elif event["type"] == "conversation.item.create":
+                item = event["item"]
+                if item["type"] == "function_call_output":
+                    self.outputs.append(json.loads(item["output"]))
+                else:
+                    pending_call = "hint" in item["content"][0]["text"]
+            elif event["type"] == "response.create":
+                if pending_call:
+                    pending_call = False
+                    output = [{"type": "function_call", "name": "give_hint", "call_id": "c1", "arguments": "{}"}]
+                else:
+                    output = [{"type": "message", "content": [{"type": "output_text", "text": "spoken"}]}]
+                done = {"type": "response.done", "response": {"status": "completed", "output": output}}
+                await ws.send(json.dumps(done))
+
+
+def test_tool_using_roles_send_their_tools_answer_calls_and_are_scored():
+    import websockets
+
+    from speech_to_speech.evals.chat_quality.judge import transcript
+
+    server = _ToolServer()
+    coach = PERSONA_BY_KEY["quiz_coach"]
+
+    async def scenario():
+        async with websockets.serve(server.handler, "127.0.0.1", 0) as ws_server:
+            url = f"ws://127.0.0.1:{ws_server.sockets[0].getsockname()[1]}"
+            return await run_all(RunnerConfig(url=url), 1, personas=("quiz_coach",), conversations=("quiz_stuck",))
+
+    [row] = asyncio.run(scenario())
+    assert [tool["name"] for tool in server.sessions[0]["tools"]] == [tool["name"] for tool in coach.tools]
+    assert server.outputs == [coach.tool_results["give_hint"]]
+    first = row["turns"][0]
+    assert (first["calls"], first["expected_tool"], first["reply"]) == (["give_hint"], "give_hint", "spoken")
+    assert "Assistant: spoken [used give_hint]" in transcript(row)
+    summary = build_report({"label": "m"}, [row])["summary"]
+    # Only the hint turn called its tool; the other two tool turns got none, and no idle turn called one.
+    assert summary["right_tool"] == (1, 3)
+    assert summary["unneeded_tool"] == (0, 2)
+    assert set(conversations_for("quiz_coach")) == {"quiz_basics", "quiz_stuck", "quiz_nervous"}
+    assert set(conversations_for("pirate")) == set(CONVERSATIONS)

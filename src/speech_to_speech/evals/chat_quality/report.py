@@ -37,6 +37,12 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
             "rule_breaking": (sum(1 for facts in replies if facts["rules_broken"]), len(replies)),
             "graded": len(grades),
         }
+        tool_turns = [turn for row in rows for turn in row.get("turns", []) if "expected_tool" in turn]
+        if tool_turns:
+            needed = [turn for turn in tool_turns if turn["expected_tool"]]
+            idle = [turn for turn in tool_turns if not turn["expected_tool"]]
+            summary["right_tool"] = (sum(turn["expected_tool"] in turn["calls"] for turn in needed), len(needed))
+            summary["unneeded_tool"] = (sum(bool(turn["calls"]) for turn in idle), len(idle))
         for key in ("empty", "markdown", "emote", "emoji", "repeated_opener", "asks_back", "in_voice"):
             summary[key] = _share(replies, key)
         for scale in SCALES:
@@ -67,6 +73,8 @@ _ROWS = (
     ("Opens like an earlier reply", "repeated_opener"),
     ("Ends with a question", "asks_back"),
     ("Empty reply", "empty"),
+    ("Right tool called (roles with tools)", "right_tool"),
+    ("Tool call when none was needed", "unneeded_tool"),
     ("Conversations that crashed", "crashed"),
     ("Judge: warmth (1-5)", "warmth"),
     ("Judge: fun (1-5)", "fun"),
