@@ -17,6 +17,7 @@ import nltk
 import torch
 from transformers import HfArgumentParser
 
+from speech_to_speech.api.openai_realtime.auth import resolve_api_key
 from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal, PipelineUnit
 from speech_to_speech.arguments_classes.language_model_arguments import MLX_DEFAULT_LM_MODEL
 from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
@@ -264,6 +265,8 @@ def parse_arguments(
     logger.debug("Parsed %d argument classes: %s", len(by_type), [t.__name__ for t in by_type])
     if command == "serve":
         realtime_server_kwargs = by_type[RealtimeServerArguments]
+        # Only serve reads the environment key: local's loopback client does not send one.
+        realtime_server_kwargs.api_key = resolve_api_key(realtime_server_kwargs.api_key)
     else:
         realtime_server_kwargs = RealtimeServerArguments(
             host="127.0.0.1",
@@ -820,6 +823,7 @@ def build_pipeline(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
         warm_auto_language_detector=warm_auto_language_detector,
+        api_key=args.realtime_server_kwargs.api_key,
     )
 
     handlers: list[Any] = []
