@@ -21,7 +21,16 @@ def worker_definitions():
     tree.body = [
         node
         for node in tree.body
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in {"LeaseBroker", "_atomic_json"}
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+        and node.name
+        in {
+            "LeaseBroker",
+            "_atomic_json",
+            "_generation_options",
+            "_cleanup_request_artifacts",
+            "_cleanup_stale_leases",
+            "_retire_lease_directory",
+        }
     ]
     namespace = dict(
         Path=Path,
@@ -31,6 +40,8 @@ def worker_definitions():
         time=time,
         json=json,
         uuid4=uuid4,
+        re=__import__("re"),
+        shutil=__import__("shutil"),
         log=logging.getLogger("lease-test"),
     )
     exec(compile(tree, "worker.py", "exec"), namespace)
@@ -302,4 +313,70 @@ def test_cancel_before_submission_does_not_allocate(broker_type, tmp_path):
 
     broker = broker_type(runner, tmp_path)
     assert list(broker.submit("synthesize", {}, cancelled=lambda: True)) == []
+    assert broker.current is None
+
+
+def test_generation_options_forward_extra_keys_and_default_max_tokens(worker_definitions):
+    options = worker_definitions["_generation_options"](
+        {"temperature": 0.7, "min_new_tokens": 8, "enable_thinking": True, "streamer": object()}
+    )
+    assert options["temperature"] == 0.7
+    assert options["min_new_tokens"] == 8
+    assert options["max_new_tokens"] == 1024
+    assert options["do_sample"] is False
+    assert "enable_thinking" not in options
+    assert "streamer" not in options
+
+
+def test_completed_request_artifacts_are_removed_while_lease_stays_up(broker_type, tmp_path):
+    finish = Event()
+
+    def runner(ident):
+        directory = tmp_path / ident
+        request = requests(directory)[0]
+        complete(directory, request, "done")
+        yield {"status": "ready"}
+        finish.wait(2)
+
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    try:
+        assert list(broker.submit("tokens", {})) == [{"kind": "result", "value": "done"}]
+        assert not list(broker.current.glob("*.request.json"))
+        assert not list(broker.current.glob("*.events"))
+        assert not list(broker.current.glob("*.accepted"))
+        assert broker.current.is_dir()
+    finally:
+        finish.set()
+        deadline = time.monotonic() + 2
+        while broker.current is not None and broker.current.exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError("retired lease directory was not removed")
+            time.sleep(0.002)
+
+
+def test_stale_lease_directories_are_removed_on_default_broker_startup(worker_definitions, tmp_path, monkeypatch):
+    stale = tmp_path / ("a" * 32)
+    stale.mkdir()
+    (stale / "leftover.npy").write_bytes(b"x")
+    leftover = tmp_path / "not-a-lease"
+    leftover.mkdir()
+    worker_definitions["_cleanup_stale_leases"](tmp_path)
+    assert not stale.exists()
+    assert leftover.exists()
+
+
+def test_retired_lease_directory_is_removed_after_waiters_finish(broker_type, tmp_path):
+    def runner(ident):
+        directory = tmp_path / ident
+        request = requests(directory)[0]
+        complete(directory, request, "ok")
+        yield {"status": "ready"}
+
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    assert list(broker.submit("tokens", {})) == [{"kind": "result", "value": "ok"}]
+    deadline = time.monotonic() + 2
+    while any(path.is_dir() and len(path.name) == 32 for path in tmp_path.iterdir()):
+        if time.monotonic() >= deadline:
+            raise AssertionError("lease directory remained after the worker finished")
+        time.sleep(0.002)
     assert broker.current is None

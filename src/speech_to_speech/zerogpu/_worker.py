@@ -6,6 +6,7 @@ import spaces  # noqa: F401  # Must precede torch/model imports.
 import re
 import json
 import logging
+import shutil
 import time
 from uuid import uuid4
 from pathlib import Path
@@ -72,18 +73,15 @@ def _tokens(messages, gen_kwargs, deadline=None, abandoned_path=None):
             return False
 
     prompt = llm_tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=bool((gen_kwargs or {}).get("enable_thinking", False)),
     )
     inputs = llm_tokenizer(prompt, return_tensors="pt").to("cuda")
     streamer = TextIteratorStreamer(llm_tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=0.2)
     errors = []
-    options = {
-        key: value
-        for key, value in gen_kwargs.items()
-        if key in {"max_new_tokens", "do_sample", "temperature", "top_p", "top_k", "repetition_penalty"}
-    }
-    options.setdefault("max_new_tokens", 128)
-    options.setdefault("do_sample", False)
+    options = _generation_options(gen_kwargs)
 
     def generate():
         try:
@@ -133,6 +131,42 @@ LEASE_ROOT.mkdir(mode=0o700, exist_ok=True)
 LEASE_ADMISSION_SECONDS = 95.0
 LEASE_IDLE_SECONDS = 15.0
 log = logging.getLogger("s2s.zerogpu.executor")
+
+
+def _generation_options(gen_kwargs):
+    """Forward caller gen_kwargs, only dropping keys that cannot be passed to generate()."""
+    blocked = {"streamer", "stopping_criteria", "return_full_text", "enable_thinking"}
+    options = {key: value for key, value in dict(gen_kwargs or {}).items() if key not in blocked}
+    options.setdefault("max_new_tokens", 1024)
+    options.setdefault("do_sample", False)
+    return options
+
+
+def _cleanup_request_artifacts(directory, ident):
+    """Remove IPC files for a finished request. Leave .abandoned for the live worker."""
+    directory = Path(directory)
+    for path in directory.glob(ident + ".*"):
+        if path.name.endswith(".abandoned"):
+            continue
+        try:
+            if path.is_file():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _cleanup_stale_leases(root):
+    """Drop leftover lease directories from a previous process."""
+    root = Path(root)
+    if not root.is_dir():
+        return
+    for path in root.iterdir():
+        if path.is_dir() and re.fullmatch(r"[0-9a-f]{32}", path.name):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _retire_lease_directory(directory):
+    shutil.rmtree(directory, ignore_errors=True)
 
 
 def _atomic_json(path, payload):
@@ -294,10 +328,21 @@ class LeaseBroker:
         self.runner = runner or lease_worker
         self.base_directory = Path(base_directory or LEASE_ROOT)
         self.base_directory.mkdir(mode=0o700, exist_ok=True)
+        if base_directory is None:
+            _cleanup_stale_leases(self.base_directory)
         self.wait_timeout = wait_timeout
         self.lock = Lock()
         self.current = None
         self.leases_started = 0
+        self._inflight = {}
+
+    def _track(self, directory, delta):
+        with self.lock:
+            count = self._inflight.get(directory, 0) + delta
+            if count <= 0:
+                self._inflight.pop(directory, None)
+            else:
+                self._inflight[directory] = count
 
     def _ensure_lease(self):
         with self.lock:
@@ -323,6 +368,17 @@ class LeaseBroker:
         finally:
             (directory / "closed").touch()
             (directory / "finished").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with self.lock:
+                    inflight = self._inflight.get(directory, 0)
+                if inflight <= 0:
+                    break
+                time.sleep(0.01)
+            with self.lock:
+                if self.current == directory:
+                    self.current = None
+            _retire_lease_directory(directory)
 
     @staticmethod
     def _raise_failure(directory):
@@ -339,7 +395,14 @@ class LeaseBroker:
     def prepare(self):
         """Wait for actual model inference warmup in the shared allocation."""
         directory = self._ensure_lease()
+        self._track(directory, 1)
         started = time.monotonic()
+        try:
+            return self._wait_until_ready(directory, started)
+        finally:
+            self._track(directory, -1)
+
+    def _wait_until_ready(self, directory, started):
         while True:
             self._raise_failure(directory)
             if (directory / "closed").exists():
@@ -363,6 +426,7 @@ class LeaseBroker:
                 return
             directory = self._ensure_lease()
             ident = uuid4().hex
+            self._track(directory, 1)
             request_payload = dict(payload)
             if operation == "transcribe":
                 np.save(directory / (ident + ".input.npy"), request_payload.pop("audio"), allow_pickle=False)
@@ -420,6 +484,9 @@ class LeaseBroker:
                 # the caller. A timed-out request cannot start later unnoticed.
                 if not completed:
                     (directory / (ident + ".abandoned")).touch()
+                elif directory.exists():
+                    _cleanup_request_artifacts(directory, ident)
+                self._track(directory, -1)
         raise RuntimeError("GPU allocation repeatedly expired before accepting operation")
 
 

@@ -11,7 +11,6 @@ import os
 from queue import Queue
 from threading import Event
 from types import MethodType
-from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -40,8 +39,16 @@ class DeferredParakeet(ParakeetTDTSTTHandler):
         # The upstream loader independently calls model.warmup(). Suppress just
         # that eager inference, scoped to synchronous startup model loading.
         # Explicit float32 also avoids a real GPU capability query at startup.
-        with patch.object(ParakeetTDT, "warmup", lambda self: None):
+        original_warmup = ParakeetTDT.warmup
+
+        def _skip_startup_warmup(self):
+            return None
+
+        ParakeetTDT.warmup = _skip_startup_warmup
+        try:
             self.model = from_pretrained(model_name=model_name, device="cuda", dtype=torch.float32)
+        finally:
+            ParakeetTDT.warmup = original_warmup
         if os.getenv("PARAKEET_CUDA_GRAPHS", "0") != "1":
             self.model._build_decode_graph = MethodType(_skip_graph_capture, self.model)
         self.device = "cuda"
