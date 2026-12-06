@@ -137,10 +137,25 @@ def sent_tokenize_preserving_markdown_code(
         return [text]
     protected_text, protected_code = _protect_markdown_code(text, keep_delimiters=True)
     protected_text, protected_emphasis = _protect_matched_emphasis(protected_text)
+    parts = [part for sentence in tokenizer(protected_text) for part in _split_after_non_latin_terminators(sentence)]
+
+    # Punkt skips whitespace between sentences. Check adjacency in the source.
+    merged: list[str] = []
+    source_end = 0
+    for part in parts:
+        start = protected_text.find(part, source_end)
+        if start < 0:
+            # Keep the original split if the tokenizer rewrote the text.
+            merged = parts
+            break
+        if merged and start == source_end and merged[-1].endswith(("?", "!")) and part.startswith(("?", "!")):
+            merged[-1] += part
+        else:
+            merged.append(part)
+        source_end = start + len(part)
+
     return [
-        _restore_markdown_code(_restore_matched_emphasis(part, protected_emphasis), protected_code)
-        for sentence in tokenizer(protected_text)
-        for part in _split_after_non_latin_terminators(sentence)
+        _restore_markdown_code(_restore_matched_emphasis(part, protected_emphasis), protected_code) for part in merged
     ]
 
 

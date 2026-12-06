@@ -745,6 +745,32 @@ def test_streaming_flushes_chinese_sentences_as_they_complete():
     assert emitted == [("你好。", 1), ("我很好。", 2), ("今天天气不错。", 4)]
 
 
+def test_streaming_keeps_adjacent_terminators_with_their_sentence():
+    emitted = _stream_spoken_reply(["Really", "?!", " Yes."], "en")
+    assert [text for text, _ in emitted] == ["Really?!", "Yes."]
+
+
+@pytest.mark.parametrize(
+    ("deltas", "expected"),
+    [
+        (["Really", "?!", " Yes", "."], "Really?! Yes."),
+        (["Did you see that?!"], "Did you see that?!"),
+        (["Really?! Yes."], "Really?! Yes."),
+        (["Really? ! Yes."], "Really? ! Yes."),
+    ],
+)
+def test_streamed_speech_preserves_adjacent_terminators(deltas, expected):
+    handler = _make_handler(stream=True)
+    assert handler.stream_batch_sentences == 3
+    handler.client.chat.completions.next_result = _FakeStream(
+        [_chunk(content=delta) for delta in deltas] + [_finish("stop")]
+    )
+
+    text, *_ = _drive(handler, language_code="en")
+
+    assert text == expected
+
+
 def test_streaming_flushes_arabic_sentences_as_they_complete():
     """'؟' is stripped by remove_unspeechable and ignored by NLTK, so an Arabic reply used
     to reach TTS as one chunk after the whole stream finished."""
