@@ -515,6 +515,39 @@ class TestHandleSessionUpdate:
         assert runtime_config.session.audio.output.voice == "nova"
         assert runtime_config.session.audio.input.turn_detection.type == "server_vad"
 
+    @pytest.mark.parametrize("threshold", [-0.1, 1.5, float("nan"), float("inf"), -float("inf")])
+    def test_invalid_vad_threshold_preserves_session(self, service, conn_id, runtime_config, threshold):
+        def update(value, **fields):
+            return self._make_update(
+                audio={"input": {"turn_detection": {"type": "server_vad", "threshold": value}}},
+                **fields,
+            )
+
+        assert service.handle_session_update(conn_id, update(0.6)) is None
+        before = runtime_config.session.model_copy(deep=True)
+
+        error = service.handle_session_update(conn_id, update(threshold, instructions="replacement"))
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert error.error.type == "invalid_request_error"
+        assert runtime_config.session == before
+
+    @pytest.mark.parametrize(
+        "fields, expected_threshold",
+        [
+            pytest.param({}, 0.6, id="omitted"),
+            pytest.param({"threshold": 0}, 0, id="minimum"),
+            pytest.param({"threshold": 1}, 1, id="maximum"),
+        ],
+    )
+    def test_vad_threshold_accepts_valid_updates(self, service, conn_id, fields, expected_threshold):
+        previous = self._make_update(audio={"input": {"turn_detection": {"type": "server_vad", "threshold": 0.6}}})
+        assert service.handle_session_update(conn_id, previous) is None
+
+        update = self._make_update(audio={"input": {"turn_detection": {"type": "server_vad", **fields}}})
+        assert service.handle_session_update(conn_id, update) is None
+        assert service.build_session_updated(conn_id).session.audio.input.turn_detection.threshold == expected_threshold
+
     def test_session_update_extensions_from_documented_payload(self, service, conn_id, runtime_config):
         raw = {
             "type": "session.update",
