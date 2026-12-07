@@ -41,6 +41,7 @@ METRICS = (
         "late_results_with_recall",
         "late_results",
     ),
+    ("failed_turns", "Turns whose response failed", "failed_turns", "attempted_turns"),
     ("crashed", "Conversations that crashed", "crashed", "conversations"),
 )
 
@@ -97,6 +98,15 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
             continue
         c["server_errors"] += len(row.get("errors") or [])
         for turn in row.get("turns") or []:
+            c["attempted_turns"] += 1
+            statuses = (
+                [turn.get("status")] if turn["kind"] == "late_result" else [r.get("status") for r in turn["rounds"]]
+            )
+            # A failed response is a server or provider error whose text is the server's fallback
+            # apology; scoring it would charge the model for an outage.
+            if "failed" in statuses:
+                c["failed_turns"] += 1
+                continue
             if turn["kind"] == "late_result":
                 c["late_results"] += 1
                 c["late_result_spoken"] += bool(turn["text"])
