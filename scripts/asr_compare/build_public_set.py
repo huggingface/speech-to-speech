@@ -1,5 +1,5 @@
 """Add public clips to the comparison set: real short conversational speech, read multilingual
-speech, one-word replies, non-speech sounds, silence and noise, plus noisy copies of the
+speech, non-speech sounds, silence and noise, plus noisy copies of the
 constructed clips. Streams from the Hub and keeps only the first clips that match.
 
     python build_public_set.py OUT_DIR
@@ -104,20 +104,6 @@ def fleurs() -> None:
             print(f"FAILED fleurs {lang}: {exc!r}", flush=True)
 
 
-def speech_commands() -> None:
-    ds, col = stream("google/speech_commands", "v0.02", split="test", revision="refs/convert/parquet")
-    names = ds.features["label"].names
-    wanted = {"yes", "no", "stop", "go", "up", "down", "left", "right", "on", "off"}
-    counts: dict[str, int] = {}
-    for row in ds.shuffle(seed=0, buffer_size=2000):
-        word = names[row["label"]]
-        if word in wanted and counts.get(word, 0) < 20:
-            save("one_word", "en", sum(counts.values()), to_16k(row[col]), word)
-            counts[word] = counts.get(word, 0) + 1
-        if sum(counts.values()) >= 200:
-            break
-
-
 def esc50() -> None:
     ds, col = stream("ashraq/esc50", split="train")
     human_voice = {"laughing", "crying_baby"}  # kept, but labelled, because they are vocal
@@ -164,7 +150,6 @@ for name, fn in [
     ("synthetic_nonspeech", synthetic_nonspeech),
     ("noisy_copies", noisy_copies),
     ("ami", ami_short),
-    ("speech_commands", speech_commands),
     ("esc50", esc50),
     ("fleurs", fleurs),
 ]:
