@@ -97,7 +97,8 @@ FLEURS = {
 def fleurs() -> None:
     for lang, config in FLEURS.items():
         try:
-            ds, col = stream("google/fleurs", config, split="test", revision="refs/convert/parquet")
+            url = f"hf://datasets/google/fleurs@refs%2Fconvert%2Fparquet/{config}/test/0000.parquet"
+            ds, col = stream("parquet", data_files=url, split="train")
             for i, row in enumerate(ds.take(30)):
                 save("fleurs", lang, i, to_16k(row[col]), row.get("raw_transcription") or row["transcription"])
         except Exception as exc:
