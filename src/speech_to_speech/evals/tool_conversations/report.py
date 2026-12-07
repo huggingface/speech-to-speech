@@ -131,15 +131,9 @@ def build_report(meta: dict[str, Any], results: list[dict[str, Any]]) -> dict[st
     return {"schema": REPORT_SCHEMA, **meta, "summary": summarize(results), "results": results}
 
 
-def _late_recall_counts(report: dict[str, Any]) -> dict[str, int]:
-    if "late_results_with_recall" in report["summary"]:
-        return report["summary"]
-    # The historical numerator also counted calls from user turns, so recount from the stored turns.
-    return summarize(report["results"]) if "results" in report else {}
-
-
 def _rate(summary: dict[str, int], num: str, den: str) -> str:
-    if not summary.get(den):
+    # A summary saved before a metric existed, or before its counter was redefined, has no numerator.
+    if not summary.get(den) or num not in summary:
         return "-"
     return f"{summary[num]}/{summary[den]} ({100 * summary[num] / summary[den]:.1f}%)"
 
@@ -154,10 +148,7 @@ def render_report(report: dict[str, Any]) -> str:
         "| Metric | Result |",
         "|---|---|",
     ]
-    late_recall = _late_recall_counts(report)
-    for key, label, num, den in METRICS:
-        counts = late_recall if key == "late_result_recalled" else s
-        lines.append(f"| {label} | {_rate(counts, num, den)} |")
+    lines += [f"| {label} | {_rate(s, num, den)} |" for _key, label, num, den in METRICS]
     return "\n".join(lines)
 
 
@@ -179,14 +170,14 @@ def render_comparison(reports: list[dict[str, Any]]) -> str:
     names = [r.get("label") or r.get("url") or f"run {i}" for i, r in enumerate(reports)]
     header = "| Metric | " + " | ".join(names) + " |"
     lines = [header, "|" + "---|" * (len(reports) + 1)]
-    late_recalls = [_late_recall_counts(report) for report in reports]
-    for key, label, num, den in METRICS:
-        summaries = late_recalls if key == "late_result_recalled" else [r["summary"] for r in reports]
-        base = summaries[0]
+    # Recount from the stored turns so reports written before a scoring change use today's rules.
+    summaries = [summarize(r["results"]) if "results" in r else r["summary"] for r in reports]
+    base = summaries[0]
+    for _key, label, num, den in METRICS:
         cells = []
         for i, s in enumerate(summaries):
             cell = _rate(s, num, den)
-            if i and s.get(den) and base.get(den):
+            if i and "-" not in (cell, _rate(base, num, den)):
                 pval = fisher_exact(base[num], base[den] - base[num], s[num], s[den] - s[num])
                 cell += f" p={pval:.2g}"
             cells.append(cell)
