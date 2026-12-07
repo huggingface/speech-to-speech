@@ -12,125 +12,63 @@ from speech_to_speech.LLM.tool_call.function_call import (
 from speech_to_speech.LLM.tool_call.function_tool import FunctionTool
 from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
 
-# ---------------------------------------------------------------------------
-# parse_function_call – single calls
-# ---------------------------------------------------------------------------
 
-
-class TestParseFunctionCall:
-    @pytest.mark.parametrize(
-        "call_str, expected_name, expected_params",
-        [
-            ("mobile.home()", "mobile.home", {}),
-            ("mobile.back()", "mobile.back", {}),
-            ("mobile.open_app(app_name='drupe')", "mobile.open_app", {"app_name": "drupe"}),
-            ("mobile.long_press(x=0.799, y=0.911)", "mobile.long_press", {"x": 0.799, "y": 0.911}),
-            ("mobile.terminate(status='success')", "mobile.terminate", {"status": "success"}),
-            ("answer('text')", "answer", {"__arg_0__": "text"}),
-            ("pyautogui.hscroll(page=-0.1)", "pyautogui.hscroll", {"page": -0.1}),
-            ("pyautogui.scroll(page=-0.1)", "pyautogui.scroll", {"page": -0.1}),
-            ("pyautogui.scroll(0.13)", "pyautogui.scroll", {"__arg_0__": 0.13}),
-            ("pyautogui.click(x=0.8102, y=0.9463)", "pyautogui.click", {"x": 0.8102, "y": 0.9463}),
-            ("pyautogui.hotkey(keys=['ctrl', 'c'])", "pyautogui.hotkey", {"keys": ["ctrl", "c"]}),
-            ("pyautogui.press(keys='enter')", "pyautogui.press", {"keys": "enter"}),
-            ("pyautogui.press(keys=['enter'])", "pyautogui.press", {"keys": ["enter"]}),
-            ("pyautogui.moveTo(x=0.04, y=0.405)", "pyautogui.moveTo", {"x": 0.04, "y": 0.405}),
-            ("pyautogui.write(message='bread buns')", "pyautogui.write", {"message": "bread buns"}),
-            ("pyautogui.dragTo(x=0.8102, y=0.9463)", "pyautogui.dragTo", {"x": 0.8102, "y": 0.9463}),
-        ],
-    )
-    def test_single_call(self, call_str, expected_name, expected_params):
-        results = parse_function_call(call_str)
-        assert len(results) == 1
-        assert results[0].function_name == expected_name
-        assert results[0].parameters == expected_params
-
-    def test_swipe_with_list_params(self):
-        results = parse_function_call("mobile.swipe(from_coord=[0.581, 0.898], to_coord=[0.601, 0.518])")
-        assert len(results) == 1
-        assert results[0].function_name == "mobile.swipe"
-        assert results[0].parameters["from_coord"] == [0.581, 0.898]
-        assert results[0].parameters["to_coord"] == [0.601, 0.518]
-
-    def test_json_literals_parse_like_python_constants(self):
-        results = parse_function_call("set_alarm(enabled=true, snooze=false, label=null, tone=chime)")
-        assert results[0].parameters == {"enabled": True, "snooze": False, "label": None, "tone": "chime"}
-
-    def test_json_boolean_reaches_tool_arguments_as_boolean(self):
-        tool = _make_tool("set_alarm", {"enabled": {"type": "boolean"}}, required=["enabled"])
-        call = parse_function_call("set_alarm(enabled=true)")[0]
-        assert json.loads(call.to_realtime_function_tool_call([tool]).arguments) == {"enabled": True}
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – multiple positional arguments
-# ---------------------------------------------------------------------------
-
-
-class TestPositionalArguments:
-    def test_bare_identifiers(self):
-        results = parse_function_call("function(arg1, arg2, arg3)")
-        assert len(results) == 1
-        assert results[0].function_name == "function"
-
-    def test_mixed_positional_and_named(self):
-        results = parse_function_call("function('hello', 123, x=0.5)")
-        r = results[0]
-        assert r.parameters["__arg_0__"] == "hello"
-        assert r.parameters["__arg_1__"] == 123
-        assert r.parameters["x"] == 0.5
-
-    def test_positional_with_named_trailing(self):
-        results = parse_function_call("function(arg1, arg2, named_param='value')")
-        assert results[0].parameters["named_param"] == "value"
-
-    def test_many_positional(self):
-        results = parse_function_call("function(1, 2, 3, 4, 5)")
-        r = results[0]
-        for i in range(5):
-            assert r.parameters[f"__arg_{i}__"] == i + 1
-
-    def test_strings_with_kwargs(self):
-        results = parse_function_call("function('a', 'b', 'c', x=1, y=2)")
-        r = results[0]
-        assert r.parameters["__arg_0__"] == "a"
-        assert r.parameters["__arg_1__"] == "b"
-        assert r.parameters["__arg_2__"] == "c"
-        assert r.parameters["x"] == 1
-        assert r.parameters["y"] == 2
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – nested parens / special characters (Bug 1 fixes)
-# ---------------------------------------------------------------------------
-
-
-class TestNestedParens:
-    def test_closing_paren_inside_string(self):
-        results = parse_function_call("tool(msg='hello ) world')")
-        assert len(results) == 1
-        assert results[0].function_name == "tool"
-        assert results[0].parameters == {"msg": "hello ) world"}
-
-    def test_tuple_argument(self):
-        results = parse_function_call("tool(x=(1, 2))")
-        assert len(results) == 1
-        assert results[0].parameters == {"x": [1, 2]}
-
-    def test_dict_with_paren_in_value(self):
-        results = parse_function_call("tool(a={'nested': ')'})")
-        assert len(results) == 1
-        assert results[0].parameters == {"a": {"nested": ")"}}
-
-    def test_mixed_nested_structures(self):
-        results = parse_function_call("tool(items=[1, (2, 3), 4])")
-        assert len(results) == 1
-        assert results[0].parameters == {"items": [1, [2, 3], 4]}
-
-
-# ---------------------------------------------------------------------------
-# parse_function_call – multi-line (multiple calls)
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "source,name,parameters",
+    [
+        ("mobile.home()", "mobile.home", {}),
+        ("mobile.back()", "mobile.back", {}),
+        ("mobile.open_app(app_name='drupe')", "mobile.open_app", {"app_name": "drupe"}),
+        ("mobile.long_press(x=0.799, y=0.911)", "mobile.long_press", {"x": 0.799, "y": 0.911}),
+        ("mobile.terminate(status='success')", "mobile.terminate", {"status": "success"}),
+        ("answer('text')", "answer", {"__arg_0__": "text"}),
+        ("pyautogui.hscroll(page=-0.1)", "pyautogui.hscroll", {"page": -0.1}),
+        ("pyautogui.scroll(page=-0.1)", "pyautogui.scroll", {"page": -0.1}),
+        ("pyautogui.scroll(0.13)", "pyautogui.scroll", {"__arg_0__": 0.13}),
+        ("pyautogui.click(x=0.8102, y=0.9463)", "pyautogui.click", {"x": 0.8102, "y": 0.9463}),
+        ("pyautogui.hotkey(keys=['ctrl', 'c'])", "pyautogui.hotkey", {"keys": ["ctrl", "c"]}),
+        ("pyautogui.press(keys='enter')", "pyautogui.press", {"keys": "enter"}),
+        ("pyautogui.press(keys=['enter'])", "pyautogui.press", {"keys": ["enter"]}),
+        ("pyautogui.moveTo(x=0.04, y=0.405)", "pyautogui.moveTo", {"x": 0.04, "y": 0.405}),
+        ("pyautogui.write(message='bread buns')", "pyautogui.write", {"message": "bread buns"}),
+        ("pyautogui.dragTo(x=0.8102, y=0.9463)", "pyautogui.dragTo", {"x": 0.8102, "y": 0.9463}),
+        (
+            "mobile.swipe(from_coord=[0.581, 0.898], to_coord=[0.601, 0.518])",
+            "mobile.swipe",
+            {"from_coord": [0.581, 0.898], "to_coord": [0.601, 0.518]},
+        ),
+        ("function(arg1, arg2, arg3)", "function", {"__arg_0__": "arg1", "__arg_1__": "arg2", "__arg_2__": "arg3"}),
+        ("function('hello', 123, x=0.5)", "function", {"__arg_0__": "hello", "__arg_1__": 123, "x": 0.5}),
+        (
+            "function(arg1, arg2, named_param='value')",
+            "function",
+            {"__arg_0__": "arg1", "__arg_1__": "arg2", "named_param": "value"},
+        ),
+        (
+            "function(1, 2, 3, 4, 5)",
+            "function",
+            {"__arg_0__": 1, "__arg_1__": 2, "__arg_2__": 3, "__arg_3__": 4, "__arg_4__": 5},
+        ),
+        (
+            "function('a', 'b', 'c', x=1, y=2)",
+            "function",
+            {"__arg_0__": "a", "__arg_1__": "b", "__arg_2__": "c", "x": 1, "y": 2},
+        ),
+        (
+            "set_alarm(enabled=true, snooze=false, label=null, tone=chime)",
+            "set_alarm",
+            {"enabled": True, "snooze": False, "label": None, "tone": "chime"},
+        ),
+        ("tool(msg='hello ) world')", "tool", {"msg": "hello ) world"}),
+        ("tool(x=(1, 2))", "tool", {"x": [1, 2]}),
+        ("tool(a={'nested': ')' })", "tool", {"a": {"nested": ")"}}),
+        ("tool(items=[1, (2, 3), 4])", "tool", {"items": [1, [2, 3], 4]}),
+    ],
+)
+def test_single_call(source, name, parameters):
+    (call,) = parse_function_call(source)
+    assert call.function_name == name
+    assert call.parameters == parameters
 
 
 class TestMultiLineParsing:
@@ -140,11 +78,6 @@ class TestMultiLineParsing:
         assert len(results) == 2
         assert results[0].function_name == "mobile.wait"
         assert results[1].function_name == "mobile.swipe"
-
-
-# ---------------------------------------------------------------------------
-# extract_function_calls_from_text
-# ---------------------------------------------------------------------------
 
 
 class TestExtractFromText:
@@ -227,11 +160,6 @@ class TestExtractFromText:
         assert calls[0].parameters == {"question": "What is in front of me?"}
 
 
-# ---------------------------------------------------------------------------
-# to_realtime_function_tool_call – arg stripping & validation (Bug 2 fixes)
-# ---------------------------------------------------------------------------
-
-
 def _make_tool(name: str, properties: dict, required: list[str] | None = None) -> FunctionTool:
     schema = {"type": "object", "properties": properties}
     if required is not None:
@@ -240,6 +168,11 @@ def _make_tool(name: str, properties: dict, required: list[str] | None = None) -
 
 
 class TestToRealtimeToolCall:
+    def test_json_boolean_reaches_tool_arguments_as_boolean(self):
+        tool = _make_tool("set_alarm", {"enabled": {"type": "boolean"}}, required=["enabled"])
+        call = parse_function_call("set_alarm(enabled=true)")[0]
+        assert json.loads(call.to_realtime_function_tool_call([tool]).arguments) == {"enabled": True}
+
     def test_positional_and_named_for_same_parameter_raises(self):
         fc = FunctionToolCall(
             function_name="greet",

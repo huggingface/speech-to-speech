@@ -53,7 +53,11 @@ from speech_to_speech.pipeline.transcript_logging import (
     warn_if_log_transcripts_enabled,
 )
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
-from speech_to_speech.speech_languages import SpeechLanguageCapabilities, backend_language_capabilities
+from speech_to_speech.speech_languages import (
+    SpeechLanguageCapabilities,
+    backend_language_capabilities,
+    normalize_language,
+)
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
@@ -348,6 +352,12 @@ def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSele
         raise ValueError("Speaker-aware conversation requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.diarization_model_name and not 0 < module_kwargs.diarization_threshold < 1:
         raise ValueError("--diarization_threshold must be between 0 and 1.")
+    if module_kwargs.min_interruption_words < 0:
+        raise ValueError("--min_interruption_words must not be negative.")
+    if module_kwargs.false_interruption_timeout_ms <= 0:
+        raise ValueError("--false_interruption_timeout_ms must be greater than 0.")
+    if module_kwargs.min_interruption_words > 0 and module_kwargs.stt == "none":
+        raise ValueError("--min_interruption_words requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.tts is None:
         module_kwargs.tts = "qwen3"
     if module_kwargs.stt == "none" and not llm_backend.spec.capabilities.supports_audio_input:
@@ -367,6 +377,11 @@ def prepare_all_args(args: ParsedArguments) -> None:
     """Validate selectors and apply the global device to selected configs only."""
 
     prepare_module_args(args.module_kwargs, args.llm_backend)
+    if args.module_kwargs.stt == "none":
+        args.llm_backend = replace(
+            args.llm_backend,
+            config={**args.llm_backend.config, "audio_input": True},
+        )
     if args.module_kwargs.device is None:
         return
     for field_name in ("stt_backend", "llm_backend", "tts_backend"):
@@ -397,6 +412,7 @@ def _build_handlers(
     speculative_turns: SpeculativeTurnTracker,
     cancel_scope: CancelScope,
     pipeline_index: int,
+    response_playing: Event | None = None,
     resource_ledger: list[Any] | None = None,
 ) -> list[Any]:
     """Build a handler chain: VAD → STT/AudioInput → LM → TTS."""
@@ -414,6 +430,7 @@ def _build_handlers(
             },
             "text_output_queue": text_output_queue,
             "speculative_turns": speculative_turns,
+            "response_playing": response_playing,
         },
     )
 
@@ -477,7 +494,6 @@ def _build_handlers(
         pipeline_index=pipeline_index,
         sample_rate=vad_handler_kwargs.sample_rate,
         enable_live_transcription=module_kwargs.enable_live_transcription,
-        live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
     )
     stt_handler = create_backend_handler(stt_backend, stt_context)
     if resource_ledger is not None:
@@ -514,7 +530,6 @@ def _build_handlers(
             pipeline_index=pipeline_index,
             sample_rate=vad_handler_kwargs.sample_rate,
             enable_live_transcription=module_kwargs.enable_live_transcription,
-            live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
             detect_llm_output_language=module_kwargs.detect_llm_output_language,
         )
 
@@ -535,6 +550,7 @@ def _build_handlers(
             "speculative_turns": speculative_turns,
             "text_output_queue": text_output_queue,
             "detect_llm_output_language": module_kwargs.detect_llm_output_language,
+            "cancel_scope": cancel_scope,
         },
     )
 
@@ -582,10 +598,13 @@ def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str
         return set(supported) if supported is not None else None
     if selection.name == "whisper":
         generation_config = getattr(getattr(handler, "model", None), "generation_config", None)
-        # Transformers rejects any language argument for an English-only checkpoint.
-        return set() if getattr(generation_config, "is_multilingual", None) is False else None
+        return {"en"} if getattr(generation_config, "is_multilingual", None) is False else None
     if selection.name == "qwen3-asr":
         return set(modules[type(handler).__module__].SUPPORTED_LANGUAGES)
+    if selection.name == "openai-realtime":
+        configured = selection.config.get("language")
+        if isinstance(configured, str) and configured.strip():
+            return {normalize_language(configured)}
     if selection.name in {
         "parakeet-tdt",
         "parakeet-unified",
@@ -648,6 +667,8 @@ def _build_pipeline_unit(
         speculative_turns=speculative_turns,
         turn_latency_store=turn_latency_store,
         default_instructions=default_instructions,
+        min_interruption_words=module_kwargs.min_interruption_words,
+        false_interruption_timeout_ms=module_kwargs.false_interruption_timeout_ms,
     )
 
     if module_kwargs.enable_live_transcription and not stt_selection.spec.capabilities.streams_audio_chunks:
@@ -673,6 +694,7 @@ def _build_pipeline_unit(
         speculative_turns=speculative_turns,
         cancel_scope=cancel_scope,
         pipeline_index=index,
+        response_playing=response_playing,
         **({"resource_ledger": resource_ledger} if resource_ledger is not None else {}),
     )
     for h in handlers:
@@ -685,6 +707,7 @@ def _build_pipeline_unit(
     stt_index = tts_index - (3 if stt_selection.spec.capabilities.bypasses_transcription_notifier else 4)
     stt_handler = handlers[stt_index]
     service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
+    service.transcribes_speech = module_kwargs.stt != "none"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())
@@ -719,19 +742,35 @@ def _build_pipeline_unit(
         automatic = getattr(module_kwargs, f"{kind}_auto_language_supported")
         if declared is not None:
             if capabilities.languages is not None and capabilities.languages != frozenset(declared):
-                raise ValueError(f"--{kind}_supported_languages conflicts with the active backend's declared coverage.")
+                logger.warning(
+                    "--%s_supported_languages overrides %s coverage %s with %s",
+                    kind,
+                    selection.name,
+                    sorted(capabilities.languages),
+                    declared,
+                )
             capabilities = replace(capabilities, languages=frozenset(declared))
         if automatic is not None:
             if capabilities.supports_auto is not None and capabilities.supports_auto != automatic:
-                raise ValueError(f"--{kind}_auto_language_supported conflicts with the active backend's auto support.")
+                logger.warning(
+                    "--%s_auto_language_supported overrides %s auto support %s with %s",
+                    kind,
+                    selection.name,
+                    capabilities.supports_auto,
+                    automatic,
+                )
             capabilities = replace(capabilities, supports_auto=automatic)
         setattr(service, f"{kind}_language_capabilities", capabilities)
         if capabilities.languages is not None:
             allowed = getattr(service, f"{kind}_supported_languages")
             known = set(capabilities.languages)
+            # A covered input hint is compatible even when the adapter cannot force
+            # the language. Nonempty decoder limits (including a fixed upstream hint) still apply.
+            if allowed == set() and not capabilities.supports_language_selection:
+                allowed = known
             setattr(service, f"{kind}_supported_languages", known if allowed is None else allowed & known)
 
-    return PipelineUnit(
+    unit = PipelineUnit(
         index=index,
         service=service,
         cancel_scope=cancel_scope,
@@ -744,6 +783,8 @@ def _build_pipeline_unit(
         output_signal=output_signal,
         handlers=handlers,
     )
+    handlers[0].has_pending_playback = unit.has_pending_playback
+    return unit
 
 
 def build_pipeline(
@@ -751,6 +792,7 @@ def build_pipeline(
     stop_event: Event,
     *,
     host: str | None = None,
+    warm_auto_language_detector: bool = True,
 ) -> ThreadManager:
     """Build a pool of pipeline units behind one server."""
     from speech_to_speech.api.openai_realtime.server import RealtimeServer
@@ -777,6 +819,7 @@ def build_pipeline(
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
+        warm_auto_language_detector=warm_auto_language_detector,
     )
 
     handlers: list[Any] = []
@@ -822,7 +865,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         tool_executor=tool_executor,
         tool_response_create=tool_response_create,
     )
-    server_manager = build_pipeline(args, stop_event, host="127.0.0.1")
+    server_manager = build_pipeline(args, stop_event, host="127.0.0.1", warm_auto_language_detector=False)
     if args.tts_backend.name == "phonon":
         from speech_to_speech.TTS.phonon_tts_handler import PhononTTSHandler
 

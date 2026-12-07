@@ -1059,13 +1059,7 @@ class StatefulStreamingSTTHandler(BaseSTTHandler):
             tracker = store.get_or_create_for_turn(vad_audio.turn_id, vad_audio.turn_revision) if store else None
             if tracker is not None:
                 tracker.record_stt(commit.completed_at_s - commit.boundary_queued_at_s)
-        yield Transcription(
-            text=commit.result or "",
-            language_code=commit.language,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, commit.result or "", commit.language)
 
     def on_session_end(self) -> None:
         self.cancel_session()

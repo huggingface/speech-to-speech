@@ -16,7 +16,6 @@ from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
 from speech_to_speech.s2s_pipeline import parse_arguments
-from speech_to_speech.TTS import irodori_tts_handler as irodori_module
 from speech_to_speech.TTS.irodori_tts_handler import DEFAULT_CAPTION, IrodoriTTSHandler
 
 
@@ -66,7 +65,9 @@ def make_handler(
 
 @pytest.fixture(autouse=True)
 def _quiet_console(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(irodori_module.console, "print", lambda *_a, **_k: None)
+    from speech_to_speech.pipeline.console import console
+
+    monkeypatch.setattr(console, "print", lambda *_a, **_k: None)
 
 
 @pytest.mark.parametrize(
@@ -169,7 +170,7 @@ def test_process_resamples_clips_and_pads_16khz_blocks(monkeypatch: pytest.Monke
         resample_calls.append((audio, up, down))
         return np.array([2.0, -2.0, 0.5], dtype=np.float32)
 
-    monkeypatch.setattr(irodori_module.scipy.signal, "resample_poly", fake_resample)
+    monkeypatch.setattr("scipy.signal.resample_poly", fake_resample)
     handler = make_handler(FakeRuntime(lambda _request: torch.zeros(1, 9)), blocksize=4)
 
     chunks = list(handler.process(TTSInput(text="おはよう。")))
@@ -226,7 +227,7 @@ def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest
         clock[0] = 100.40
         return np.asarray(audio, dtype=np.float32)
 
-    monkeypatch.setattr(irodori_module.scipy.signal, "resample_poly", slow_resample)
+    monkeypatch.setattr("scipy.signal.resample_poly", slow_resample)
     handler = make_handler(FakeRuntime(synthesize))
     store = handler.turn_latency_store = TurnLatencyStore()
     tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)

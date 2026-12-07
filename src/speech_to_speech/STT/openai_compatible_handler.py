@@ -491,21 +491,15 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
 
         output: STTOut
         if source.mode == "progressive":
-            output = PartialTranscription(text=result.text, turn_id=source.turn_id, turn_revision=source.turn_revision)
+            output = PartialTranscription.from_audio(source, result.text)
         else:
-            output = Transcription(
-                text=result.text,
-                language_code=result.language,
-                turn_id=source.turn_id,
-                turn_revision=source.turn_revision,
-                speech_stopped_at_s=source.speech_end_at_s,
-            )
+            output = Transcription.from_audio(source, result.text, result.language)
         elapsed = perf_counter() - started_at_s
         request.elapsed_s = elapsed
         if self._publish_output(request, output):
             if request.trace_context is not None:
                 request.trace_context.accepted_stt_result(result.request_ids)
-            self._times.append(elapsed)
+            self._last_time = elapsed
             logger.info(
                 "OpenAI-compatible STT request completed turn=%s rev=%s mode=%s in %.3fs",
                 source.turn_id,

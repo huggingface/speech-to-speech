@@ -44,10 +44,7 @@ from speech_to_speech.LLM.chat import (
     make_user_audio_message,
     make_user_message,
 )
-
-# ===================================================================
-# Helpers
-# ===================================================================
+from speech_to_speech.LLM.compaction_prompt import build_compactor
 
 
 def _user(text: str) -> RealtimeConversationItemUserMessage:
@@ -113,14 +110,13 @@ def _assistant_msg_with_parts(*parts) -> RealtimeConversationItemAssistantMessag
     return RealtimeConversationItemAssistantMessage(type="message", role="assistant", content=content)
 
 
-# ===================================================================
-# 1. TestChatInit
-# ===================================================================
+@pytest.fixture
+def chat():
+    return Chat(size=5)
 
 
 class TestChatInit:
-    def test_default_state(self):
-        chat = Chat(size=5)
+    def test_default_state(self, chat):
         assert chat.size == 5
         assert chat.buffer == []
         assert chat.init_chat_message is None
@@ -128,81 +124,99 @@ class TestChatInit:
         assert chat._user_turn_count == 0
 
 
-# ===================================================================
-# 2. TestFactoryHelpers
-# ===================================================================
-
-
-class TestFactoryHelpers:
-    def test_make_user_message(self):
-        msg = make_user_message("hello")
-        assert isinstance(msg, RealtimeConversationItemUserMessage)
-        assert msg.role == "user"
-        assert msg.type == "message"
-        assert len(msg.content) == 1
-        assert msg.content[0].type == "input_text"
-        assert msg.content[0].text == "hello"
-
-    def test_make_user_audio_message(self):
-        msg = make_user_audio_message("abc123")
-        assert isinstance(msg, RealtimeConversationItemUserMessage)
-        assert msg.role == "user"
-        assert msg.type == "message"
-        assert len(msg.content) == 1
-        assert msg.content[0].type == "input_audio"
-        assert msg.content[0].audio == "abc123"
-
-    def test_make_assistant_message(self):
-        msg = make_assistant_message("world")
-        assert isinstance(msg, RealtimeConversationItemAssistantMessage)
-        assert msg.role == "assistant"
-        assert msg.type == "message"
-        assert len(msg.content) == 1
-        assert msg.content[0].type == "output_text"
-        assert msg.content[0].text == "world"
-
-    def test_make_system_message(self):
-        msg = make_system_message("You are helpful.")
-        assert isinstance(msg, RealtimeConversationItemSystemMessage)
-        assert msg.role == "system"
-        assert msg.type == "message"
-        assert len(msg.content) == 1
-        assert msg.content[0].type == "input_text"
-        assert msg.content[0].text == "You are helpful."
-
-
-# ===================================================================
-# 3. TestSystemMessages
-# ===================================================================
+@pytest.mark.parametrize(
+    "factory,model,role,part_type,field",
+    [
+        (make_user_message, RealtimeConversationItemUserMessage, "user", "input_text", "text"),
+        (make_user_audio_message, RealtimeConversationItemUserMessage, "user", "input_audio", "audio"),
+        (make_assistant_message, RealtimeConversationItemAssistantMessage, "assistant", "output_text", "text"),
+        (make_system_message, RealtimeConversationItemSystemMessage, "system", "input_text", "text"),
+    ],
+)
+def test_message_factory(factory, model, role, part_type, field):
+    message = factory("hello")
+    assert isinstance(message, model)
+    assert (message.role, message.type) == (role, "message")
+    (part,) = message.content
+    assert part.type == part_type
+    assert getattr(part, field) == "hello"
 
 
 class TestSystemMessages:
-    def test_sets_init_chat_message(self):
-        chat = Chat(size=5)
-        sys_msg = _system("Be concise.")
-        chat.add_item(sys_msg)
-        assert chat.init_chat_message is sys_msg
-
-    def test_overwrite_replaces_previous(self):
-        chat = Chat(size=5)
+    def test_overwrite_replaces_previous(self, chat):
         chat.add_item(_system("first"))
         chat.add_item(_system("second"))
         assert chat.init_chat_message.content[0].text == "second"
 
-    def test_system_message_not_in_buffer(self):
+    def test_system_item_after_conversation_stays_in_order(self):
+        """A system item after a turn is not folded into the leading prompt.
+
+        llama.cpp continues a chat that ends on an assistant message, so hoisting
+        the item leaves the previous reply as a prefill and drops the new text.
+        """
         chat = Chat(size=5)
-        chat.add_item(_system("system"))
-        assert chat.buffer == []
+        chat.add_item(_system("You are helpful."))
+        chat.add_item(_user("check the weather"))
+        chat.add_ordered_function_call(_fc("c1", "get_weather", "{}"))
+        chat.add_item(_fco("c1", "sunny"))
+        chat.add_item(_assistant("It is sunny."))
+        announcement = "run #21 finished, tell the operator briefly"
+        chat.add_item(_system(announcement))
 
+        assert chat.init_chat_message is not None
+        assert chat.init_chat_message.content[0].text == "You are helpful."
+        assert [item.content[0].text for item in chat.buffer if item.type == "message" and item.role == "system"] == [
+            announcement
+        ]
 
-# ===================================================================
-# 4. TestAddItemEviction
-# ===================================================================
+        chat.prepend_instructions("Speak briefly.")
+        transformers = chat.to_transformers_chat()
+        responses = chat.to_responses_api_chat()
+
+        assert [message["role"] for message in transformers] == [
+            "system",
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+            "user",
+        ]
+        assert transformers[0]["content"] == "Speak briefly.\n\nYou are helpful."
+        assert announcement not in transformers[0]["content"]
+        assert transformers[-1] == {"role": "user", "content": f"[System message]\n{announcement}\n[/System message]"}
+        assert transformers[-2] == {"role": "assistant", "content": "It is sunny."}
+        assert responses[0]["role"] == "system"
+        assert announcement not in responses[0]["content"][0]["text"]
+        assert responses[-1]["role"] == "system"
+        assert responses[-1]["content"][0]["text"] == announcement
+
+    def test_system_item_does_not_make_an_open_tool_result_late(self, chat):
+        chat.add_item(_user("do it"))
+        chat.add_ordered_function_call(_fc("c1", "lookup", "{}"))
+        chat.add_item(_user("anything else?"))
+        chat.add_item(_system("background note"))
+        chat.add_item(_fco("c1", "42"))
+
+        messages = chat.to_transformers_chat()
+
+        assert [message["role"] for message in messages] == ["user", "assistant", "tool", "user"]
+        assert messages[2]["content"] == "42"
+        assert messages[-1]["content"] == "anything else?\n[System message]\nbackground note\n[/System message]"
+
+    def test_system_item_does_not_close_an_incomplete_tool_batch(self, chat):
+        chat.add_item(_user("do both"))
+        chat.add_ordered_function_call(_fc("c1"))
+        chat.add_ordered_function_call(_fc("c2"))
+        chat.add_item(_fco("c1", "first"))
+        assert chat.has_incomplete_tool_batch()
+
+        chat.add_item(_system("note"))
+
+        assert chat.has_incomplete_tool_batch()
 
 
 class TestAddItemEviction:
-    def test_add_user_increments_turn_count(self):
-        chat = Chat(size=5)
+    def test_add_user_increments_turn_count(self, chat):
         assert chat._user_turn_count == 0
         chat.add_item(_user("hi"))
         assert chat._user_turn_count == 1
@@ -293,16 +307,10 @@ class TestAddItemEviction:
         assert user_texts == ["u3", "u4"]
 
 
-# ===================================================================
-# 5. TestAppendToolOutput
-# ===================================================================
-
-
 class TestAppendToolOutput:
     @pytest.mark.parametrize("buffered", [False, True], ids=["staged", "ordered"])
     @pytest.mark.parametrize("status", [None, "completed", "incomplete", "in_progress"])
-    def test_status_propagation_from_output(self, buffered, status):
-        chat = Chat(size=5)
+    def test_status_propagation_from_output(self, buffered, status, chat):
         chat.add_item(_user("hi"))
         other_call = _fc("other")
         chat.add_ordered_function_call(other_call)
@@ -319,8 +327,7 @@ class TestAppendToolOutput:
         assert "call_c1" not in chat._pending_tool_calls
         assert chat.buffer[-1] is fco
 
-    def test_ordered_output_appends_chronologically_and_serializes_adjacent(self):
-        chat = Chat(size=5)
+    def test_ordered_output_appends_chronologically_and_serializes_adjacent(self, chat):
         before = _assistant("before")
         call = _fc("c1")
         after = _assistant("after")
@@ -377,23 +384,16 @@ class TestAppendToolOutput:
         )
         assert reinjected.status == "incomplete"
 
-    def test_unknown_call_id_raises(self):
-        chat = Chat(size=5)
+    def test_unknown_call_id_raises(self, chat):
         with pytest.raises(ChatItemError, match="unknown_id"):
             chat.append_tool_output("unknown_id", _fco("unknown_id"))
         assert chat.buffer == []
 
 
-# ===================================================================
-# 6. TestAddItem
-# ===================================================================
-
-
 class TestAddItem:
     # -- System message --
 
-    def test_system_message_stored_outside_turn_buffer(self):
-        chat = Chat(size=5)
+    def test_system_message_stored_outside_turn_buffer(self, chat):
         sys_msg = _system("You are an expert.")
         chat.add_item(sys_msg)
         assert chat.init_chat_message is sys_msg
@@ -402,16 +402,14 @@ class TestAddItem:
     # -- User message --
 
     @pytest.mark.parametrize("factory", [_system, _user, _assistant, _fc, _fco])
-    def test_client_item_id_is_preserved(self, factory):
-        chat = Chat(size=5)
+    def test_client_item_id_is_preserved(self, factory, chat):
         if factory is _fco:
             chat.add_item(_fc())
         item = factory("snapshot") if factory in (_system, _user, _assistant) else factory()
         item.id = "client_context_1"
         assert chat.add_item(item).id == "client_context_1"
 
-    def test_client_item_id_matching_empty_history_marker_keeps_turn_order(self):
-        chat = Chat(size=5)
+    def test_client_item_id_matching_empty_history_marker_keeps_turn_order(self, chat):
         earlier_question = chat.add_item(_user("earlier question"))
         earlier_answer = chat.add_item(_assistant("earlier answer"))
         latest_question = _user("latest question")
@@ -423,41 +421,35 @@ class TestAddItem:
 
         assert chat.buffer == [earlier_question, earlier_answer, latest_question, latest_answer]
 
-    def test_user_message_text_appended(self):
-        chat = Chat(size=5)
+    def test_user_message_text_appended(self, chat):
         chat.add_item(_user("hi"))
         assert len(chat.buffer) == 1
         assert chat.buffer[0].content[0].text == "hi"
 
-    def test_user_message_filters_unsupported_content(self):
-        chat = Chat(size=5)
+    def test_user_message_filters_unsupported_content(self, chat):
         msg = _user_msg_with_parts(("text", "hello"), ("audio", "transcript"))
         chat.add_item(msg)
         assert len(chat.buffer[0].content) == 1
         assert chat.buffer[0].content[0].type == "input_text"
 
-    def test_user_message_keeps_audio_content_with_base64_audio(self):
-        chat = Chat(size=5)
+    def test_user_message_keeps_audio_content_with_base64_audio(self, chat):
         msg = make_user_audio_message("abc123")
         chat.add_item(msg)
         assert len(chat.buffer[0].content) == 1
         assert chat.buffer[0].content[0].type == "input_audio"
         assert chat.buffer[0].content[0].audio == "abc123"
 
-    def test_user_message_keeps_image_content(self):
-        chat = Chat(size=5)
+    def test_user_message_keeps_image_content(self, chat):
         msg = _user_msg_with_parts(("text", "look"), ("image", "http://img.png"))
         chat.add_item(msg)
         assert len(chat.buffer[0].content) == 2
 
-    def test_user_message_empty_after_filter_raises(self):
-        chat = Chat(size=5)
+    def test_user_message_empty_after_filter_raises(self, chat):
         msg = _user_msg_with_parts(("audio", "transcript only"))
         with pytest.raises(ChatItemError, match="no supported content"):
             chat.add_item(msg)
 
-    def test_user_message_empty_text_raises(self):
-        chat = Chat(size=5)
+    def test_user_message_empty_text_raises(self, chat):
         msg = RealtimeConversationItemUserMessage(
             type="message",
             role="user",
@@ -468,28 +460,24 @@ class TestAddItem:
 
     # -- Assistant message --
 
-    def test_assistant_message_appended(self):
-        chat = Chat(size=5)
+    def test_assistant_message_appended(self, chat):
         chat.add_item(_user("hi"))
         chat.add_item(_assistant("hello"))
         assert len(chat.buffer) == 2
         assert chat.buffer[1].content[0].text == "hello"
 
-    def test_assistant_message_filters_non_text(self):
-        chat = Chat(size=5)
+    def test_assistant_message_filters_non_text(self, chat):
         msg = _assistant_msg_with_parts(("text", "ok"), ("audio", "audio_data"))
         chat.add_item(msg)
         assert len(chat.buffer[0].content) == 1
         assert chat.buffer[0].content[0].type == "output_text"
 
-    def test_assistant_message_empty_after_filter_skipped(self):
-        chat = Chat(size=5)
+    def test_assistant_message_empty_after_filter_skipped(self, chat):
         msg = _assistant_msg_with_parts(("audio", "only audio"))
         chat.add_item(msg)
         assert len(chat.buffer) == 0
 
-    def test_assistant_message_empty_text_skipped(self):
-        chat = Chat(size=5)
+    def test_assistant_message_empty_text_skipped(self, chat):
         msg = RealtimeConversationItemAssistantMessage(
             type="message",
             role="assistant",
@@ -500,16 +488,14 @@ class TestAddItem:
 
     # -- Function call --
 
-    def test_function_call_staged_in_pending(self):
-        chat = Chat(size=5)
+    def test_function_call_staged_in_pending(self, chat):
         fc = _fc("c1", "do_stuff")
         chat.add_item(fc)
         assert len(chat.buffer) == 0
         assert "call_c1" in chat._pending_tool_calls
         assert chat._pending_tool_calls["call_c1"] is fc
 
-    def test_function_call_none_call_id_auto_generates(self):
-        chat = Chat(size=5)
+    def test_function_call_none_call_id_auto_generates(self, chat):
         fc = RealtimeConversationItemFunctionCall(
             type="function_call",
             call_id=None,
@@ -520,8 +506,7 @@ class TestAddItem:
         assert fc.call_id is not None
         assert fc.call_id.startswith("call_")
 
-    def test_function_call_empty_call_id_raises(self):
-        chat = Chat(size=5)
+    def test_function_call_empty_call_id_raises(self, chat):
         fc = RealtimeConversationItemFunctionCall(
             type="function_call",
             call_id="",
@@ -549,14 +534,12 @@ class TestAddItem:
         )
         assert not chat.has_pending_tool_calls()
 
-    def test_add_supported_item_still_rejects_a_missing_call_id(self):
-        chat = Chat(size=5)
+    def test_add_supported_item_still_rejects_a_missing_call_id(self, chat):
         fc = RealtimeConversationItemFunctionCall(type="function_call", name="lookup", arguments="{}")
         with pytest.raises(ChatItemError, match="missing a call_id"):
             add_supported_item(chat, fc)
 
-    def test_invalid_provisional_batch_rolls_back_earlier_items(self):
-        chat = Chat(size=5)
+    def test_invalid_provisional_batch_rolls_back_earlier_items(self, chat):
         existing = chat.add_item(_user("existing"))
         invalid_call = RealtimeConversationItemFunctionCall(
             type="function_call",
@@ -576,8 +559,7 @@ class TestAddItem:
         assert not chat.has_pending_tool_calls()
         assert chat._provisional_generations == {}
 
-    def test_generation_stays_provisional_until_response_delivery(self):
-        chat = Chat(size=5)
+    def test_generation_stays_provisional_until_response_delivery(self, chat):
         response_key = "completed_response"
         eager = chat.add_provisional_generation_items(response_key, [_assistant("before"), _fc("final")])
         assert eager is not None
@@ -589,8 +571,7 @@ class TestAddItem:
         assert chat.buffer == []
         assert chat._provisional_generations == {}
 
-    def test_delivered_generation_is_no_longer_rollbackable(self):
-        chat = Chat(size=5)
+    def test_delivered_generation_is_no_longer_rollbackable(self, chat):
         response_key = "completed_response"
         recorded = chat.add_provisional_generation_items(
             response_key,
@@ -604,8 +585,7 @@ class TestAddItem:
         assert [item.type for item in chat.buffer] == ["message", "function_call", "message"]
         assert chat._provisional_generations == {}
 
-    def test_committed_user_input_survives_response_delivery_cancellation(self):
-        chat = Chat(size=5)
+    def test_committed_user_input_survives_response_delivery_cancellation(self, chat):
         response_key = "completed_model_request"
         user = _user("keep me")
         assert user.id is None
@@ -625,31 +605,22 @@ class TestAddItem:
 
     # -- Function call output --
 
-    def test_function_call_output_delegates_to_append_tool_output(self):
-        chat = Chat(size=5)
+    def test_function_call_output_delegates_to_append_tool_output(self, chat):
         chat.add_item(_fc("c1"))
         fco = _fco("c1")
         chat.add_item(fco)
         assert chat.buffer[-1] is fco
 
-    def test_function_call_output_unknown_raises(self):
-        chat = Chat(size=5)
+    def test_function_call_output_unknown_raises(self, chat):
         with pytest.raises(ChatItemError, match="no_such_call"):
             chat.add_item(_fco("no_such_call"))
 
 
-# ===================================================================
-# 7. TestToResponseApiChat
-# ===================================================================
-
-
 class TestToResponseApiChat:
-    def test_empty_chat(self):
-        chat = Chat(size=5)
+    def test_empty_chat(self, chat):
         assert chat.to_responses_api_chat() == []
 
-    def test_system_message_serialized(self):
-        chat = Chat(size=5)
+    def test_system_message_serialized(self, chat):
         chat.add_item(_system("Be brief."))
         result = chat.to_responses_api_chat()
         assert len(result) == 1
@@ -658,8 +629,7 @@ class TestToResponseApiChat:
         assert result[0]["content"][0]["text"] == "Be brief."
         assert result[0]["content"][0]["type"] == "input_text"
 
-    def test_system_message_empty_text_fallback(self):
-        chat = Chat(size=5)
+    def test_system_message_empty_text_fallback(self, chat):
         sys_msg = RealtimeConversationItemSystemMessage(
             type="message",
             role="system",
@@ -669,16 +639,14 @@ class TestToResponseApiChat:
         result = chat.to_responses_api_chat()
         assert result[0]["content"][0]["text"] == "A helpful AI assistant."
 
-    def test_user_text_message(self):
-        chat = Chat(size=5)
+    def test_user_text_message(self, chat):
         chat.add_item(_user("What is 2+2?"))
         result = chat.to_responses_api_chat()
         assert len(result) == 1
         assert result[0]["role"] == "user"
         assert result[0]["content"][0]["text"] == "What is 2+2?"
 
-    def test_user_image_message(self):
-        chat = Chat(size=5)
+    def test_user_image_message(self, chat):
         msg = _user_msg_with_parts(("text", "Describe"), ("image", "http://img.png"))
         chat.add_item(msg)
         result = chat.to_responses_api_chat()
@@ -688,8 +656,7 @@ class TestToResponseApiChat:
         assert content[1]["type"] == "input_image"
         assert content[1]["image_url"] == "http://img.png"
 
-    def test_user_audio_message_becomes_role_preserving_placeholder(self):
-        chat = Chat(size=5)
+    def test_user_audio_message_becomes_role_preserving_placeholder(self, chat):
         chat.add_item(make_user_audio_message("abc123"))
 
         result = chat.to_responses_api_chat()
@@ -707,8 +674,7 @@ class TestToResponseApiChat:
             }
         ]
 
-    def test_assistant_message(self):
-        chat = Chat(size=5)
+    def test_assistant_message(self, chat):
         msg = make_assistant_message("Hello there.")
         msg.status = "completed"
         chat.add_item(msg)
@@ -719,62 +685,31 @@ class TestToResponseApiChat:
         assert result[0]["status"] == "completed"
         assert result[0]["content"][0]["text"] == "Hello there."
 
-    def test_assistant_message_default_status(self):
-        chat = Chat(size=5)
+    def test_assistant_message_default_status(self, chat):
         msg = make_assistant_message("hi")
         chat.add_item(msg)
         result = chat.to_responses_api_chat()
         assert result[0]["status"] == "completed"
 
-    def test_function_call_with_id_and_status(self):
-        chat = Chat(size=5)
-        fc = _fc("c1", "search", '{"q": "test"}')
-        chat.add_item(fc)
-        fco = _fco("c1", '{"result": 1}', status="completed")
-        chat.add_item(fco)
-        result = chat.to_responses_api_chat()
-        entry = result[0]
-        assert entry["type"] == "function_call"
-        assert entry["call_id"] == "call_c1"
-        assert entry["name"] == "search"
-        assert entry["arguments"] == '{"q": "test"}'
-        assert entry["id"] == fc.id
-        assert entry["status"] == "completed"
-
-    def test_function_call_without_optional_fields(self):
-        chat = Chat(size=5)
-        fc = _fc("c2", "noop")
-        chat.add_item(fc)
-        fco = _fco("c2")
-        chat.add_item(fco)
-        result = chat.to_responses_api_chat()
-        entry = result[0]
-        assert entry["call_id"] == "call_c2"
-        assert entry["id"] == fc.id
-
-    def test_function_call_output_with_id_and_status(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1"))
-        fco = _fco("c1", '{"result": 42}')
-        fco.status = "completed"
-        chat.add_item(fco)
-        result = chat.to_responses_api_chat()
-        entry = result[-1]
-        assert entry["type"] == "function_call_output"
-        assert entry["call_id"] == "call_c1"
-        assert entry["output"] == '{"result": 42}'
-        assert entry["id"] == fco.id
-        assert entry["status"] == "completed"
-
-    def test_function_call_output_without_optional_fields(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1"))
-        fco = _fco("c1")
-        chat.add_item(fco)
-        result = chat.to_responses_api_chat()
-        entry = result[-1]
-        assert entry["id"] == fco.id
-        assert "status" not in entry
+    @pytest.mark.parametrize("status", ["completed", None])
+    def test_serializes_tool_call_and_output(self, chat, status):
+        call = _fc("c1", "search", '{"q": "test"}')
+        output = _fco("c1", '{"result": 42}', status=status)
+        chat.add_item(call)
+        chat.add_item(output)
+        serialized_call, serialized_output = chat.to_responses_api_chat()
+        assert serialized_call["type"] == "function_call"
+        assert serialized_call["id"] == call.id
+        assert serialized_call["name"] == "search"
+        assert serialized_call["arguments"] == '{"q": "test"}'
+        assert serialized_call["call_id"] == serialized_output["call_id"] == "call_c1"
+        assert serialized_output["type"] == "function_call_output"
+        assert serialized_output["id"] == output.id
+        assert serialized_output["output"] == '{"result": 42}'
+        if status is None:
+            assert "status" not in serialized_output
+        else:
+            assert serialized_call["status"] == serialized_output["status"] == status
 
     def test_full_mixed_conversation(self):
         chat = Chat(size=10)
@@ -794,24 +729,16 @@ class TestToResponseApiChat:
         assert result[4]["role"] == "assistant"
 
 
-# ===================================================================
-# 8. TestToTransformersChat
-# ===================================================================
-
-
 class TestToTransformersChat:
-    def test_empty_chat(self):
-        chat = Chat(size=5)
+    def test_empty_chat(self, chat):
         assert chat.to_transformers_chat() == []
 
-    def test_system_message(self):
-        chat = Chat(size=5)
+    def test_system_message(self, chat):
         chat.add_item(_system("Be concise."))
         result = chat.to_transformers_chat()
         assert result == [{"role": "system", "content": "Be concise."}]
 
-    def test_user_text_only_produces_string_content(self):
-        chat = Chat(size=5)
+    def test_user_text_only_produces_string_content(self, chat):
         chat.add_item(_user("hi there"))
         result = chat.to_transformers_chat()
         assert len(result) == 1
@@ -819,15 +746,13 @@ class TestToTransformersChat:
         assert isinstance(result[0]["content"], str)
         assert result[0]["content"] == "hi there"
 
-    def test_user_multi_text_parts_joined(self):
-        chat = Chat(size=5)
+    def test_user_multi_text_parts_joined(self, chat):
         msg = _user_msg_with_parts(("text", "hello"), ("text", "world"))
         chat.add_item(msg)
         result = chat.to_transformers_chat()
         assert result[0]["content"] == "hello world"
 
-    def test_user_with_images_produces_list_content(self):
-        chat = Chat(size=5)
+    def test_user_with_images_produces_list_content(self, chat):
         msg = _user_msg_with_parts(("text", "look"), ("image", "http://img.png"))
         chat.add_item(msg)
         result = chat.to_transformers_chat()
@@ -835,8 +760,7 @@ class TestToTransformersChat:
         assert isinstance(result[0]["content"], list)
         assert len(result[0]["content"]) == 2
 
-    def test_assistant_message_text_joined(self):
-        chat = Chat(size=5)
+    def test_assistant_message_text_joined(self, chat):
         msg = RealtimeConversationItemAssistantMessage(
             type="message",
             role="assistant",
@@ -849,58 +773,28 @@ class TestToTransformersChat:
         result = chat.to_transformers_chat()
         assert result[0] == {"role": "assistant", "content": "part1 part2"}
 
-    def test_function_call_valid_json_args(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1", "search", '{"query": "test"}'))
-        chat.add_item(_fco("c1", "ok"))
-        result = chat.to_transformers_chat()
-        entry = result[0]
-        assert entry["role"] == "assistant"
-        assert len(entry["tool_calls"]) == 1
-        tc = entry["tool_calls"][0]
-        assert tc["type"] == "function"
-        assert tc["id"] == "call_c1"
-        assert tc["function"]["name"] == "search"
-        assert tc["function"]["arguments"] == {"query": "test"}
-
-    def test_function_call_invalid_json_falls_back(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1", "broken", "not valid json"))
-        chat.add_item(_fco("c1", "ok"))
-        result = chat.to_transformers_chat()
-        assert result[0]["tool_calls"][0]["function"]["arguments"] == {}
-
-    def test_function_call_empty_string_args(self):
-        chat = Chat(size=5)
-        fc = _fc("c1", "f", "")
-        chat.add_item(fc)
-        chat.add_item(_fco("c1", "ok"))
-        result = chat.to_transformers_chat()
-        assert result[0]["tool_calls"][0]["function"]["arguments"] == {}
-
-    def test_function_call_output_resolves_name(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1", "lookup"))
+    @pytest.mark.parametrize(
+        "arguments,expected", [('{"query":"test"}', {"query": "test"}), ("not valid json", {}), ("", {})]
+    )
+    def test_paired_tool_call_and_output(self, chat, arguments, expected):
+        chat.add_item(_fc("c1", "search", arguments))
         chat.add_item(_fco("c1", "result_data"))
-        result = chat.to_transformers_chat()
-        tool_entry = result[1]
-        assert tool_entry["role"] == "tool"
-        assert tool_entry["tool_call_id"] == "call_c1"
-        assert tool_entry["name"] == "lookup"
-        assert tool_entry["content"] == "result_data"
+        assistant, output = chat.to_transformers_chat()
+        assert assistant["role"] == "assistant"
+        (tool,) = assistant["tool_calls"]
+        assert tool == {"type": "function", "id": "call_c1", "function": {"name": "search", "arguments": expected}}
+        assert output == {"role": "tool", "tool_call_id": "call_c1", "name": "search", "content": "result_data"}
 
-    def test_function_call_output_no_matching_call_empty_name(self):
-        chat = Chat(size=5)
+    def test_function_call_output_no_matching_call_empty_name(self, chat):
         fco = _fco("orphan_id", "data")
         fco.id = "fco_orphan"
         chat.buffer.append(fco)
         result = chat.to_transformers_chat()
         assert result[0]["name"] == ""
 
-    def test_adjacent_user_messages_serialize_as_one_without_changing_history(self):
+    def test_adjacent_user_messages_serialize_as_one_without_changing_history(self, chat):
         # An interrupted or failed reply leaves user turns back to back; strict
         # templates (Gemma, Mistral) reject that, so they render as one message.
-        chat = Chat(size=5)
         chat.add_item(_user("Find a flight"))
         chat.add_item(_user("Actually, a hotel"))
         assert chat.to_transformers_chat() == [{"role": "user", "content": "Find a flight\nActually, a hotel"}]
@@ -919,8 +813,7 @@ class TestToTransformersChat:
         assert len(chat.buffer) == 3
 
     @pytest.mark.parametrize("image_in_first_message", [False, True])
-    def test_adjacent_mixed_user_messages_preserve_text_boundary(self, image_in_first_message):
-        chat = Chat(size=5)
+    def test_adjacent_mixed_user_messages_preserve_text_boundary(self, image_in_first_message, chat):
         first_parts = [("text", "The access code is 12")]
         second_parts = [("text", "34 is a different code.")]
         if image_in_first_message:
@@ -961,8 +854,7 @@ class TestToTransformersChat:
         assert result[3]["name"] == "action"
         assert result[4] == {"role": "assistant", "content": "All set."}
 
-    def test_function_call_carries_empty_content(self):
-        chat = Chat(size=5)
+    def test_function_call_carries_empty_content(self, chat):
         chat.add_item(_fc("c1", "search", '{"query": "test"}'))
         chat.add_item(_fco("c1", "ok"))
         entry = chat.to_transformers_chat()[0]
@@ -979,7 +871,7 @@ class TestToTransformersChat:
         assert len(assistant_entries) == 2
         assert all("content" in m for m in assistant_entries)
 
-    def test_function_call_renders_in_template_reading_content(self):
+    def test_function_call_renders_in_template_reading_content(self, chat):
         """Chat templates read ``content`` on every assistant message, tool calls included.
 
         Concatenation mirrors what the Qwen3 template does; a missing key would
@@ -987,7 +879,6 @@ class TestToTransformersChat:
         """
         sandbox = pytest.importorskip("jinja2.sandbox")
 
-        chat = Chat(size=5)
         chat.add_item(_user("What's the weather?"))
         chat.add_item(_fc("c1", "get_weather", '{"city": "Paris"}'))
         chat.add_item(_fco("c1", "18C, clear"))
@@ -1035,49 +926,22 @@ class TestToTransformersChat:
         assert [call["id"] for call in result[3]["tool_calls"]] == ["call_c2"]
 
 
-# ===================================================================
-# 9. TestCopyAndReset
-# ===================================================================
-
-
 class TestCopyAndReset:
-    def test_copy_buffer_independent(self):
-        chat = Chat(size=5)
-        chat.add_item(_user("original"))
-        clone = chat.copy()
-        clone.add_item(_user("extra"))
-        assert len(chat.buffer) == 1
-        assert len(clone.buffer) == 2
-
-    def test_copy_preserves_init_chat_message(self):
-        chat = Chat(size=5)
-        sys_msg = _system("Keep it short.")
-        chat.add_item(sys_msg)
-        clone = chat.copy()
-        assert clone.init_chat_message is sys_msg
-
-    def test_copy_preserves_pending_tool_calls_independently(self):
-        chat = Chat(size=5)
-        chat.add_item(_fc("c1"))
-        clone = chat.copy()
-        assert "call_c1" in clone._pending_tool_calls
-        clone._pending_tool_calls.pop("call_c1")
-        assert "call_c1" in chat._pending_tool_calls
-
-    def test_copy_preserves_size(self):
+    def test_copy_preserves_state_and_separates_mutable_collections(self):
         chat = Chat(size=7)
+        system = _system("Keep it short.")
+        for item in (system, _user("one"), _user("two"), _fc("c1")):
+            chat.add_item(item)
         clone = chat.copy()
         assert clone.size == 7
-
-    def test_copy_preserves_user_turn_count(self):
-        chat = Chat(size=5)
-        chat.add_item(_user("u1"))
-        chat.add_item(_user("u2"))
-        clone = chat.copy()
+        assert clone.init_chat_message is system
         assert clone._user_turn_count == 2
+        clone._pending_tool_calls.pop("call_c1")
+        assert "call_c1" in chat._pending_tool_calls
+        clone.add_item(_user("extra"))
+        assert len(clone.buffer) == len(chat.buffer) + 1
 
-    def test_reset_clears_everything(self):
-        chat = Chat(size=5)
+    def test_reset_clears_everything(self, chat):
         chat.add_item(_system("sys"))
         chat.add_item(_user("u"))
         chat.add_item(_fc("c1"))
@@ -1091,16 +955,7 @@ class TestCopyAndReset:
         assert chat.init_chat_message is None
         assert chat._pending_tool_calls == {}
         assert chat._user_turn_count == 0
-
-    def test_reset_preserves_size(self):
-        chat = Chat(size=3)
-        chat.reset()
-        assert chat.size == 3
-
-
-# ===================================================================
-# 10. TestStripImages
-# ===================================================================
+        assert chat.size == 5
 
 
 class TestStripImages:
@@ -1161,11 +1016,6 @@ class TestStripImages:
             assert json.loads(consumed_after.content[-1].text)["input_error"]["message"] == error
             chat.strip_images(consumed_ids, error=error)
             assert len(consumed_after.content) == 2
-
-
-# ===================================================================
-# 12. TestCompaction
-# ===================================================================
 
 
 def _wait_thread(chat: Chat, timeout: float = 2.0) -> None:
@@ -1526,6 +1376,36 @@ class TestCompaction:
 
         assert chat.init_chat_message is sys_msg
 
+    def test_compaction_summarizes_mid_conversation_system_messages_once(self):
+        chat = Chat(size=2)
+        prompts = []
+
+        def summarize(system_prompt, user_prompt):
+            prompts.append(user_prompt)
+            return json.dumps({"user_summary": "User summary", "assistant_summary": "Assistant summary"})
+
+        compactor = build_compactor(summarize)
+        chat.add_item(_system("Leading instructions"))
+        for i in range(6):
+            chat.add_item(_user(f"question {i}"))
+            chat.add_item(_assistant(f"answer {i}"))
+            chat.add_item(_system(f"announcement {i}"))
+            chat.trim_if_needed(compactor)
+            _wait_thread(chat)
+
+        assert len(prompts) > 1
+        transcript = "\n".join(prompts)
+        for i in range(5):
+            assert transcript.count(f"System: announcement {i}") == 1
+            assert f"Assistant: answer {i}\n\nSystem: announcement {i}" in transcript
+        assert "Leading instructions" not in transcript
+        assert "announcement 5" not in transcript
+        messages = chat.to_responses_api_chat()
+        assert [m["content"][0]["text"] for m in messages if m.get("role") == "system"] == [
+            "Leading instructions",
+            "announcement 5",
+        ]
+
     def test_snapshot_strips_images(self):
         chat = Chat(size=2)
         captured: list = []
@@ -1614,8 +1494,7 @@ def _texts(chat: Chat) -> list[str]:
 
 
 class TestTurnOrdering:
-    def test_generation_output_stays_ahead_of_speech_that_arrived_meanwhile(self):
-        chat = Chat(size=5)
+    def test_generation_output_stays_ahead_of_speech_that_arrived_meanwhile(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1625,8 +1504,7 @@ class TestTurnOrdering:
         assert recorded is not None
         assert _texts(chat) == ["A", "answer A", "B"]
 
-    def test_multi_item_generation_keeps_its_own_emission_order(self):
-        chat = Chat(size=5)
+    def test_multi_item_generation_keeps_its_own_emission_order(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1647,8 +1525,7 @@ class TestTurnOrdering:
         assert _texts(chat) == ["A", "first", "second", "B"]
 
     @pytest.mark.parametrize("later_id", [None, "__history_start__"])
-    def test_generation_started_on_empty_history_precedes_later_speech(self, later_id):
-        chat = Chat(size=5)
+    def test_generation_started_on_empty_history_precedes_later_speech(self, later_id, chat):
         anchor = chat.history_anchor_id()
         later_user = _user("B")
         later_user.id = later_id
@@ -1658,8 +1535,7 @@ class TestTurnOrdering:
 
         assert _texts(chat) == ["out of the blue", "B"]
 
-    def test_output_is_appended_when_its_anchor_turn_is_gone(self):
-        chat = Chat(size=5)
+    def test_output_is_appended_when_its_anchor_turn_is_gone(self, chat):
         user_a = chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1670,8 +1546,7 @@ class TestTurnOrdering:
 
         assert _texts(chat) == ["B", "answer A"]
 
-    def test_ordered_function_call_is_placed_in_its_own_turn(self):
-        chat = Chat(size=5)
+    def test_ordered_function_call_is_placed_in_its_own_turn(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1680,8 +1555,7 @@ class TestTurnOrdering:
 
         assert [item.type for item in chat.buffer] == ["message", "function_call", "message"]
 
-    def test_unpaired_ordered_call_is_shown_with_a_pending_output(self):
-        chat = Chat(size=5)
+    def test_unpaired_ordered_call_is_shown_with_a_pending_output(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1716,8 +1590,7 @@ class TestTurnOrdering:
         ]
         assert [item.type for item in chat.buffer] == ["message", "message", "function_call", "message", "message"]
 
-    def test_paired_call_is_serialized_once_its_output_arrives_after_later_speech(self):
-        chat = Chat(size=5)
+    def test_paired_call_is_serialized_once_its_output_arrives_after_later_speech(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_item(_user("B"))
@@ -1732,8 +1605,7 @@ class TestTurnOrdering:
             "message",
         ]
 
-    def test_second_commit_of_a_turn_follows_the_items_it_already_wrote(self):
-        chat = Chat(size=5)
+    def test_second_commit_of_a_turn_follows_the_items_it_already_wrote(self, chat):
         chat.add_item(_user("A"))
         anchor = chat.history_anchor_id()
         chat.add_provisional_generation_items("response-a", [_assistant("first")], after_item_id=anchor)

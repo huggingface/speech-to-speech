@@ -52,7 +52,7 @@ class ZeroGPUSTTHandler(BaseSTTHandler):
                 )
             return
         if item.mode == "progressive":
-            yield PartialTranscription(text=text, turn_id=item.turn_id, turn_revision=item.turn_revision)
+            yield PartialTranscription.from_audio(item, text)
         else:
             self._record_final_stt(item, perf_counter() - started)
             try:
@@ -70,13 +70,7 @@ class ZeroGPUSTTHandler(BaseSTTHandler):
                 detected = None
             if detected:
                 self.last_language = detected
-            yield Transcription(
-                text=text,
-                language_code=f"{detected}-auto" if detected else None,
-                turn_id=item.turn_id,
-                turn_revision=item.turn_revision,
-                speech_stopped_at_s=item.speech_end_at_s,
-            )
+            yield Transcription.from_audio(item, text, f"{detected}-auto" if detected else None)
 
     def on_session_end(self):
         super().on_session_end()

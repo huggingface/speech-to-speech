@@ -282,6 +282,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         audio_history_turns: int = 1,
         llm_current_date: bool = False,
         llm_timezone: Optional[str] = None,
+        audio_input: bool = False,
         **_kwargs: Any,
     ) -> None:
         self.cancel_scope = cancel_scope
@@ -293,6 +294,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self.current_date = llm_current_date
         self.current_date_tz = prompt_timezone(llm_timezone)
         self.gen_kwargs = dict(gen_kwargs)
+        self.audio_input = audio_input
         self.audio_max_tokens = audio_max_tokens
         self.audio_temperature = audio_temperature
         if audio_content_type not in {"input_audio", "audio_url"}:
@@ -729,10 +731,15 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         self._async_runner = None
         self._async_client = None
 
-    def _turn_output_allowed(self, turn_id: str | None, turn_revision: int | None) -> bool:
-        if self.speculative_turns is None:
-            return True
-        return self.speculative_turns.wait_for_gate(turn_id, turn_revision)
+    def _turn_output_allowed(
+        self, turn_id: str | None, turn_revision: int | None, *, hold_for_grace: bool = True
+    ) -> bool:
+        return self.speculative_turns is None or self.speculative_turns.wait_for_gate(
+            turn_id, turn_revision, hold_for_grace=hold_for_grace
+        )
+
+    def _turn_allowed(self, turn: _Turn) -> bool:
+        return self._turn_output_allowed(turn.turn_id, turn.turn_revision, hold_for_grace=not turn.wants_audio)
 
     def _apply_config(
         self,
@@ -810,7 +817,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             fc_item = ResponsesFunctionCall(
                 **fc_item.model_dump(exclude_unset=True), response_item=event.response_item.model_copy(deep=True)
             )
-        if self._turn_is_cancelled(turn) or not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
+        if self._turn_is_cancelled(turn) or not self._turn_allowed(turn):
             logger.info("LLM generation cancelled (stale speculative turn)")
             return
         state.history_items.append(fc_item)
@@ -827,12 +834,13 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     # ── consumption ─────────────────────────────────────────────────────────--
 
-    def _consume_streaming(
+    def _consume_events(
         self,
         events: Iterator[ProviderEvent],
         state: _GenState,
         turn: _Turn,
     ) -> Generator[LLMOut, None, bool]:
+        streaming = self.stream
         cancelled = False
         printable_text = ""
         sentence_batch: list[str] = []
@@ -840,7 +848,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         def _flush(batch: list[str]) -> Iterator[LLMOut]:
             if not batch:
                 return
-            if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
+            if not self._turn_allowed(turn):
                 logger.info("LLM generation cancelled (stale speculative turn)")
                 return
             yield self._chunk(turn, state, text=" ".join(batch))
@@ -878,7 +886,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     sentence_batch.append(remove_markdown(printable_text.strip()))
                     printable_text = ""
                 if sentence_batch:
-                    if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
+                    if not self._turn_allowed(turn):
                         logger.info("LLM generation cancelled (stale speculative turn)")
                         cancelled = True
                         break
@@ -886,6 +894,16 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     sentence_batch = []
                 yield from self._record_tool_call(state, turn, event)
             elif isinstance(event, TextDelta):
+                if not streaming:
+                    # Text-only keeps every character verbatim; audio strips markdown
+                    # and TTS-unfriendly symbols. Not per-delta here: each TextDelta
+                    # in the non-streaming path already carries the full response.
+                    spoken = event.text if not turn.wants_audio else remove_markdown(remove_unspeechable(event.text))
+                    state.clean_text += spoken
+                    out = spoken if not turn.wants_audio else spoken.strip()
+                    if out and not self._turn_is_cancelled(turn) and self._turn_allowed(turn):
+                        yield self._chunk(turn, state, text=out)
+                    continue
                 if not turn.wants_audio:
                     # Text-only: forward verbatim. Keep every character (no
                     # remove_unspeechable, which strips TTS-unfriendly symbols) and
@@ -907,7 +925,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                     for s in sentences[:-1]:
                         sentence_batch.append(remove_markdown(s))
                         if len(sentence_batch) >= self.stream_batch_sentences:
-                            if not self._turn_output_allowed(turn.turn_id, turn.turn_revision):
+                            if not self._turn_allowed(turn):
                                 logger.info("LLM generation cancelled (stale speculative turn)")
                                 cancelled = True
                                 break
@@ -926,67 +944,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 else:
                     logger.debug("Clean text: %s", transcript_for_log(state.clean_text))
                     yield from _flush(sentence_batch)
+            if not streaming:
+                logger.debug("Clean text: %s", transcript_for_log(state.clean_text))
             logger.info("Tools: %s", transcript_for_log(state.tools))
         return (
             not cancelled
             and not self._turn_is_cancelled(turn)
             and self._turn_is_latest(turn.turn_id, turn.turn_revision)
-            and self._turn_output_allowed(turn.turn_id, turn.turn_revision)
-        )
-
-    def _consume_nonstreaming(
-        self,
-        events: Iterator[ProviderEvent],
-        state: _GenState,
-        turn: _Turn,
-    ) -> Generator[LLMOut, None, bool]:
-        cancelled = False
-        for event in events:
-            if isinstance(event, Usage):
-                state.input_tokens = event.input_tokens
-                state.output_tokens = event.output_tokens
-                continue
-            if self._turn_is_cancelled(turn) or not self._turn_is_latest(turn.turn_id, turn.turn_revision):
-                logger.info("LLM generation cancelled (interruption)")
-                cancelled = True
-                break
-            if isinstance(event, ProviderResponseEnd):
-                state.ending = event
-                if event.status == "failed":
-                    raise _ProviderResponseError(
-                        event.error or "The language model provider reported a failed response."
-                    )
-            elif isinstance(event, AssistantMessage):
-                state.history_items.append(event.to_chat_item())
-            elif isinstance(event, ResponseReasoningItem):
-                state.history_items.append(event.model_copy(deep=True))
-            elif isinstance(event, ReasoningDelta):
-                if event.text and turn.runtime_config.reasoning_text_enabled:
-                    state.reasoning.setdefault(event.kind, []).append(event.text)
-            elif isinstance(event, ToolCall):
-                if state.ending.status != "completed":
-                    continue
-                yield from self._record_tool_call(state, turn, event)
-            elif isinstance(event, TextDelta):
-                # Text-only keeps every character verbatim; audio strips markdown
-                # and TTS-unfriendly symbols. Not per-delta here: each TextDelta
-                # in the non-streaming path already carries the full response.
-                spoken = event.text if not turn.wants_audio else remove_markdown(remove_unspeechable(event.text))
-                state.clean_text += spoken
-                out = spoken if not turn.wants_audio else spoken.strip()
-                if (
-                    out
-                    and not self._turn_is_cancelled(turn)
-                    and self._turn_output_allowed(turn.turn_id, turn.turn_revision)
-                ):
-                    yield self._chunk(turn, state, text=out)
-        logger.debug("Clean text: %s", transcript_for_log(state.clean_text))
-        logger.info("Tools: %s", transcript_for_log(state.tools))
-        return (
-            not cancelled
-            and not self._turn_is_cancelled(turn)
-            and self._turn_is_latest(turn.turn_id, turn.turn_revision)
-            and self._turn_output_allowed(turn.turn_id, turn.turn_revision)
+            and self._turn_allowed(turn)
         )
 
     # ── orchestration ─────────────────────────────────────────────────────────
@@ -1112,11 +1077,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                                 tracker.record_llm_ttft(perf_counter() - generation_started_at_s)
                             yield event
 
-                    observed_events = measured_events()
-                    if self.stream:
-                        generation_completed = yield from self._consume_streaming(observed_events, state, turn)
-                    else:
-                        generation_completed = yield from self._consume_nonstreaming(observed_events, state, turn)
+                    generation_completed = yield from self._consume_events(measured_events(), state, turn)
             except _StreamInterrupted:
                 logger.info("LLM generation cancelled (interruption)")
             except Exception as exc:
@@ -1207,7 +1168,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 and generation_completed
                 and not self._turn_is_cancelled(turn)
                 and self._turn_is_latest(turn.turn_id, turn.turn_revision)
-                and self._turn_output_allowed(turn.turn_id, turn.turn_revision)
+                and self._turn_allowed(turn)
             )
             if proposal_allowed and not is_out_of_band(turn.response):
                 history = ResponseHistory.capture(
@@ -1266,8 +1227,15 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 except Exception:
                     pass
 
-    def _process_audio(self, request: LLMIn) -> Iterator[LLMOut]:
-        """Process an audio-input turn through the selected backend protocol."""
+    def process(self, request: LLMIn) -> Iterator[LLMOut]:
+        """Generate a response using the wire format selected for this turn."""
+        retained_audio = not is_out_of_band(request.response) and any(
+            part.type == "input_audio"
+            for item in request.runtime_config.chat.copy().buffer
+            if isinstance(item, RealtimeConversationItemUserMessage)
+            for part in item.content
+        )
+        audio_turn = request.audio is not None or retained_audio
         runtime_config = request.runtime_config
         response = request.response
         turn_id = request.turn_id
@@ -1324,27 +1292,31 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             current_date=current_date_for_prompt(enable=self.current_date, timezone=self.current_date_tz),
         )
 
-        optional_kwargs = self._build_audio_optional_kwargs(
-            response,
-            req_tools,
-            req_tool_choice,
-            resolve_reasoning_effort(runtime_config, response),
-        )
-        input_history = None
-        if request.audio is not None:
-            audio_b64 = self._audio_to_wav_base64(request.audio, request.audio_sample_rate)
-            audio_message = make_user_audio_message(audio_b64)
-            if request.input_item_id is not None:
-                audio_message.id = request.input_item_id
-            active_chat.add_item(audio_message)
-            if not is_out_of_band(response):
-                input_history = audio_message
+        effort = resolve_reasoning_effort(runtime_config, response)
+        if audio_turn:
+            optional_kwargs = self._build_audio_optional_kwargs(
+                response,
+                req_tools,
+                req_tool_choice,
+                effort,
+            )
+            input_history = None
+            if request.audio is not None:
+                audio_b64 = self._audio_to_wav_base64(request.audio, request.audio_sample_rate)
+                audio_message = make_user_audio_message(audio_b64)
+                if request.input_item_id is not None:
+                    audio_message.id = request.input_item_id
+                active_chat.add_item(audio_message)
+                if not is_out_of_band(response):
+                    input_history = audio_message
 
-        # Cleanup only the audio this snapshot consumed. Audio that arrived or
-        # was revised during generation must remain available for the next turn.
-        consumed_audio_items = [
-            item for item in active_chat.buffer if isinstance(item, RealtimeConversationItemUserMessage)
-        ]
+            # Cleanup only the audio this snapshot consumed. Audio that arrived or
+            # was revised during generation must remain available for the next turn.
+            consumed_audio_items = [
+                item for item in active_chat.buffer if isinstance(item, RealtimeConversationItemUserMessage)
+            ]
+        else:
+            optional_kwargs = self._build_optional_kwargs(req_tools, req_tool_choice, effort)
 
         turn = _Turn(
             language_code=language_code,
@@ -1360,6 +1332,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             prefetch_transaction=request.prefetch_transaction,
             history_anchor_id=history_anchor_id,
         )
+        if not audio_turn:
+            yield from self._generate(active_chat, original_chat, turn, optional_kwargs)
+            return
+
         yield from self._generate(
             active_chat,
             original_chat,
@@ -1372,95 +1348,6 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             audio_history_turns=self.audio_history_turns,
             consumed_audio_items=consumed_audio_items,
         )
-
-    def process(self, request: LLMIn) -> Iterator[LLMOut]:
-        """Process a language model request and yield LLMResponseChunks."""
-        retained_audio = not is_out_of_band(request.response) and any(
-            part.type == "input_audio"
-            for item in request.runtime_config.chat.copy().buffer
-            if isinstance(item, RealtimeConversationItemUserMessage)
-            for part in item.content
-        )
-        if request.audio is not None or retained_audio:
-            yield from self._process_audio(request)
-            return
-
-        runtime_config = request.runtime_config
-        response = request.response
-        turn_id = request.turn_id
-        turn_revision = request.turn_revision
-        speech_stopped_at_s = request.speech_stopped_at_s
-        gen = self.cancel_scope.generation if self.cancel_scope else None
-        if not self._turn_is_latest(turn_id, turn_revision):
-            logger.info("Skipping stale LLM request for turn=%s rev=%s", turn_id, turn_revision)
-            yield EndOfResponse(
-                turn_id=turn_id,
-                turn_revision=turn_revision,
-                cancel_generation=gen,
-                response_key=request.response_key,
-            )
-            return
-
-        original_chat = runtime_config.chat
-        active_chat = original_chat.copy(deep=True)
-        history_anchor_id = active_chat.history_anchor_id()
-        if is_out_of_band(response):
-            try:
-                active_chat = build_active_chat(active_chat, response)
-            except ChatItemError as exc:
-                log_exception(logger, "Out-of-band response rejected", exc, level=logging.INFO)
-                yield EndOfResponse(
-                    turn_id=turn_id,
-                    turn_revision=turn_revision,
-                    cancel_generation=gen,
-                    response_key=request.response_key,
-                    error=str(exc),
-                )
-                return
-        language_code = request.language_code
-        language_code, _ = resolve_auto_language(language_code)
-        lang_name = language_name_for_prompt(language_code, enable=self.enable_lang_prompt)
-        instructions = (
-            response.instructions
-            if response is not None and response.instructions is not None
-            else runtime_config.session.instructions
-        ) or ""
-        req_tools = (
-            response.tools if response is not None and response.tools is not None else runtime_config.session.tools
-        )
-        req_tool_choice = (
-            response.tool_choice if response and response.tool_choice else runtime_config.session.tool_choice
-        )
-        wants_audio = response_wants_audio(response)
-        self._apply_config(
-            active_chat,
-            instructions,
-            wants_audio,
-            language_name=lang_name,
-            current_date=current_date_for_prompt(enable=self.current_date, timezone=self.current_date_tz),
-        )
-
-        optional_kwargs = self._build_optional_kwargs(
-            req_tools,
-            req_tool_choice,
-            resolve_reasoning_effort(runtime_config, response),
-        )
-
-        turn = _Turn(
-            language_code=language_code,
-            selected_language=request.selected_language,
-            gen=gen,
-            runtime_config=runtime_config,
-            response=response,
-            turn_id=turn_id,
-            turn_revision=turn_revision,
-            speech_stopped_at_s=speech_stopped_at_s,
-            wants_audio=wants_audio,
-            response_key=request.response_key,
-            prefetch_transaction=request.prefetch_transaction,
-            history_anchor_id=history_anchor_id,
-        )
-        yield from self._generate(active_chat, original_chat, turn, optional_kwargs)
 
     @property
     def timing_log_level(self) -> int:

@@ -3,6 +3,7 @@
 import json
 import logging
 import sys
+import time
 from contextlib import nullcontext
 from queue import Queue
 from threading import Event, Thread
@@ -88,9 +89,6 @@ def test_chattts_first_audio_reaches_terminal_response(
     service.response._ensure_response(conn_id, request.response_key)
     clock = [10.0]
     monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
-    handler = _chattts_handler(handler_type, stream=stream, chunks=[])
-    handler.cancel_scope = CancelScope()
-    handler.turn_latency_store = service.turn_latency_store
 
     def infer(*_args, **_kwargs):
         clock[0] = 10.05
@@ -105,7 +103,9 @@ def test_chattts_first_audio_reaches_terminal_response(
             handler.cancel_scope.cancel()
         return audio[:512]
 
-    handler.model = SimpleNamespace(infer=infer)
+    handler = _chattts_handler(handler_type, stream=stream, infer=infer)
+    handler.cancel_scope = CancelScope()
+    handler.turn_latency_store = service.turn_latency_store
     if stream:
         original_push = chattts_module.soxr.ResampleStream.resample_chunk
 
@@ -215,7 +215,12 @@ def test_vad_decision_reaches_terminal_response_metadata(service, conn_id, final
         vad.smart_turn_analyzer = FailingAnalyzer()
 
     clock = iter([10.0, 10.04, 10.04, 10.07])
-    monkeypatch.setattr(vad_module, "time", SimpleNamespace(time=lambda: 100.0, perf_counter=lambda: next(clock)))
+    # Smart Turn windows use the tracker's real monotonic clock.
+    monkeypatch.setattr(
+        vad_module,
+        "time",
+        SimpleNamespace(time=lambda: 100.0, perf_counter=lambda: next(clock), monotonic=time.monotonic),
+    )
     outputs = list(vad.process(_audio_bytes()))
     assert len(outputs) == 1
     source_audio = outputs[0]
@@ -362,7 +367,7 @@ def test_stt_worker_discards_latency_when_revision_changes_during_inference(serv
     handler.queue_in = Queue()
     handler.queue_out = Queue()
     handler.pipeline_index = None
-    handler._times = []
+    handler._last_time = 0.0
     handler.cleanup = lambda: None
     handler._compute_lock_context = lambda **kwargs: nullcontext(True)
     inference_calls = []
