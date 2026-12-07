@@ -1,7 +1,7 @@
 #!/bin/bash
 # Serves Cohere Transcribe 2.0 on its vLLM image with the model card's flags, after Nemotron is done.
 cd ~/mb-work/cohere-vs-nemotron-asr
-until grep -q -E "NEMOTRON DONE|CONTAINER EXITED|NOT READY" logs/run-nemotron.log && grep -q -E "Status: (Downloaded|Image is up to date)" logs/pull-cohere-vllm.log; do sleep 20; done
+until grep -q -E "Status: (Downloaded|Image is up to date)" logs/pull-cohere-vllm.log; do sleep 20; done
 docker rm -f nemotron-asr cohere-asr 2>/dev/null
 docker run -d --name cohere-asr --gpus all --ipc host -p 127.0.0.1:8001:8000 \
   -v $PWD/hf:/root/.cache/huggingface -e HF_HUB_OFFLINE=1 \
