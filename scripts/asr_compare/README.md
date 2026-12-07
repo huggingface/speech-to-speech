@@ -29,6 +29,7 @@ memory fraction 0.35, no timing middleware.
 | `nonspeech` | 120 | ESC-50 (`ashraq/esc50`) |
 | `silence` | 28 | digital silence and white noise, 0.25 to 30 s |
 | `fleurs` | 600 | FLEURS test, 30 per language, 20 languages |
+| `cv_*` (auto tests only) | 2,727 | Common Voice test, 11 languages, three length buckets |
 
 "hint" passes the clip's language, as the client's language selector does. "auto" passes none.
 WER is word-level after lowercasing and removing punctuation; CER for ja, ko and zh.
@@ -72,6 +73,47 @@ Closed loop, 2 s clips, P50 ms and requests per second:
 
 The Spark runs Nemotron 1.5 to 2.1 times slower than the 2026-11-03 calibration on the production
 RTX PRO 6000 (P95 229 ms at 0.25 s, 452 ms at 10 s). Cohere was not measured on that GPU.
+
+## Sessions without a selected language
+
+72% of production sessions on 2026-12-04 to 07 ran in auto (4,614 sessions, 176k turns, from the
+pipeline endpoint logs). `auto_sessions.py` replays seeded 12-turn sessions, 60% of turns under
+2.5 s, built from Common Voice test clips (`fixie-ai/common_voice_17_0`; Mandarin from
+`keeve101/common-voice-21.0-2025-03-14-zh-CN-split`) and, for English, AMI turns. 60 sessions per
+language plus 150 that change language halfway. WER, or CER for ja, ko and zh.
+
+| Sessions | Nemotron auto | Nemotron true language | Cohere auto | Cohere true language | Cohere lock-2 | Cohere track-2-2 |
+|---|---:|---:|---:|---:|---:|---:|
+| English, AMI | 11.3 | 11.0 | 31.8 | 9.6 | 17.0 | 17.0 |
+| English, Common Voice | 12.1 | 12.4 | 8.7 | 8.5 | 8.5 | 8.5 |
+| German | 3.6 | 3.9 | 2.2 | 2.4 | 2.3 | 2.3 |
+| French | 7.7 | 7.6 | 6.2 | 6.2 | 6.2 | 6.2 |
+| Spanish | 6.9 | 6.0 | 4.1 | 4.2 | 4.2 | 4.2 |
+| Italian | 7.4 | 7.4 | 3.6 | 3.0 | 3.6 | 3.2 |
+| Portuguese | 9.5 | 8.4 | 4.8 | 4.6 | 5.0 | 5.0 |
+| Dutch | 9.0 | 6.6 | 5.1 | 4.2 | 4.2 | 4.2 |
+| Korean | 9.9 | 8.4 | 4.6 | 4.4 | 4.5 | 4.5 |
+| Japanese | 20.2 | 17.9 | 14.7 | 14.4 | 14.6 | 14.6 |
+| Chinese | 33.3 | 30.4 | 25.7 | 25.7 | 25.7 | 25.7 |
+| Russian | 8.1 | 7.3 | 116.6 | rejected | 113.9 | 114.2 |
+| Language changes halfway | 12.5 | 11.8 | 8.5 | 8.0 | 25.7 | 16.1 |
+
+- `lock-K`: auto until the pipeline's text language detector (`pipeline/language_detection.py`,
+  limited to Cohere's 14 languages, confidence gap 0.1) agrees on K consecutive confident turns,
+  then that language is the hint for the rest of the session. One request per turn.
+- `track-K-N`: the same, plus an auto transcript of every turn so the lock can move after N
+  consecutive confident turns of another language. Two requests per turn.
+- With lock-2 the first hinted turn is the third one (median) in every language. On the AMI
+  sessions the turns before the lock score 39.9 and the turns after it 9.8.
+- Locking after one turn put 20% of Japanese turns on a wrong hint; two turns, 2.5%.
+
+## A given language that is not the spoken one
+
+`wrong_hint.py`: 30 Common Voice clips per spoken language, half under 2.5 s and half 4 to 10 s,
+every ordered pair among en, de, fr, es, it, pt, zh, ja, ko. Full matrices are in
+`results/wrong-hint-*.json`.
+
+NEMOTRON_WRONG_HINT_TABLE
 
 ## Limits
 
