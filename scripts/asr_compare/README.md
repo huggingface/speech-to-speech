@@ -113,7 +113,27 @@ language plus 150 that change language halfway. WER, or CER for ja, ko and zh.
 every ordered pair among en, de, fr, es, it, pt, zh, ja, ko. Full matrices are in
 `results/wrong-hint-*.json`.
 
-NEMOTRON_WRONG_HINT_TABLE
+| Spoken | Cohere right hint | Cohere `en` given | Cohere wrong hints, mean | Nemotron right hint | Nemotron `en` given | Nemotron wrong hints, mean |
+|---|---:|---:|---:|---:|---:|---:|
+| English | 12.8 | 12.8 | 15.9 | 15.1 | 15.1 | 17.1 |
+| German | 3.3 | 2.9 | 25.4 | 4.8 | 4.3 | 4.5 |
+| French | 4.7 | 5.4 | 21.0 | 4.3 | 5.0 | 4.9 |
+| Spanish | 3.4 | 3.4 | 28.7 | 6.4 | 5.1 | 6.3 |
+| Italian | 3.4 | 3.4 | 19.7 | 4.7 | 5.9 | 6.0 |
+| Portuguese | 5.4 | 4.3 | 31.0 | 15.2 | 17.9 | 15.4 |
+| Chinese | 11.1 | 45.2 | 63.1 | 15.9 | 23.8 | 20.5 |
+| Japanese | 10.3 | 29.1 | 85.5 | 15.1 | 18.0 | 15.2 |
+| Korean | 3.5 | 11.2 | 26.9 | 9.4 | 16.9 | 14.1 |
+
+Language of the output text under a wrong hint, % of clips (short / long):
+
+| Output | Cohere | Nemotron |
+|---|---:|---:|
+| spoken language | 59 / 88 | 69 / 95 |
+| given language | 14 / 7 | 4 / 1 |
+| another language | 5 / 1 | 5 / 1 |
+| too short to tell | 22 / 4 | 22 / 3 |
+| empty | 1 / 1 | 0 / 0 |
 
 ## Limits
 

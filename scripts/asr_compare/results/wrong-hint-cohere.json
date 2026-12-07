@@ -1,0 +1,140 @@
+{
+ "backend": "cohere",
+ "pairs": {
+  "en>en": 12.8,
+  "en>de": 14.7,
+  "en>fr": 14.2,
+  "en>es": 13.8,
+  "en>it": 16.1,
+  "en>pt": 15.6,
+  "en>zh": 15.1,
+  "en>ja": 22.9,
+  "en>ko": 15.1,
+  "de>en": 2.9,
+  "de>de": 3.3,
+  "de>fr": 7.2,
+  "de>es": 6.2,
+  "de>it": 3.8,
+  "de>pt": 154.5,
+  "de>zh": 4.3,
+  "de>ja": 17.7,
+  "de>ko": 6.2,
+  "fr>en": 5.4,
+  "fr>de": 10.5,
+  "fr>fr": 4.7,
+  "fr>es": 20.5,
+  "fr>it": 18.6,
+  "fr>pt": 24.8,
+  "fr>zh": 15.1,
+  "fr>ja": 60.5,
+  "fr>ko": 12.4,
+  "es>en": 3.4,
+  "es>de": 16.6,
+  "es>fr": 24.3,
+  "es>es": 3.4,
+  "es>it": 36.6,
+  "es>pt": 37.9,
+  "es>zh": 21.7,
+  "es>ja": 79.6,
+  "es>ko": 9.4,
+  "it>en": 3.4,
+  "it>de": 5.1,
+  "it>fr": 26.3,
+  "it>es": 40.3,
+  "it>it": 3.4,
+  "it>pt": 28.0,
+  "it>zh": 6.4,
+  "it>ja": 35.6,
+  "it>ko": 12.3,
+  "pt>en": 4.3,
+  "pt>de": 13.0,
+  "pt>fr": 37.0,
+  "pt>es": 33.7,
+  "pt>it": 25.5,
+  "pt>pt": 5.4,
+  "pt>zh": 87.0,
+  "pt>ja": 42.4,
+  "pt>ko": 4.9,
+  "zh>en": 45.2,
+  "zh>de": 47.9,
+  "zh>fr": 48.9,
+  "zh>es": 145.5,
+  "zh>it": 25.9,
+  "zh>pt": 160.6,
+  "zh>zh": 11.1,
+  "zh>ja": 17.5,
+  "zh>ko": 13.5,
+  "ja>en": 29.1,
+  "ja>de": 241.9,
+  "ja>fr": 21.7,
+  "ja>es": 86.7,
+  "ja>it": 147.6,
+  "ja>pt": 129.4,
+  "ja>zh": 13.3,
+  "ja>ja": 10.3,
+  "ja>ko": 14.1,
+  "ko>en": 11.2,
+  "ko>de": 33.9,
+  "ko>fr": 29.7,
+  "ko>es": 35.6,
+  "ko>it": 37.5,
+  "ko>pt": 45.9,
+  "ko>zh": 5.9,
+  "ko>ja": 15.4,
+  "ko>ko": 3.5
+ },
+ "by_spoken": {
+  "en": {
+   "right_hint": 12.8,
+   "wrong_hint_mean": 15.9
+  },
+  "de": {
+   "right_hint": 3.3,
+   "wrong_hint_mean": 25.4
+  },
+  "fr": {
+   "right_hint": 4.7,
+   "wrong_hint_mean": 21.0
+  },
+  "es": {
+   "right_hint": 3.4,
+   "wrong_hint_mean": 28.7
+  },
+  "it": {
+   "right_hint": 3.4,
+   "wrong_hint_mean": 19.7
+  },
+  "pt": {
+   "right_hint": 5.4,
+   "wrong_hint_mean": 31.0
+  },
+  "zh": {
+   "right_hint": 11.1,
+   "wrong_hint_mean": 63.1
+  },
+  "ja": {
+   "right_hint": 10.3,
+   "wrong_hint_mean": 85.5
+  },
+  "ko": {
+   "right_hint": 3.5,
+   "wrong_hint_mean": 26.9
+  }
+ },
+ "output_language_with_wrong_hint": {
+  "short": {
+   "too short to tell": 233,
+   "spoken language": 635,
+   "given language": 154,
+   "empty": 9,
+   "another language": 49
+  },
+  "long": {
+   "spoken language": 947,
+   "too short to tell": 39,
+   "another language": 8,
+   "given language": 76,
+   "empty": 10
+  }
+ }
+}
