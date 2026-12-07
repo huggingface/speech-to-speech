@@ -324,6 +324,8 @@ def test_compare_cli_warns_only_for_different_declared_scenario_sets(tmp_path, c
     output = capsys.readouterr().out
     assert "| Metric | before | after |" in output
     if candidate_set == "conversations":
-        assert "before uses scenario set 'first-turns', while after uses 'conversations'" in output
+        warning = "> **WARNING:** before uses scenario set 'first-turns', while after uses 'conversations'."
+        assert output.startswith(warning)
+        assert "\n\n| Metric | before | after |" in output
     else:
-        assert "WARNING:" not in output
+        assert "WARNING" not in output
