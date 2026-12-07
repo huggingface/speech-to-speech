@@ -1561,15 +1561,23 @@ async def test_audio_client_follows_up_each_response_without_waiting_for_other_t
     await coordinator.close()
 
 
-@pytest.mark.parametrize("user_turn", [False, True])
-async def test_audio_client_waits_for_response_lifecycle_after_follow_up_collision(user_turn):
+@pytest.fixture
+async def pending_tool_followup():
     conn = RecordingConnection()
     coordinator = _ToolCallCoordinator(
-        conn,
-        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor),
+        conn, RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor)
     )
-    coordinator.handle_event(response_done(output=[function_call("call_1")]))
-    await wait_until(lambda: len(conn.sent) == 2)
+    try:
+        coordinator.handle_event(response_done(output=[function_call("call_1")]))
+        await wait_until(lambda: len(conn.sent) == 2)
+        yield conn, coordinator
+    finally:
+        await coordinator.close()
+
+
+@pytest.mark.parametrize("user_turn", [False, True])
+async def test_audio_client_waits_for_response_lifecycle_after_follow_up_collision(user_turn, pending_tool_followup):
+    conn, coordinator = pending_tool_followup
     create_id = conn.sent[-1]["event_id"]
     if user_turn:
         coordinator.handle_event(SimpleNamespace(type="input_audio_buffer.speech_started", item_id="item_2"))
@@ -1605,17 +1613,11 @@ async def test_audio_client_waits_for_response_lifecycle_after_follow_up_collisi
     else:
         await wait_until(lambda: len(conn.sent) == 3)
         assert conn.sent[-1]["type"] == "response.create"
-    await coordinator.close()
 
 
 @pytest.mark.parametrize("rejection", ["tool_followup_already_answered", "tool_followup_user_turn_open"])
-async def test_audio_client_handles_tool_followup_settlement(rejection):
-    conn = RecordingConnection()
-    coordinator = _ToolCallCoordinator(
-        conn, RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor)
-    )
-    coordinator.handle_event(response_done(output=[function_call("call_1")]))
-    await wait_until(lambda: len(conn.sent) == 2)
+async def test_audio_client_handles_tool_followup_settlement(rejection, pending_tool_followup):
+    conn, coordinator = pending_tool_followup
     create_id = conn.sent[-1]["event_id"]
     coordinator.handle_event(
         SimpleNamespace(type="error", error=SimpleNamespace(type=rejection, code=None, event_id=create_id))
@@ -1627,17 +1629,10 @@ async def test_audio_client_handles_tool_followup_settlement(rejection):
         await wait_until(lambda: len(conn.sent) == 3)
     else:
         assert len(coordinator._queued_tool_results) == 0
-    await coordinator.close()
 
 
-async def test_audio_client_retries_when_collision_arrives_after_response_finished():
-    conn = RecordingConnection()
-    coordinator = _ToolCallCoordinator(
-        conn,
-        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor),
-    )
-    coordinator.handle_event(response_done(output=[function_call("call_1")]))
-    await wait_until(lambda: len(conn.sent) == 2)
+async def test_audio_client_retries_when_collision_arrives_after_response_finished(pending_tool_followup):
+    conn, coordinator = pending_tool_followup
     create_id = conn.sent[-1]["event_id"]
 
     coordinator.handle_event(response_created("response_implicit"))
@@ -1655,17 +1650,10 @@ async def test_audio_client_retries_when_collision_arrives_after_response_finish
 
     await wait_until(lambda: len(conn.sent) == 3)
     assert conn.sent[-1]["type"] == "response.create"
-    await coordinator.close()
 
 
-async def test_audio_client_surfaces_correlated_non_collision_follow_up_rejection():
-    conn = RecordingConnection()
-    coordinator = _ToolCallCoordinator(
-        conn,
-        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor),
-    )
-    coordinator.handle_event(response_done(output=[function_call("call_1")]))
-    await wait_until(lambda: len(conn.sent) == 2)
+async def test_audio_client_surfaces_correlated_non_collision_follow_up_rejection(pending_tool_followup):
+    conn, coordinator = pending_tool_followup
     create_id = conn.sent[-1]["event_id"]
 
     coordinator.handle_event(
@@ -1683,17 +1671,10 @@ async def test_audio_client_surfaces_correlated_non_collision_follow_up_rejectio
     with pytest.raises(_ToolCoordinatorError, match="invalid_value"):
         await coordinator.wait_for_failure()
     assert coordinator._pending_create_id is None
-    await coordinator.close()
 
 
-async def test_audio_client_ignores_uncorrelated_error_while_follow_up_is_pending():
-    conn = RecordingConnection()
-    coordinator = _ToolCallCoordinator(
-        conn,
-        RealtimeAudioClientConfig(tools=[TOOL_DEFINITION], tool_executor=done_tool_executor),
-    )
-    coordinator.handle_event(response_done(output=[function_call("call_1")]))
-    await wait_until(lambda: len(conn.sent) == 2)
+async def test_audio_client_ignores_uncorrelated_error_while_follow_up_is_pending(pending_tool_followup):
+    conn, coordinator = pending_tool_followup
     create_event = conn.sent[-1]
 
     coordinator.handle_event(
@@ -1716,7 +1697,6 @@ async def test_audio_client_ignores_uncorrelated_error_while_follow_up_is_pendin
         )
     )
     assert coordinator._pending_create_id is None
-    await coordinator.close()
 
 
 async def test_audio_client_can_disable_tool_follow_up_response():
@@ -2214,7 +2194,7 @@ def test_voice_status_is_rewritten_in_place_below_the_conversation():
     from rich.console import Console
 
     output = StringIO()
-    terminal = Console(file=output, force_terminal=True, no_color=True, width=40)
+    terminal = Console(file=output, force_terminal=True, no_color=True, width=40, height=25)
     renderer = _FriendlyEventRenderer(conversation_only=True, console=terminal)
     renderer.show_status("Voice [1/38]: default")
     renderer.show_status("Voice [2/38]: Zoey — switching")
@@ -2343,7 +2323,8 @@ def _terminal_renderer(width=40):
     from rich.console import Console
 
     output = StringIO()
-    terminal = Console(file=output, force_terminal=True, no_color=True, width=width)
+    # Rich falls back to 80 columns on TERM=dumb unless both dimensions are given.
+    terminal = Console(file=output, force_terminal=True, no_color=True, width=width, height=25)
     return _FriendlyEventRenderer(conversation_only=True, console=terminal), output
 
 

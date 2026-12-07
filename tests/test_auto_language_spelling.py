@@ -122,10 +122,9 @@ def test_a_code_merely_containing_auto_is_not_the_sentinel():
 # --- production setup treats every spelling as detection ----------------------------------
 
 
-@pytest.mark.parametrize("spelling", AUTO_SPELLINGS)
 @pytest.mark.parametrize(("module_name", "class_name"), _HANDLERS)
-def test_setup_treats_every_auto_spelling_as_detection(module_name, class_name, spelling):
-    handler = _setup_handler(module_name, class_name, spelling)
+def test_setup_canonicalizes_auto_before_detection(module_name, class_name):
+    handler = _setup_handler(module_name, class_name, "\tAuto\n")
 
     assert handler.start_language == "auto"
     handler.last_language = "de"

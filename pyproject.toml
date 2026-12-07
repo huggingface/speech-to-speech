@@ -122,7 +122,8 @@ supertonic = [
     "supertonic>=1.3.1",
 ]
 webrtc = [
-    "aiortc>=1.9.0,<1.16",
+    # 1.17.1 completes DTLS handshakes with cryptography 51 / OpenSSL 4.1 (aiortc#1525).
+    "aiortc>=1.17.1,<1.18",
 ]
 whisper-mlx = [
     "lightning-whisper-mlx>=0.0.10; platform_system == 'Darwin'",
@@ -143,7 +144,7 @@ dev = [
     "types-PyYAML",
     "pytest",
     "pytest-asyncio",
-    "aiortc>=1.9.0,<1.16",
+    "aiortc>=1.17.1,<1.18",
 ]
 
 [tool.pytest.ini_options]

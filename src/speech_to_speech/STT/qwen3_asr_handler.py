@@ -163,21 +163,11 @@ class Qwen3ASRSTTHandler(BaseSTTHandler):
         )
 
         if progressive:
-            yield PartialTranscription(
-                text=text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, text)
             return
 
         language_code = self._final_language_code(detected, request_language, explicit_auto=selected == "auto")
         console.print(f"[yellow]USER: {text}")
         logger.debug("Language Code Qwen3-ASR: %s", language_code)
         self._record_final_stt(vad_audio, perf_counter() - start)
-        yield Transcription(
-            text=text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, text, language_code)

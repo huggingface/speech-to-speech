@@ -75,9 +75,6 @@ def _render_transcript(snapshot: list[Any]) -> str:
         item_type = item.get("type", "message")
         role: str = item.get("role", "")
 
-        if role == "system":
-            continue
-
         if item_type == "function_call":
             name = item.get("name", "")
             args = item.get("arguments", "")
@@ -89,7 +86,7 @@ def _render_transcript(snapshot: list[Any]) -> str:
             lines.append(f"[Tool result: {out}]")
             continue
 
-        # Regular user / assistant message
+        # Conversation messages, including system updates in the compacted turns.
         content = item.get("content", "")
         if isinstance(content, list):
             text = " ".join(

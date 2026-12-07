@@ -77,7 +77,9 @@ class FakeSocket:
         return False
 
 
-def install(monkeypatch, socket):
+def install(monkeypatch, socket, *, fast_poll=True):
+    if fast_poll:
+        monkeypatch.setattr(bba, "_PRE_SEND_POLL_S", 0.01)
     monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=lambda *a, **kw: socket))
     return socket
 
@@ -121,58 +123,45 @@ def test_a_short_final_chunk_is_padded_to_full_width():
     assert chunks == [b"\x01\x01\x01\x01", b"\x01\x00\x00\x00"]
 
 
-async def test_a_correct_spoken_answer_is_graded_and_timed(monkeypatch):
+async def run_events(monkeypatch, events, *, chunks=2):
     cfg = config()
-    events = transcript_events("Tracing it through. Final answer: Yes.")
-    install(monkeypatch, FakeSocket(events, respond_after=4))
+    socket = install(monkeypatch, FakeSocket(events, respond_after=chunks + 2))
+    result = await run_item(cfg, ITEM, pcm_for(cfg, chunks))
+    assert socket.sent[0]["type"] == "session.update"
+    assert socket.appends == chunks + 2
+    assert socket.closed
+    return result
 
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
 
-    assert result.error is None
-    assert result.extracted == "yes"
-    assert result.correct is True
-    assert result.method == "marker"
+@pytest.mark.parametrize("chunks", [1, 2, 3])
+async def test_answer_is_streamed_graded_and_timed(monkeypatch, chunks):
+    events = [
+        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "Does Jamey tell the truth?"},
+        *transcript_events("Tracing it through. Final answer: Yes."),
+    ]
+    result = await run_events(monkeypatch, events, chunks=chunks)
+    assert result.input_transcript == "Does Jamey tell the truth?"
+    assert (result.error, result.extracted, result.correct, result.method) == (None, "yes", True, "marker")
     assert result.ttfb_s is not None and result.turn_s is not None
     assert result.audio_out_bytes > 0
 
 
-async def test_the_eval_session_is_configured_before_any_audio(monkeypatch):
-    cfg = config()
-    socket = install(monkeypatch, FakeSocket(transcript_events("Final answer: Yes"), respond_after=4))
-
-    await run_item(cfg, ITEM, pcm_for(cfg))
-
-    assert socket.sent[0]["type"] == "session.update"
-    assert socket.appends == 4  # two of question audio, two of trailing silence
-    assert socket.closed is True
-
-
-async def test_a_wrong_answer_is_recorded_rather_than_dropped(monkeypatch):
-    cfg = config()
-    install(monkeypatch, FakeSocket(transcript_events("Final answer: No"), respond_after=4))
-
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
-
-    assert (result.extracted, result.correct, result.error) == ("no", False, None)
-
-
-async def test_an_unreadable_reply_is_unparsed_not_wrong(monkeypatch):
-    cfg = config()
-    install(monkeypatch, FakeSocket(transcript_events("I could not follow that."), respond_after=4))
-
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
-
-    assert result.extracted is None
-    assert result.correct is None
+@pytest.mark.parametrize(
+    "reply, token, correct",
+    [
+        ("Final answer: No", "no", False),
+        ("I could not follow that.", None, None),
+    ],
+)
+async def test_wrong_and_unparsed_replies(monkeypatch, reply, token, correct):
+    result = await run_events(monkeypatch, transcript_events(reply))
+    assert (result.extracted, result.correct, result.error) == (token, correct, None)
 
 
 async def test_a_question_split_into_several_turns_is_flagged(monkeypatch):
     """VAD cutting a long recording in two leaves the last answer with polluted context."""
-    cfg = config()
     events = transcript_events("Final answer: No") + transcript_events("Final answer: Yes")
-    install(monkeypatch, FakeSocket(events, respond_after=4))
-
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
+    result = await run_events(monkeypatch, events)
 
     assert result.error is not None and result.error.startswith("split_turn")
     assert result.reply == "Final answer: Yes"  # retain the last reply for diagnosis
@@ -201,14 +190,11 @@ async def test_speech_items_detect_a_split_before_the_next_response(monkeypatch,
         wire = [event.model_dump(exclude_none=True) for event in events]
         item_ids = {event["item_id"] for event in wire if event["type"] == "input_audio_buffer.speech_started"}
         assert len(item_ids) == (1 if reopened else 2)
-        socket = install(monkeypatch, FakeSocket(wire, respond_after=4))
-
-        result = await run_item(config(), ITEM, pcm_for(config()))
+        result = await run_events(monkeypatch, wire)
 
         assert result.reply == "Final answer: Yes"
         assert result.error == (None if reopened else "split_turn (2 input items)")
         assert aggregate([result])["totals"]["correct"] == int(reopened)
-        assert socket.closed
     finally:
         service.unregister(sid)
 
@@ -269,13 +255,11 @@ async def test_final_transcription_reopen_is_one_item_until_response(monkeypatch
             for event in wire
             if event["type"] == "conversation.item.input_audio_transcription.completed"
         ] == ["Full question."]
-        socket = install(monkeypatch, FakeSocket(wire, respond_after=4))
-        result = await run_item(config(), ITEM, pcm_for(config()))
+        result = await run_events(monkeypatch, wire)
         assert result.input_transcript == "Full question."
         assert result.reply == "Final answer: Yes"
         assert result.error == ("split_turn (2 input items)" if after_response else None)
         assert aggregate([result])["totals"]["correct"] == int(not after_response)
-        assert socket.closed
     finally:
         service.unregister(sid)
 
@@ -291,12 +275,10 @@ async def test_legacy_input_id_changes_before_response_do_not_flag_a_split(monke
         *transcript_events("Final answer: Yes"),
         {"type": "input_audio_buffer.speech_started", "item_id": "next" if after_response else "replacement"},
     ]
-    socket = install(monkeypatch, FakeSocket(events, respond_after=4))
-    result = await run_item(config(), ITEM, pcm_for(config()))
+    result = await run_events(monkeypatch, events)
     assert result.reply == "Final answer: Yes"
     assert result.error == ("split_turn (2 input items)" if after_response else None)
     assert aggregate([result])["totals"]["correct"] == int(not after_response)
-    assert socket.closed
 
 
 @pytest.mark.parametrize("recovers", [False, True])
@@ -347,7 +329,7 @@ async def test_response_deadline_holds_even_when_events_keep_arriving(monkeypatc
                 }
             )
 
-    socket = install(monkeypatch, BusySocket(events, respond_after=4))
+    socket = install(monkeypatch, BusySocket(events, respond_after=4), fast_poll=False)
     result = await asyncio.wait_for(run_item(cfg, ITEM, pcm_for(cfg)), timeout=1.0)
 
     assert result.error == (None if completed else "response_timeout")
@@ -356,7 +338,7 @@ async def test_response_deadline_holds_even_when_events_keep_arriving(monkeypatc
 
 async def test_a_server_that_never_answers_times_out(monkeypatch):
     cfg = config(response_timeout_s=0.2)
-    install(monkeypatch, FakeSocket([], respond_after=4))
+    install(monkeypatch, FakeSocket([], respond_after=4), fast_poll=False)
 
     result = await run_item(cfg, ITEM, pcm_for(cfg))
 
@@ -365,11 +347,8 @@ async def test_a_server_that_never_answers_times_out(monkeypatch):
 
 
 async def test_a_server_error_event_ends_the_item(monkeypatch):
-    cfg = config()
     events = [{"type": "error", "error": {"message": "pipeline exploded"}}]
-    install(monkeypatch, FakeSocket(events, respond_after=4))
-
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
+    result = await run_events(monkeypatch, events)
 
     assert result.error == "pipeline exploded"
 
@@ -385,66 +364,23 @@ async def test_a_rejected_connection_is_reported_as_an_item_error(monkeypatch):
     assert socket.closed and socket.appends == 0
 
 
-async def test_input_transcription_is_kept_for_debugging(monkeypatch):
-    cfg = config()
-    events = [
-        {"type": "conversation.item.input_audio_transcription.completed", "transcript": "Does Jamey tell the truth?"},
-        *transcript_events("Final answer: Yes"),
-    ]
-    install(monkeypatch, FakeSocket(events, respond_after=4))
-
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
-
-    assert result.input_transcript == "Does Jamey tell the truth?"
-
-
-async def test_run_subset_retries_a_failed_item_then_reports_progress(monkeypatch, tmp_path):
-    from speech_to_speech.evals.big_bench_audio.dataset import Subset
-
+@pytest.mark.parametrize("error,attempts", [("response_timeout", 2), ("split_turn (2 responses)", 1)])
+async def test_run_subset_retries_only_transient_item_errors(monkeypatch, tmp_path, error, attempts):
     cfg = config(retries=2)
     monkeypatch.setattr(bba, "resolve_audio", lambda item, subset: tmp_path / "q.mp3")
     monkeypatch.setattr(bba, "load_pcm16_mono", lambda path: pcm_for(cfg))
 
-    attempts = []
+    def answer(**fields):
+        return bba.ItemResult(id=ITEM.id, category=ITEM.category, official_answer=ITEM.official_answer, **fields)
 
-    async def flaky(_config, item, _pcm):
-        attempts.append(item.id)
-        failed = bba.ItemResult(id=item.id, category=item.category, official_answer=item.official_answer)
-        if len(attempts) == 1:
-            failed.error = "response_timeout"
-            return failed
-        failed.correct = True
-        return failed
-
-    monkeypatch.setattr(bba, "run_item", flaky)
+    run = AsyncMock(side_effect=[answer(error=error), answer(correct=True)])
+    monkeypatch.setattr(bba, "run_item", run)
     seen = []
     results = await run_subset(Subset(name="t", items=(ITEM,)), cfg, progress=lambda *args: seen.append(args))
 
-    assert attempts == [7, 7]
-    assert results[0].correct is True
+    assert [call.args[1].id for call in run.await_args_list] == [ITEM.id] * attempts
+    assert results[0].correct is (True if attempts == 2 else None)
     assert seen[0][:2] == (1, 1)
-
-
-async def test_run_subset_does_not_retry_a_split_turn(monkeypatch, tmp_path):
-    """A split is a VAD-settings problem; rerunning the same audio reproduces it."""
-    from speech_to_speech.evals.big_bench_audio.dataset import Subset
-
-    cfg = config(retries=3)
-    monkeypatch.setattr(bba, "resolve_audio", lambda item, subset: tmp_path / "q.mp3")
-    monkeypatch.setattr(bba, "load_pcm16_mono", lambda path: pcm_for(cfg))
-
-    attempts = []
-
-    async def split(_config, item, _pcm):
-        attempts.append(item.id)
-        result = bba.ItemResult(id=item.id, category=item.category, official_answer=item.official_answer)
-        result.error = "split_turn (2 responses)"
-        return result
-
-    monkeypatch.setattr(bba, "run_item", split)
-    await run_subset(Subset(name="t", items=(ITEM,)), cfg)
-
-    assert attempts == [7]
 
 
 @pytest.mark.parametrize("stage", ["resolve_audio", "load_pcm16_mono"])
@@ -467,34 +403,20 @@ async def test_run_subset_retries_transient_audio_failures(monkeypatch, tmp_path
     run.assert_awaited_once_with(cfg, ITEM, pcm)
 
 
-@pytest.mark.parametrize("chunks", [1, 3])
-async def test_every_question_length_is_streamed_in_full(monkeypatch, chunks):
-    cfg = config()
-    socket = install(monkeypatch, FakeSocket(transcript_events("Final answer: Yes"), respond_after=chunks + 2))
-
-    await run_item(cfg, ITEM, pcm_for(cfg, chunks))
-
-    assert socket.appends == chunks + 2
-
-
 async def test_text_without_synthesized_audio_fails(monkeypatch):
-    cfg = config()
     events = [
         event for event in transcript_events("Final answer: Yes") if event["type"] != "response.output_audio.delta"
     ]
-    install(monkeypatch, FakeSocket(events, respond_after=4))
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
+    result = await run_events(monkeypatch, events)
     assert result.error == "no_audio_output"
     assert result.ttfb_s is None
 
 
 @pytest.mark.parametrize("status", ["cancelled", "failed", "incomplete"])
 async def test_unsuccessful_response_is_an_error(monkeypatch, status):
-    cfg = config()
     events = transcript_events("Final answer: Yes")
     events[-1]["response"] = {"status": status}
-    install(monkeypatch, FakeSocket(events, respond_after=4))
-    result = await run_item(cfg, ITEM, pcm_for(cfg))
+    result = await run_events(monkeypatch, events)
     assert result.error == f"response_{status}"
 
 
