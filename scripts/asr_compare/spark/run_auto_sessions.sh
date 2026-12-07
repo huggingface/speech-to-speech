@@ -1,7 +1,7 @@
 #!/bin/bash
 # Auto-language session test: Cohere arms on its vLLM image, then the Nemotron baseline.
 cd ~/mb-work/cohere-vs-nemotron-asr && source env.sh
-until grep -q -E "Status: (Downloaded|Image is up to date)" logs/pull-cohere-vllm.log && grep -q "OK CohereLabs/cohere-transcribe-2.0-vllm" logs/fetch.log && grep -q "^total" logs/build-auto.log; do sleep 20; done
+until grep -q -E "Status: (Downloaded|Image is up to date)" logs/pull-cohere-vllm.log && grep -q "OK CohereLabs/cohere-transcribe-2.0-vllm" logs/fetch.log && grep -q "^MERGED" logs/build-auto2.log; do sleep 20; done
 RUN="uv run --no-project --python 3.12 --with httpx --with soundfile --with numpy --with jiwer --with lingua-language-detector python"
 SIM="repo/scripts/asr_compare/auto_sessions.py --root testset --manifest testset/auto_manifest.jsonl testset/public_manifest.jsonl --cache results/auto-cache.jsonl"
 COHERE_ARMS="cohere-auto cohere-en cohere-oracle cohere-lock-1 cohere-lock-2 cohere-track-1-2 cohere-track-2-2 cohere-track-2-3"

@@ -14,29 +14,27 @@ import soundfile as sf
 from datasets import Audio, load_dataset
 
 SR = 16000
-LANGS = {
-    "en": "en",
-    "de": "de",
-    "fr": "fr",
-    "es": "es",
-    "it": "it",
-    "pt": "pt",
-    "zh": "zh-CN",
-    "ja": "ja",
-    "ko": "ko",
-    "ru": "ru",
-    "nl": "nl",
+CV17 = "hf://datasets/fixie-ai/common_voice_17_0@refs%2Fconvert%2Fparquet/{config}/{split}/0000.parquet"
+ZH = (
+    "hf://datasets/keeve101/common-voice-21.0-2025-03-14-zh-CN-split@refs%2Fconvert%2Fparquet/default/test/0000.parquet"
+)
+SOURCES = {
+    lang: [CV17.format(config=lang, split="test")] for lang in ("en", "de", "fr", "es", "it", "pt", "ja", "ru", "nl")
 }
+# The Korean test split is small, and the Common Voice 17 mirror has no Mandarin.
+SOURCES["ko"] = [CV17.format(config="ko", split=split) for split in ("test", "validation", "train")]
+SOURCES["zh"] = [ZH]
 BUCKETS = {"short": (0.5, 2.5, 120), "medium": (2.5, 4.0, 80), "long": (4.0, 10.0, 60)}
 out = Path(sys.argv[1])
 rows = []
-for lang, config in LANGS.items():
+only = set(sys.argv[2:])
+for lang, urls in SOURCES.items():
+    if only and lang not in only:
+        continue
     counts = dict.fromkeys(BUCKETS, 0)
     try:
-        url = f"hf://datasets/fixie-ai/common_voice_17_0@refs%2Fconvert%2Fparquet/{config}/test/0000.parquet"
-        ds = load_dataset("parquet", data_files=url, split="train", streaming=True).cast_column(
-            "audio", Audio(decode=False)
-        )
+        ds = load_dataset("parquet", data_files=urls, split="train", streaming=True)
+        ds = ds.cast_column("audio", Audio(decode=False))
         for row in ds:
             audio, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="float32")
             if audio.ndim > 1:
@@ -66,7 +64,9 @@ for lang, config in LANGS.items():
     except Exception as exc:
         print(f"FAILED {lang}: {exc!r}", flush=True)
     print(lang, counts, flush=True)
-    with (out / "auto_manifest.jsonl").open("w") as f:
+    with (out / ("auto_manifest_" + "_".join(sorted(only)) + ".jsonl" if only else "auto_manifest.jsonl")).open(
+        "w"
+    ) as f:
         for item in rows:
             f.write(json.dumps(item, ensure_ascii=False) + "\n")
 print("total", len(rows))
