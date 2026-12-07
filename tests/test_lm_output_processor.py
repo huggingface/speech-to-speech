@@ -220,31 +220,17 @@ def test_detected_language_choices_stay_isolated_between_concurrent_sessions():
 
 
 @pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_ordered_parts_reject_inconsistent_legacy_text(model_cls):
-    with pytest.raises(ValidationError, match="text must match the ordered parts"):
-        model_cls(parts=[AssistantTextPart(text="before")], text="after")
-
-
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_ordered_parts_reject_inconsistent_legacy_tools(model_cls):
-    tool = ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")
-
-    with pytest.raises(ValidationError, match="tools must match the ordered parts"):
-        model_cls(parts=[AssistantTextPart(text="before")], tools=[tool])
-
-
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_explicit_empty_ordered_parts_reject_legacy_text(model_cls):
-    with pytest.raises(ValidationError, match="text must match the ordered parts"):
-        model_cls(parts=[], text="legacy")
-
-
-@pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
-def test_explicit_empty_ordered_parts_reject_legacy_tools(model_cls):
-    tool = ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")
-
-    with pytest.raises(ValidationError, match="tools must match the ordered parts"):
-        model_cls(parts=[], tools=[tool])
+@pytest.mark.parametrize("parts", [[], [AssistantTextPart(text="before")]])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("text", "after"),
+        ("tools", [ResponseFunctionToolCall(type="function_call", call_id="call_1", name="tool", arguments="{}")]),
+    ],
+)
+def test_explicit_parts_reject_conflicting_legacy_fields(model_cls, parts, field, value):
+    with pytest.raises(ValidationError, match=f"{field} must match the ordered parts"):
+        model_cls(parts=parts, **{field: value})
 
 
 @pytest.mark.parametrize("model_cls", [LLMResponseChunk, AssistantOutputEvent])
@@ -537,20 +523,42 @@ def test_llm_output_language_falls_back_on_short_text_and_resets_per_response(mo
     assert code("Oui.") is None
 
 
-def test_llm_output_language_disabled_keeps_input_language_without_warming(monkeypatch):
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [(None, "en"), (RuntimeConfig(), "en"), (_session_with_language("de"), "de")],
+    ids=["local", "unset", "named"],
+)
+def test_llm_output_language_disabled_keeps_input_language_without_warming(monkeypatch, config, expected):
     monkeypatch.setattr(
         language_detection,
         "warm_language_detector",
-        lambda: (_ for _ in ()).throw(AssertionError("should not warm")),
+        lambda: pytest.fail("unexpected detector warmup"),
     )
     processor = LMOutputProcessor.__new__(LMOutputProcessor)
     processor.setup()
 
     outputs = list(
-        processor.process(LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en"))
+        processor.process(
+            LLMResponseChunk(text="Bonjour, je peux vous aider aujourd'hui.", language_code="en", runtime_config=config)
+        )
     )
+    tts = next(item for item in outputs if isinstance(item, TTSInput))
+    assert tts.language_code == "en"
+    assert tts.tts_language_code == expected
 
-    assert next(item for item in outputs if isinstance(item, TTSInput)).language_code == "en"
+
+def test_detection_uses_captured_language_when_session_switches_to_auto(monkeypatch):
+    processor = LMOutputProcessor.__new__(LMOutputProcessor)
+    processor.setup()
+    config = _session_with_language("auto")
+    monkeypatch.setattr(processor, "_observe_assistant_language", lambda text: pytest.fail("unexpected detection"))
+
+    chunk = LLMResponseChunk(
+        text="This response was created before Auto was selected.", runtime_config=config, selected_language=None
+    )
+    outputs = list(processor.process(chunk))
+
+    assert next(item for item in outputs if isinstance(item, TTSInput)).selected_language is None
 
 
 def test_ambiguous_assistant_chunk_does_not_force_a_tts_language():
@@ -668,7 +676,8 @@ def test_prefetch_transaction_does_not_gate_lm_worker():
     assert queue_out.get_nowait() == PIPELINE_END
 
 
-def test_discarded_prefetch_releases_tts_worker_without_synthesis():
+@pytest.mark.parametrize("claimed", [False, True], ids=["discarded", "claimed"])
+def test_prefetch_releases_tts_worker(claimed):
     class RecordingTTSHandler(BaseHandler):
         def process(self, item):
             yield item.text.encode()
@@ -682,36 +691,16 @@ def test_discarded_prefetch_releases_tts_worker_without_synthesis():
 
     Event().wait(0.1)
     assert queue_out.empty()
-    transaction.discard()
-    queue_in.put(TTSInput(text="fresh"))
+    if claimed:
+        assert transaction.claim()
+    else:
+        transaction.discard()
+        queue_in.put(TTSInput(text="fresh"))
     queue_in.put(PIPELINE_END)
     worker.join(timeout=1.0)
 
     assert not worker.is_alive()
-    assert queue_out.get_nowait() == b"fresh"
-    assert queue_out.get_nowait() == PIPELINE_END
-
-
-def test_claimed_prefetch_releases_tts_worker_for_synthesis():
-    class RecordingTTSHandler(BaseHandler):
-        def process(self, item):
-            yield item.text.encode()
-
-    queue_in, queue_out = Queue(), Queue()
-    handler = RecordingTTSHandler(Event(), queue_in, queue_out)
-    transaction = ResponsePrefetchTransaction()
-    queue_in.put(TTSInput(text="hidden", prefetch_transaction=transaction))
-    worker = Thread(target=handler.run)
-    worker.start()
-
-    Event().wait(0.1)
-    assert queue_out.empty()
-    assert transaction.claim()
-    queue_in.put(PIPELINE_END)
-    worker.join(timeout=1.0)
-
-    assert not worker.is_alive()
-    assert queue_out.get_nowait() == b"hidden"
+    assert queue_out.get_nowait() == (b"hidden" if claimed else b"fresh")
     assert queue_out.get_nowait() == PIPELINE_END
 
 

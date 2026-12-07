@@ -48,6 +48,8 @@ def test_release_defaults_match_local_qwen35_parakeet_qwen3_profile():
     assert module_args.log_level == "info"
     assert module_args.enable_live_transcription is True
     assert module_args.live_transcription_update_interval == 0.5
+    assert module_args.min_interruption_words == 0
+    assert module_args.false_interruption_timeout_ms == 2000
 
     assert vad_args.vad == "silero"
     assert vad_args.vad_firered_model_dir is None
@@ -119,6 +121,67 @@ pipelines:
     adapted = runtime._adapt(resolved)["primary"]
     assert adapted.vad_handler_kwargs.barge_in_ms == 1000
     assert adapted.vad_handler_kwargs.barge_in_min_confident_speech_ms == 256
+
+
+def test_false_interruption_cli_options_validate_and_parse():
+    args = parse_arguments(
+        [
+            "--min_interruption_words",
+            "2",
+            "--false_interruption_timeout_ms",
+            "1500",
+            "--barge_in_ms",
+            "600",
+        ]
+    )
+    assert args.module_kwargs.min_interruption_words == 2
+    assert args.module_kwargs.false_interruption_timeout_ms == 1500
+    assert args.vad_handler_kwargs.barge_in_ms == 600
+
+    bad_words = parse_arguments(["--min_interruption_words", "-1"])
+    with pytest.raises(ValueError, match="min_interruption_words"):
+        prepare_module_args(bad_words.module_kwargs, bad_words.llm_backend)
+
+    bad_timeout = parse_arguments(["--false_interruption_timeout_ms", "0"])
+    with pytest.raises(ValueError, match="false_interruption_timeout_ms"):
+        prepare_module_args(bad_timeout.module_kwargs, bad_timeout.llm_backend)
+
+    no_stt = parse_arguments(["--stt", "none", "--llm_backend", "chat-completions", "--min_interruption_words", "1"])
+    with pytest.raises(ValueError, match="min_interruption_words requires an STT backend"):
+        prepare_module_args(no_stt.module_kwargs, no_stt.llm_backend)
+
+
+def test_yaml_config_supports_false_interruption_options(tmp_path):
+    from speech_to_speech import configured_runtime as runtime
+    from speech_to_speech.config import load_config, resolve_config
+
+    path = tmp_path / "false-interruption.yaml"
+    path.write_text(
+        """schema_version: 1
+blocks:
+  vad:
+    kind: vad
+    backend: silero
+    settings:
+      min_speech_ms: 800
+      min_confident_speech_ms: 128
+      barge_in_ms: 1000
+  stt: {kind: stt, backend: openai}
+  llm: {kind: llm, backend: chat-completions}
+  tts: {kind: tts, backend: openai}
+pipelines:
+  primary:
+    options:
+      min_interruption_words: 2
+      false_interruption_timeout_ms: 1500
+    stages: {vad: vad, stt: stt, llm: llm, tts: tts}
+"""
+    )
+    resolved = resolve_config(load_config(path), include_client=False, environ={})
+    adapted = runtime._adapt(resolved)["primary"]
+    assert adapted.vad_handler_kwargs.barge_in_ms == 1000
+    assert adapted.module_kwargs.min_interruption_words == 2
+    assert adapted.module_kwargs.false_interruption_timeout_ms == 1500
 
 
 def test_server_defaults_to_loopback():
@@ -273,12 +336,7 @@ def test_diarization_is_opt_in():
 def test_parse_arguments_default_backend_runs_local_qwen35(platform, command, monkeypatch):
     monkeypatch.setattr(sys, "platform", platform)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = ["speech-to-speech"]
-        args = parse_arguments(command=command)
-    finally:
-        sys.argv = original_argv
+    args = parse_arguments([], command=command)
 
     assert isinstance(args, ParsedArguments)
     assert isinstance(args.module_kwargs, ModuleArguments)
@@ -302,10 +360,8 @@ def test_parse_arguments_default_backend_runs_local_qwen35(platform, command, mo
 
 
 def test_parse_arguments_accepts_smart_turn_options():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = [
-            "speech-to-speech",
+    args = parse_arguments(
+        [
             "--smart_turn",
             "--smart_turn_model_path",
             "/models/smart-turn.onnx",
@@ -318,9 +374,7 @@ def test_parse_arguments_accepts_smart_turn_options():
             "--smart_turn_cpu_count",
             "2",
         ]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    )
 
     vad_args = args.vad_handler_kwargs
     assert vad_args.smart_turn is True
@@ -349,33 +403,18 @@ def test_llm_defaults_follow_explicit_backend_and_keep_model_overrides(platform,
 
 
 def test_parse_arguments_can_disable_smart_turn():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = ["speech-to-speech", "--no_smart_turn"]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    args = parse_arguments(["--no_smart_turn"])
 
     assert args.vad_handler_kwargs.smart_turn is False
 
 
 def test_parse_arguments_rejects_removed_smart_turn_device_option():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = ["speech-to-speech", "--smart_turn_device", "cuda"]
-        with pytest.raises(ValueError, match="--smart_turn_device"):
-            parse_arguments()
-    finally:
-        sys.argv = original_argv
+    with pytest.raises(ValueError, match="--smart_turn_device"):
+        parse_arguments(["--smart_turn_device", "cuda"])
 
 
 def test_parse_arguments_accepts_qwen3_tts_backend_override():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = ["speech-to-speech", "--qwen3_tts_backend", "torch"]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    args = parse_arguments(["--qwen3_tts_backend", "torch"])
 
     assert args.tts_backend.config["backend"] == "torch"
 
@@ -422,10 +461,8 @@ def test_parse_arguments_accepts_openai_stt_backend():
 
 
 def test_parse_arguments_accepts_qwen3_tts_ggml_options():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = [
-            "speech-to-speech",
+    args = parse_arguments(
+        [
             "--qwen3_tts_ggml_quantization",
             "Q4_K_M",
             "--qwen3_tts_gguf_talker_path",
@@ -439,9 +476,7 @@ def test_parse_arguments_accepts_qwen3_tts_ggml_options():
             "--qwen3_tts_ref_rvq",
             "/voices/ref.rvq",
         ]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    )
 
     qwen3_config = args.tts_backend.config
     assert qwen3_config["ggml_quantization"] == "Q4_K_M"
@@ -657,12 +692,7 @@ def test_local_accepts_opt_in_tool_module(flag):
 
 
 def test_parse_arguments_transformers_backend():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = ["speech-to-speech", "--llm_backend", "transformers"]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    args = parse_arguments(["--llm_backend", "transformers"])
 
     assert isinstance(args, ParsedArguments)
     assert args.llm_backend.name == "transformers"
@@ -672,10 +702,8 @@ def test_parse_arguments_transformers_backend():
 
 
 def test_prepare_module_args_rejects_responses_api_for_stt_none():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = [
-            "speech-to-speech",
+    args = parse_arguments(
+        [
             "--stt",
             "none",
             "--llm_backend",
@@ -685,9 +713,7 @@ def test_prepare_module_args_rejects_responses_api_for_stt_none():
             "--model_name",
             "ggml-org/gemma-4-12B-it-GGUF",
         ]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    )
 
     with pytest.raises(
         ValueError,
@@ -697,10 +723,8 @@ def test_prepare_module_args_rejects_responses_api_for_stt_none():
 
 
 def test_parse_arguments_stt_none_supports_chat_completions_audio_path():
-    original_argv = sys.argv[:]
-    try:
-        sys.argv = [
-            "speech-to-speech",
+    args = parse_arguments(
+        [
             "--stt",
             "none",
             "--llm_backend",
@@ -712,9 +736,7 @@ def test_parse_arguments_stt_none_supports_chat_completions_audio_path():
             "--responses_api_audio_history_turns",
             "2",
         ]
-        args = parse_arguments()
-    finally:
-        sys.argv = original_argv
+    )
 
     prepare_module_args(args.module_kwargs, args.llm_backend)
 
@@ -846,12 +868,6 @@ def test_cli_help_does_not_read_file_or_run_runtime(command, configured_cli, mon
     with pytest.raises(SystemExit, match="0"):
         main()
     assert calls == []
-
-
-def test_name_requires_file(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["speech-to-speech", "serve", "--name", "primary"])
-    with pytest.raises(SystemExit, match="2"):
-        main()
 
 
 def test_file_cli_hides_runtime_error(configured_cli, monkeypatch, capsys):

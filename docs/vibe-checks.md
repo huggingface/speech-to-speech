@@ -289,7 +289,15 @@ table when a report used a different scenario set from the first. The rows:
 - **Spoke before calling**, overall and before expression tools (dance, emotion, head moves).
 - **Call markup in spoken text**: call syntax the server did not parse. The check is a regex over
   known formats, so read unusual misses by hand.
-- **Call when none was needed**, **Late result spoken**, **Long-running tool called again**.
+- **Call when none was needed**, **Late result spoken**.
+- **Late results that trigger another long-running tool call**: one trial per delayed result, a
+  success when its reply calls a long-running tool again. Calls during user turns do not count.
+- **Turns whose response failed**: the server ended a response with `failed`, usually because
+  the LLM provider returned an error such as a rate limit. Its spoken text is usually the
+  server's fallback apology, so these turns are left out of every other rate instead of counting
+  as misses. A whole turn is left out when any of its responses failed. `compare` recounts every
+  report that stores its turns (`results`), so those written before this rule are scored the
+  same way. A report that holds only a summary keeps its saved counts.
 
 Differences of a few cases out of hundreds are usually not significant; run more `--reps` before
 drawing conclusions, and read the individual turns behind any miss.

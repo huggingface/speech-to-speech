@@ -1,22 +1,20 @@
 from __future__ import annotations
 
 import logging
-from math import gcd
 from threading import Event
 from typing import Iterator
 
 import numpy as np
-import scipy.signal
 
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.handler_types import TTSOut
 from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.pcm_blocks import padded_waveform_blocks
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_SAMPLE_RATE = 16000
 SUPERTONIC_LANGUAGE_CODES = frozenset(
     {
         "ar",
@@ -170,28 +168,8 @@ class SupertonicTTSHandler(BaseTTSHandler):
         timer.first_provider_audio()
 
         source_sample_rate = int(getattr(self.tts, "sample_rate", 44100))
-        divisor = gcd(source_sample_rate, PIPELINE_SAMPLE_RATE)
-        audio_16k_float = scipy.signal.resample_poly(
-            audio,
-            PIPELINE_SAMPLE_RATE // divisor,
-            source_sample_rate // divisor,
-        )
-
-        # Convert to int16 format expected by the audio pipeline
-        audio_int16 = np.clip(audio_16k_float * 32768, -32768, 32767).astype(np.int16)
-
-        # Yield in block-aligned chunks so the streamer can handle it smoothly
-        n = (len(audio_int16) // self.blocksize) * self.blocksize
-        for i in range(0, n, self.blocksize):
+        for block in padded_waveform_blocks(audio, source_sample_rate, self.blocksize):
             if self._is_stale(cancel_gen):
                 logger.info("Supertonic TTS output cancelled (interruption)")
                 return
-            yield audio_int16[i : i + self.blocksize]
-
-        # Pad the tail so the audio streamer's fixed-blocksize callback doesn't crash
-        if n < len(audio_int16):
-            if self._is_stale(cancel_gen):
-                logger.info("Supertonic TTS output cancelled (interruption)")
-                return
-            tail = audio_int16[n:]
-            yield np.pad(tail, (0, self.blocksize - len(tail)))
+            yield block

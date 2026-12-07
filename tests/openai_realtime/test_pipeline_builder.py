@@ -38,6 +38,7 @@ def test_serve_builds_pipeline_unit_pool(monkeypatch):
     assert isinstance(manager.handlers[-1], RealtimeServer)
     assert manager.handlers[-1].pool == units
     assert manager.handlers[-1].stop_event is stop_event
+    assert manager.handlers[-1].warm_auto_language_detector is True
     assert [call["index"] for call in calls] == [0, 1]
 
 
@@ -63,12 +64,37 @@ def test_local_composes_loopback_client_with_same_server_builder(monkeypatch):
     assert server.pool == [unit]
     assert server.host == "127.0.0.1"
     assert server.port == 9876
+    assert server.warm_auto_language_detector is False
     assert client.config.url == f"ws://127.0.0.1:{server.port}/v1/realtime"
     assert client.config.api_key == "local"
     assert client.config.playback_buffer_ms == 240
     assert client.config.conversation_only is False
     assert client.config.vad_threshold == 0.8
     assert client.config.interrupt_response is False
+
+
+@pytest.mark.parametrize("warm_auto", [False, True])
+def test_realtime_server_forwards_auto_detector_warmup_flag(monkeypatch, warm_auto):
+    import speech_to_speech.api.openai_realtime.server as server_module
+
+    seen = {}
+
+    def fake_create_app(**kwargs):
+        seen.update(kwargs)
+        return object()
+
+    class DummyServer:
+        def __init__(self, _config):
+            self.should_exit = False
+
+        def run(self):
+            return None
+
+    monkeypatch.setattr(server_module, "create_app", fake_create_app)
+    monkeypatch.setattr(server_module.uvicorn, "Server", DummyServer)
+    RealtimeServer(Event(), [object()], warm_auto_language_detector=warm_auto).run()
+
+    assert seen["warm_auto_language_detector"] is warm_auto
 
 
 @pytest.mark.parametrize("threshold", [-0.1, 1.5, float("nan"), float("inf"), float("-inf")])

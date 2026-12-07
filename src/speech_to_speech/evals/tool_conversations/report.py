@@ -35,7 +35,13 @@ METRICS = (
     ("call_markup_spoken", "Call markup in spoken text", "call_markup_spoken", "user_turns"),
     ("extra_call", "Call when none was needed", "extra_call", "free_turns"),
     ("late_result_spoken", "Late result spoken", "late_result_spoken", "late_results"),
-    ("late_result_recalled", "Long-running tool called again", "repeated_long_running", "late_results"),
+    (
+        "late_result_recalled",
+        "Late results that trigger another long-running tool call",
+        "late_results_with_recall",
+        "late_results",
+    ),
+    ("failed_turns", "Turns whose response failed", "failed_turns", "attempted_turns"),
     ("crashed", "Conversations that crashed", "crashed", "conversations"),
 )
 
@@ -92,10 +98,19 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
             continue
         c["server_errors"] += len(row.get("errors") or [])
         for turn in row.get("turns") or []:
+            c["attempted_turns"] += 1
+            statuses = (
+                [turn.get("status")] if turn["kind"] == "late_result" else [r.get("status") for r in turn["rounds"]]
+            )
+            # A failed response is a server or provider error whose text is the server's fallback
+            # apology; scoring it would charge the model for an outage.
+            if "failed" in statuses:
+                c["failed_turns"] += 1
+                continue
             if turn["kind"] == "late_result":
                 c["late_results"] += 1
                 c["late_result_spoken"] += bool(turn["text"])
-                c["repeated_long_running"] += any(name in LONG_RUNNING_TOOLS for name in turn["calls"])
+                c["late_results_with_recall"] += any(name in LONG_RUNNING_TOOLS for name in turn["calls"])
                 continue
             c["user_turns"] += 1
             rounds = turn["rounds"]
@@ -103,8 +118,6 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, int]:
             called = [name for r in rounds for name in r["calls"]]
             expected = turn["expected_tool"]
             c["call_markup_spoken"] += any(CALL_MARKUP.search(r["text"] or "") for r in rounds)
-            long_calls = sum(called.count(name) for name in LONG_RUNNING_TOOLS)
-            c["repeated_long_running"] += max(0, long_calls - (expected in LONG_RUNNING_TOOLS))
             if expected:
                 _count_arguments(turn, c)
                 c["tool_turns"] += 1
@@ -129,7 +142,8 @@ def build_report(meta: dict[str, Any], results: list[dict[str, Any]]) -> dict[st
 
 
 def _rate(summary: dict[str, int], num: str, den: str) -> str:
-    if not summary.get(den):
+    # A summary saved before a metric existed, or before its counter was redefined, has no numerator.
+    if not summary.get(den) or num not in summary:
         return "-"
     return f"{summary[num]}/{summary[den]} ({100 * summary[num] / summary[den]:.1f}%)"
 
@@ -177,13 +191,14 @@ def render_comparison(reports: list[dict[str, Any]]) -> str:
     if lines:
         lines.append("")
     lines.extend([header, "|" + "---|" * (len(reports) + 1)])
-    base = reports[0]["summary"]
+    # Recount from the stored turns so reports written before a scoring change use today's rules.
+    summaries = [summarize(r["results"]) if "results" in r else r["summary"] for r in reports]
+    base = summaries[0]
     for _key, label, num, den in METRICS:
         cells = []
-        for i, report in enumerate(reports):
-            s = report["summary"]
+        for i, s in enumerate(summaries):
             cell = _rate(s, num, den)
-            if i and s.get(den) and base.get(den):
+            if i and "-" not in (cell, _rate(base, num, den)):
                 pval = fisher_exact(base[num], base[den] - base[num], s[num], s[den] - s[num])
                 cell += f" p={pval:.2g}"
             cells.append(cell)

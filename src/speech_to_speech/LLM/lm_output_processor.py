@@ -320,12 +320,7 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
             self._forwarded_audio_tts = True
             logger.debug("Forwarding to TTS: %s", transcript_for_log(part.text))
             config = lm_output.runtime_config
-            if self.detect_llm_output_language or config is not None:
-                self._observe_assistant_language(part.text)
             self._tts_runtime_config = config
-            language_code = lm_output.language_code
-            if self.detect_llm_output_language:
-                language_code = self._detected_assistant_language
             if not self._response_language_resolved:
                 self._response_selected_language = (
                     lm_output.selected_language
@@ -334,7 +329,13 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     if config is not None
                     else None
                 )
-                selected = self._response_selected_language
+            selected = self._response_selected_language
+            if self.detect_llm_output_language or selected == "auto":
+                self._observe_assistant_language(part.text)
+            language_code = (
+                self._detected_assistant_language if self.detect_llm_output_language else lm_output.language_code
+            )
+            if not self._response_language_resolved:
                 if selected == "auto" or (selected is None and self.detect_llm_output_language):
                     self._response_tts_language = self._detected_assistant_language or (
                         config.last_assistant_language if config is not None else None
@@ -347,7 +348,6 @@ class LMOutputProcessor(BaseHandler[LLMOut, TTSIn | PipelineEvent]):
                     detected = self._detected_assistant_language if self.detect_llm_output_language else None
                     self._response_tts_language = detected or selected
                 self._response_language_resolved = True
-            selected = self._response_selected_language
             tts_input = TTSInput(
                 text=part.text,
                 language_code=language_code,

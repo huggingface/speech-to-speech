@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Iterator
 
@@ -30,9 +31,9 @@ class ParaformerSTTHandler(BaseSTTHandler):
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
         logger.info("Loading Paraformer STT model: %s", model_name)
-        if len(model_name.split("/")) > 1:
-            model_name = model_name.split("/")[-1]
-        self.language = model_name.split("-")[1] if "-" in model_name else "zh"
+        # Only the last part names the language; FunASR still needs the full path or ID.
+        checkpoint = Path(model_name).name
+        self.language = checkpoint.split("-")[1] if "-" in checkpoint else "zh"
         self.device = resolve_device(device, TORCH_DEVICES, "Paraformer STT")
         try:
             from funasr import AutoModel
@@ -66,18 +67,8 @@ class ParaformerSTTHandler(BaseSTTHandler):
         console.print(f"[yellow]USER: {pred_text}")
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
             return
 
         self._record_final_stt(vad_audio, perf_counter() - started_at_s)
-        yield Transcription(
-            text=pred_text,
-            language_code=self.language,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, pred_text, self.language)

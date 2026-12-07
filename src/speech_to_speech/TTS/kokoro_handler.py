@@ -249,7 +249,7 @@ class KokoroTTSHandler(BaseTTSHandler):
             and (self.lang_code != self._initial_lang_code or self.voice != self._initial_voice)
         ):
             if self.backend == "mlx":
-                with MLXLockContext(handler_name="KokoroTTS", timeout=10.0):
+                with MLXLockContext(handler_name="KokoroTTS"):
                     self.on_session_end()
             else:
                 self.on_session_end()
@@ -329,7 +329,7 @@ class KokoroTTSHandler(BaseTTSHandler):
         from scipy.signal import resample_poly
 
         gen = self.cancel_scope.generation if self.cancel_scope else None
-        with MLXLockContext(handler_name="KokoroTTS", timeout=10.0):
+        with MLXLockContext(handler_name="KokoroTTS"):
             new_lang_code, new_voice = (
                 self._lang_and_voice_for(language_code, pinned_voice)
                 if language_code is not None
