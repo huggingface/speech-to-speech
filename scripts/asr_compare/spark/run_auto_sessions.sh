@@ -15,6 +15,7 @@ for i in $(seq 1 120); do curl -sf -m 5 http://127.0.0.1:8001/health >/dev/null 
 curl -sf -m 5 http://127.0.0.1:8001/health >/dev/null || { echo "COHERE NOT READY"; docker logs --tail 40 cohere-asr; exit 1; }
 echo COHERE READY $(date)
 $RUN $SIM --arms $COHERE_ARMS --out results/auto-sessions-cohere.json
+$RUN repo/scripts/asr_compare/wrong_hint.py cohere --root testset --manifest testset/auto_manifest.jsonl --cache results/auto-cache.jsonl --out results/wrong-hint-cohere.json
 docker rm -f cohere-asr
 echo COHERE ARMS DONE
 until grep -q "OK nvidia/NVIDIA-Nemotron" logs/fetch.log; do sleep 20; done
@@ -36,5 +37,6 @@ for i in $(seq 1 180); do curl -sf -m 5 http://127.0.0.1:8000/health >/dev/null 
 curl -sf -m 5 http://127.0.0.1:8000/health >/dev/null || { echo "NEMOTRON NOT READY"; docker logs --tail 40 nemotron-asr; exit 1; }
 echo NEMOTRON READY $(date)
 $RUN $SIM --arms nemotron-auto nemotron-oracle $COHERE_ARMS --out results/auto-sessions.json
+$RUN repo/scripts/asr_compare/wrong_hint.py nemotron --root testset --manifest testset/auto_manifest.jsonl --cache results/auto-cache.jsonl --out results/wrong-hint-nemotron.json
 docker rm -f nemotron-asr
 echo AUTO SESSIONS DONE
