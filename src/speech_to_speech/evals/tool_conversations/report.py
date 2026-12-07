@@ -179,7 +179,18 @@ def render_comparison(reports: list[dict[str, Any]]) -> str:
     """One column per report; the p-value compares the first report with each other one."""
     names = [r.get("label") or r.get("url") or f"run {i}" for i, r in enumerate(reports)]
     header = "| Metric | " + " | ".join(names) + " |"
-    lines = [header, "|" + "---|" * (len(reports) + 1)]
+    lines = []
+    base_set = reports[0].get("scenario_set")
+    for name, report in zip(names[1:], reports[1:]):
+        candidate_set = report.get("scenario_set")
+        if base_set and candidate_set and candidate_set != base_set:
+            # A blockquote per warning, so the output pasted into a pull request renders them apart.
+            lines += [
+                f"> **WARNING:** {names[0]} uses scenario set {base_set!r}, while {name} uses {candidate_set!r}. "
+                "Interpret the scores and p-values as results from different question sets.",
+                "",
+            ]
+    lines.extend([header, "|" + "---|" * (len(reports) + 1)])
     # Recount from the stored turns so reports written before a scoring change use today's rules.
     summaries = [summarize(r["results"]) if "results" in r else r["summary"] for r in reports]
     base = summaries[0]

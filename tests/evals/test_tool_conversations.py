@@ -307,3 +307,25 @@ def test_failed_late_results_are_left_out_of_the_recall_rate_in_legacy_compariso
     table = render_comparison([summary_only, current])
     assert f"{recall} - | 0/1 (0.0%) |" in table
     assert f"{failures} - | 1/2 (50.0%) |" in table
+
+
+@pytest.mark.parametrize("candidate_set", ["conversations", "first-turns", None])
+def test_compare_cli_warns_only_for_different_declared_scenario_sets(tmp_path, capsys, candidate_set):
+    counts = summarize([])
+    before = tmp_path / "before.json"
+    after = tmp_path / "after.json"
+    before.write_text(json.dumps({"label": "before", "summary": counts, "scenario_set": "first-turns"}))
+    candidate = {"label": "after", "summary": counts}
+    if candidate_set is not None:
+        candidate["scenario_set"] = candidate_set
+    after.write_text(json.dumps(candidate))
+
+    assert main(["compare", str(before), str(after)]) == 0
+    output = capsys.readouterr().out
+    assert "| Metric | before | after |" in output
+    if candidate_set == "conversations":
+        warning = "> **WARNING:** before uses scenario set 'first-turns', while after uses 'conversations'."
+        assert output.startswith(warning)
+        assert "\n\n| Metric | before | after |" in output
+    else:
+        assert "WARNING" not in output

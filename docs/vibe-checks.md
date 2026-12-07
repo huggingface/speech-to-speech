@@ -272,7 +272,8 @@ python -m speech_to_speech.evals.tool_conversations compare main.json change.jso
 ### Reading results
 
 Reports are JSON holding every turn, so every number can be recomputed. `compare` prints one
-column per report, with a two-sided Fisher exact p-value against the first:
+column per report, with a two-sided Fisher exact p-value against the first, and warns above the
+table when a report used a different scenario set from the first. The rows:
 
 - **Right tool called** and **Said it, no call** (the reply speaks but makes no call), with the
   first-turn share split out. Opening requests have identical prompts in any setup, so a
