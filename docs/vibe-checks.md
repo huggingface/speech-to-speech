@@ -288,7 +288,9 @@ column per report, with a two-sided Fisher exact p-value against the first:
 - **Spoke before calling**, overall and before expression tools (dance, emotion, head moves).
 - **Call markup in spoken text**: call syntax the server did not parse. The check is a regex over
   known formats, so read unusual misses by hand.
-- **Call when none was needed**, **Late result spoken**, **Long-running tool called again**.
+- **Call when none was needed**, **Late result spoken**.
+- **Late results that trigger another long-running tool call**: one trial per delayed result, a
+  success when its reply calls a long-running tool again. Calls during user turns do not count.
 
 Differences of a few cases out of hundreds are usually not significant; run more `--reps` before
 drawing conclusions, and read the individual turns behind any miss.
