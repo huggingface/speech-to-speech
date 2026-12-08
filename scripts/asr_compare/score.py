@@ -21,6 +21,8 @@ ARABIC_MARKS = re.compile(r"[ً-ْـ]")
 def normalize(text: str, lang: str) -> str:
     text = unicodedata.normalize("NFKC", text).lower()
     text = ARABIC_MARKS.sub("", text)
+    # "don't" and "dont", "cat's" and "cats" are the same words; references vary in which they use.
+    text = re.sub(r"(?<=\w)['\u2019](?=\w)", "", text)
     text = "".join(" " if unicodedata.category(ch)[0] in "PS" else ch for ch in text)
     text = re.sub(r"\s+", " ", text).strip()
     if lang in CER_LANGS:
