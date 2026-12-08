@@ -128,6 +128,7 @@ export class S2sRealtimeClient extends EventTarget {
     this._selectableLanguages = [];
     /** @type {string | null} */
     this._reportedLanguage = null;
+    this._sttDetectsLanguage = false;
     this._directUrl = options.directUrl ?? "";
     this._sessionUrl = options.sessionUrl
       ? options.sessionUrl
@@ -325,6 +326,7 @@ export class S2sRealtimeClient extends EventTarget {
 
   async _loadLanguageCapabilities(connectUrl) {
     this._autoLanguageSupported = false;
+    this._sttDetectsLanguage = false;
     this._selectableLanguages = [];
     try {
       const url = new URL(this.options.capabilitiesUrl || connectUrl, globalThis.location?.href);
@@ -338,6 +340,9 @@ export class S2sRealtimeClient extends EventTarget {
       if (!Array.isArray(data.pipelines) || data.pipelines.length === 0) return;
       this._autoLanguageSupported = data.pipelines.every(pipeline => pipeline.conversation?.session_auto_supported === true);
       this._selectableLanguages = data.pipelines.map(pipeline => pipeline.conversation?.selectable_languages);
+      // Accepting "auto" only resets a session to the backend's default. Whether the STT
+      // model then detects the language is a separate, declared capability.
+      this._sttDetectsLanguage = data.pipelines.every(pipeline => pipeline.stt?.supports_auto === true);
     } catch {
       // Older servers or cross-origin deployments may lack readable capabilities.
     } finally {
@@ -964,7 +969,8 @@ export class S2sRealtimeClient extends EventTarget {
 
   /**
    * Tell the page which language is in effect, once per change. `fallback` is true when a
-   * selected language runs as automatic detection, whether this client or the server chose that.
+   * selected language runs as "auto", whether this client or the server chose that.
+   * `detection` is true only when every pipeline's STT declares that it detects the language.
    * @param {string} requested
    * @param {string} effective
    */
@@ -973,7 +979,12 @@ export class S2sRealtimeClient extends EventTarget {
     if (key === this._reportedLanguage) return;
     this._reportedLanguage = key;
     this.dispatchEvent(new CustomEvent("language-effective", {
-      detail: { requested, effective, fallback: requested !== "auto" && effective === "auto" },
+      detail: {
+        requested,
+        effective,
+        fallback: requested !== "auto" && effective === "auto",
+        detection: this._sttDetectsLanguage,
+      },
     }));
   }
 

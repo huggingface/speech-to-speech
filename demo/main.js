@@ -1605,11 +1605,13 @@ async function doStart(audioContext = null) {
   });
   c.addEventListener("language-effective", (event) => {
     // A selected language the backend cannot transcribe runs as automatic detection.
-    const { requested, fallback } = /** @type {CustomEvent<{ requested: string; fallback: boolean }>} */ (event).detail;
-    const name = mainLanguage.querySelector(`option[value="${CSS.escape(requested)}"]`)?.textContent?.trim();
-    languageNotice.textContent = fallback
-      ? `${name || requested} isn't available here. Detecting the language automatically.`
-      : "";
+    const { requested, fallback, detection } = /** @type {CustomEvent<{ requested: string; fallback: boolean; detection: boolean }>} */ (event).detail;
+    const name = mainLanguage.querySelector(`option[value="${CSS.escape(requested)}"]`)?.textContent?.trim() || requested;
+    // Only promise detection when the backend's STT declares it.
+    const effect = detection
+      ? `${name} isn't available here. Detecting the language automatically.`
+      : `${name} wasn't selected for transcription. Using the backend's default language setting (Auto).`;
+    languageNotice.textContent = fallback ? effect : "";
     languageNotice.hidden = !fallback;
   });
   c.addEventListener("input-level", (e) => {

@@ -401,4 +401,6 @@ When a selected language ends up as **Auto**, a notice appears under the languag
 picker. That covers both cases: the demo substituted Auto itself, or the server
 answered the selection with `auto` in `session.updated`
 (`--stt_unsupported_language auto`). The client reports it through its
-`language-effective` event.
+`language-effective` event. The notice says the language is being detected only when
+every pipeline's STT declares detection (`stt.supports_auto`); otherwise it says the
+backend's default language setting is in use.
