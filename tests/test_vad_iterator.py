@@ -94,3 +94,22 @@ def test_active_speech_samples_include_hysteresis_band_and_exclude_trailing_sile
     assert iterator.last_utterance_active_speech_samples == 1024
     assert iterator.active_speech_samples == 0
     assert len(spoken_utterance) > 2
+
+
+@pytest.mark.parametrize("threshold", [0.1, 0.15, 0.5])
+def test_speech_ends_after_silence_at_any_threshold(threshold) -> None:
+    iterator = VADIterator(
+        model=_FakeVADModel([0.9] * 4 + [0.0] * 10),
+        threshold=threshold,
+        sampling_rate=16000,
+        min_silence_duration_ms=100,
+        speech_pad_ms=0,
+    )
+    chunk = torch.ones(512)
+    for _ in range(4):
+        assert iterator(chunk) is None
+
+    utterance = _finish_utterance(iterator, torch.zeros(512))
+
+    assert utterance is not None
+    assert iterator.last_speech_end_sample == 4 * 512
