@@ -182,10 +182,10 @@ The client accepts JSON and text responses. Use
 errors are sanitized before they are surfaced to realtime clients, and failed
 final requests do not create LLM work.
 
-A transcript that no speech of that length could produce also fails the request:
-more than 40 characters per second of audio (and more than 200 characters), or
-one phrase of up to 40 characters repeated 16 times in a row. Some models fall
-into such a repetition loop until their token limit.
+A transcript longer than speech of that length could produce also fails the
+request: more than 40 characters per second of audio, and more than 200
+characters. Some models fall into a repetition loop until their token limit.
+Repetition at a plausible rate is kept.
 
 During setup, the handler transcribes one second of synthetic silence through
 the configured endpoint. Endpoint, authentication, model, or response-format

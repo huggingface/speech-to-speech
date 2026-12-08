@@ -712,7 +712,10 @@ def test_openai_api_key_is_not_sent_to_other_endpoints(monkeypatch):
         ("I think we should move the meeting to Thursday, if that works for everyone.", 3.0, False),
         ("no, no, no, no, no, no", 2.0, False),
         ("word " * 384, 3.0, True),
-        ("\u4e00\u4e8c\u4e09\u3002" * 20, 30.0, True),
+        # Repetition at a plausible rate is speech: a drum exercise with sixteen taps in 15 seconds.
+        ("Okay, the exercise goes " + "tap, " * 16 + "and then you stop.", 15.0, False),
+        ("\u4e00\u4e8c\u4e09\u3002" * 20, 30.0, False),
+        ("\u4e00\u4e8c\u4e09\u3002" * 100, 3.0, True),
         ("a" * 201, 1.0, True),
         ("This sentence is ordinary speech at an ordinary pace. " * 20, 60.0, False),
     ],
@@ -730,3 +733,21 @@ def test_openai_stt_fails_the_turn_on_a_runaway_repetition(monkeypatch):
     assert len(outputs) == 1
     assert isinstance(outputs[0], TranscriptionFailure)
     assert outputs[0].message == "transcription response is a runaway repetition"
+
+
+@pytest.mark.parametrize("shape", [(320000,), (1, 320000)])
+def test_openai_stt_measures_mono_audio_by_sample_count(monkeypatch, shape):
+    handler = _handler(monkeypatch)
+    text = "This is an ordinary sentence spoken at an ordinary pace for twenty seconds. " * 3 + "Done now."
+    assert 200 < len(text) < 800
+    _FakeOperation.results = [HttpTranscriptionResult(text=text, language="en")]
+    audio = VADAudio(audio=np.zeros(shape, dtype=np.float32), mode="final", turn_id="turn_1", turn_revision=0)
+
+    assert list(handler.process(audio)) == []
+    thread = handler._final_thread
+    assert thread is not None
+    thread.join(timeout=1)
+    output = handler.queue_out.get_nowait()
+
+    assert isinstance(output, Transcription)
+    assert output.text == text
