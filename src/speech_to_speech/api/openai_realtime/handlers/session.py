@@ -63,11 +63,23 @@ class SessionHandler(RealtimeBaseHandler):
             else:
                 if not language:
                     return self.make_error(message="Language must not be empty.", _type="invalid_request_error")
+                stt_fallback = False
                 for backend, supported, capabilities in (
                     ("STT", self._service.stt_supported_languages, self._service.stt_language_capabilities),
                     ("TTS", self._service.tts_supported_languages, self._service.tts_language_capabilities),
                 ):
                     if supported is not None and language not in supported:
+                        if (
+                            backend == "STT"
+                            and self._service.stt_unsupported_language_auto
+                            and self._service.stt_auto_reset_supported
+                            and capabilities.supports_language_selection
+                            # Unknown is not a promise that the model detects the language.
+                            and capabilities.supports_auto is True
+                        ):
+                            # The requested language still has to pass the TTS check below.
+                            stt_fallback = True
+                            continue
                         message = f"Language {language!r} is not supported by the active {backend} backend."
                         # A backend can cover a language it cannot be steered to.
                         if not capabilities.supports_language_selection and (
@@ -80,6 +92,9 @@ class SessionHandler(RealtimeBaseHandler):
                                 f"The active {backend} backend cannot accept a per-session language hint; {guidance}"
                             )
                         return self.make_error(message=message, _type="invalid_request_error")
+                if stt_fallback:
+                    logger.info("Session language %r is not covered by the STT backend; using auto", language)
+                    language = "auto"
                 transcription.language = language
 
         model = getattr(s, "model", None)

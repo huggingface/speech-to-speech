@@ -20,6 +20,12 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     tts_supported_languages: Optional[list[str]] = option(
         None, "Declare the active TTS model's language coverage, overriding inferred metadata."
     )
+    stt_unsupported_language: str = option(
+        "reject",
+        "What a session gets when it selects a language the STT model does not cover: 'reject' refuses the "
+        "session update; 'auto' applies it with automatic language detection, which session.updated reports. "
+        "'auto' needs --stt_auto_language_supported true or a backend that declares detection.",
+    )
     stt_auto_language_supported: Optional[bool] = option(
         None, "Declare whether the active STT model can select its language automatically."
     )

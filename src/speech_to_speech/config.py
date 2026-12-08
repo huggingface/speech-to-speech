@@ -26,6 +26,7 @@ _MODULE_PIPELINE = {
     "stt_supported_languages",
     "tts_supported_languages",
     "stt_auto_language_supported",
+    "stt_unsupported_language",
     "tts_auto_language_supported",
     "diarization",
     "diarization_model_name",
