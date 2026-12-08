@@ -25,7 +25,7 @@ memory fraction 0.35, no timing middleware.
 | `short_reply` | 171 | macOS `say`, replies of 0.4 to 3 s in 16 languages |
 | `command`, `names` | 32 + 32 | macOS `say`, four English voices; `names` carry product names |
 | `*_noisy` | 104 | the English constructed clips at 5 dB SNR |
-| `ami_short`, `ami_long` | 300 + 150 | AMI test turns under 3 s and 3 to 15 s (`hf-audio/open-asr-leaderboard`) |
+| `ami_short`, `ami_long` | 300 + 150 | AMI test turns of 2.6 to 3 s and 3 to 15 s (`hf-audio/open-asr-leaderboard`) |
 | `nonspeech` | 120 | ESC-50 (`ashraq/esc50`) |
 | `silence` | 28 | digital silence and white noise, 0.25 to 30 s |
 | `fleurs` | 600 | FLEURS test, 30 per language, 20 languages |
@@ -74,6 +74,43 @@ Closed loop, 2 s clips, P50 ms and requests per second:
 
 The Spark runs Nemotron 1.5 to 2.1 times slower than the 2026-11-03 calibration on the production
 RTX PRO 6000 (P95 229 ms at 0.25 s, 452 ms at 10 s). Cohere was not measured on that GPU.
+
+## Runaway repetitions (read this before the session tables)
+
+Cohere sometimes repeats one word until the token limit. With the transcripts cached for the
+tests below (a clip counts when its text is longer than 40 characters per second of audio):
+
+| Condition | Cohere | Nemotron |
+|---|---:|---:|
+| Supported language, right hint | 0 of 2,708 | 0 of 2,708 |
+| Supported language, auto | 1 of 2,698 | 0 of 2,698 |
+| Supported language, wrong hint | 20 of 4,904 | 0 of 2,160 |
+| Russian speech, auto | 12 of 239 | 0 of 239 |
+
+The one auto case is an AMI turn of 2.6 to 3 s whose transcript is one word 384 times. Sessions
+sample clips with replacement, so that single clip produced the whole gap between "auto" and
+"true language" on the AMI sessions in the unguarded tables, and the apparent gain from locking.
+With a guard that discards such transcripts (`--loop-guard`), the same sessions give:
+
+| Sessions | Nemotron auto | Cohere auto | Cohere `en` always | Cohere seeden-2 | Cohere true language |
+|---|---:|---:|---:|---:|---:|
+| English, AMI | 11.4 | 9.6 | 9.8 | 9.8 | 9.8 |
+| English, Common Voice | 11.8 | 8.6 | 8.5 | 8.5 | 8.5 |
+| German | 3.6 | 2.2 | 6.5 | 3.2 | 2.4 |
+| French | 7.8 | 6.4 | 8.3 | 6.6 | 6.4 |
+| Spanish | 6.8 | 4.1 | 4.8 | 4.3 | 4.2 |
+| Italian | 7.3 | 3.6 | 4.2 | 3.5 | 3.1 |
+| Portuguese | 9.5 | 4.6 | 8.0 | 5.7 | 4.6 |
+| Dutch | 9.0 | 4.9 | 16.3 | 6.3 | 4.2 |
+| Korean | 9.9 | 4.6 | 12.0 | 5.7 | 4.4 |
+| Japanese | 20.2 | 14.7 | 46.8 | 22.0 | 14.4 |
+| Chinese | 33.3 | 25.7 | 65.1 | 31.9 | 25.7 |
+| Russian | 8.1 | 110.8 | 125.3 | 119.8 | 100.0 |
+| Language changes halfway | 12.5 | 8.5 | 19.2 | 14.7 | 8.1 |
+
+The AMI turns called "short" are all 2.6 to 3.0 s (the leaderboard copy of AMI has nothing
+shorter); 31 of the 300 have one reference word. English clips under 2.5 s come only from
+Common Voice (0.6 to 2.5 s, median 1.9 s) and the synthetic replies.
 
 ## Sessions without a selected language
 

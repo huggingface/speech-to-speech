@@ -31,6 +31,8 @@ import score
 
 COHERE_LANGS = ("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh")
 TURNS = 12
+# Far above any speech rate (about 20 characters per second); only repetition loops exceed it.
+LOOP_CHARS_PER_SECOND = 40
 MIX = (("short", 0.6), ("medium", 0.25), ("long", 0.15))
 
 
@@ -86,6 +88,7 @@ class Transcriber:
                 self.cache[(item["backend"], item["id"], item["lang"])] = item["text"]
         self.backends: dict[str, object] = {}
         self.requests = 0
+        self.guarded: set[tuple[str, str, str]] = set()
 
     def __call__(self, backend: str, row: dict, language: str | None) -> str:
         key = (backend, row["id"], language or "auto")
@@ -109,7 +112,18 @@ class Transcriber:
                     json.dumps({"backend": backend, "id": row["id"], "lang": key[2], "text": text}, ensure_ascii=False)
                     + "\n"
                 )
-        return self.cache[key]
+        text = self.cache[key]
+        if self.args.loop_guard and len(text) > LOOP_CHARS_PER_SECOND * self.duration(row):
+            self.guarded.add(key)
+            return ""  # a runaway repetition; production would discard the turn
+        return text
+
+    def duration(self, row: dict) -> float:
+        if "duration" not in row:
+            import soundfile as sf
+
+            row["duration"] = sf.info(str(self.root / row["path"])).duration
+        return row["duration"]
 
 
 def run_arm(arm: str, session: dict, transcribe: Transcriber, detect) -> list[tuple[dict, str, str | None]]:
@@ -158,6 +172,7 @@ def main() -> None:
     parser.add_argument("--switching-sessions", type=int, default=150)
     parser.add_argument("--seed", type=int, default=8725)
     parser.add_argument("--out")
+    parser.add_argument("--loop-guard", action="store_true", help="treat implausibly long transcripts as failed turns")
     args = parser.parse_args()
     rows = [json.loads(line) for m in args.manifest for line in Path(m).read_text().splitlines() if line.strip()]
     sessions = build_sessions(rows, args.sessions_per_language, args.switching_sessions, args.seed)
@@ -187,6 +202,11 @@ def main() -> None:
         result["wrong_hint_turns_pct"] = {k: round(100 * a / b, 1) for k, (a, b) in wrong.items()}
         report["arms"][arm] = result
         print(arm, json.dumps(result), "requests so far", transcribe.requests, flush=True)
+    by_kind: dict[str, int] = defaultdict(int)
+    for backend, _, lang in transcribe.guarded:
+        by_kind[f"{backend} {'auto' if lang == 'auto' else 'hinted'}"] += 1
+    report["loop_guard_discarded_clips"] = dict(by_kind)
+    print("loop guard discarded", dict(by_kind))
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=1))
     groups = [*kinds, "short-turns", "longer-turns", "first-3-turns", "later-turns"]

@@ -28,6 +28,7 @@ def main() -> None:
     parser.add_argument("--nemotron-url", default="http://127.0.0.1:8000/v1")
     parser.add_argument("--clips", type=int, default=30, help="per spoken language, half short and half long")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--loop-guard", action="store_true")
     args = parser.parse_args()
     rows = [json.loads(line) for m in args.manifest for line in Path(m).read_text().splitlines() if line.strip()]
     rng = random.Random(8726)
