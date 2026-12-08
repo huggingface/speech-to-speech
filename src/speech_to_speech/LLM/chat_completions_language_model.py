@@ -113,7 +113,10 @@ def _build_chat_optional_kwargs(
     chat_tools = _to_chat_tools(req_tools)
     if chat_tools is not None:
         optional_kwargs["tools"] = chat_tools
-    if req_tool_choice is not None:
+    # Without tools, "auto" is already the server default, and the official
+    # Chat Completions API rejects any tool_choice sent without tools. Other
+    # values still reach the server, so "none" keeps suppressing tool use.
+    if req_tool_choice is not None and (chat_tools or req_tool_choice != "auto"):
         optional_kwargs["tool_choice"] = _to_chat_tool_choice(req_tool_choice)
     return optional_kwargs
 
