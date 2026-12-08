@@ -108,6 +108,28 @@ language plus 150 that change language halfway. WER, or CER for ja, ko and zh.
   sessions the turns before the lock score about 40 and the turns after it about 10.
 - Locking after one turn put 20% of Japanese turns on a wrong hint; two turns, 2.5%.
 
+## English first, then follow the speaker
+
+`cohere-seeden-N` starts every session with `en` as the hint instead of auto, also transcribes each
+turn in auto, and moves the hint after N consecutive confident turns of another language. Same
+sessions as above, replayed from the cached transcripts.
+
+| Sessions | Nemotron auto | Cohere `en` always | Cohere seeden-2 | Cohere seeden-3 | Cohere true language |
+|---|---:|---:|---:|---:|---:|
+| English, AMI | 11.4 | 9.8 | 9.8 | 9.8 | 9.8 |
+| English, Common Voice | 11.8 | 8.5 | 8.5 | 8.5 | 8.5 |
+| German | 3.6 | 6.5 | 3.2 | 3.9 | 2.4 |
+| French | 7.8 | 8.3 | 6.6 | 6.8 | 6.4 |
+| Spanish | 6.8 | 4.8 | 4.3 | 4.4 | 4.2 |
+| Italian | 7.3 | 4.2 | 3.5 | 3.5 | 3.1 |
+| Portuguese | 9.5 | 8.0 | 5.7 | 6.0 | 4.6 |
+| Dutch | 9.0 | 16.3 | 6.3 | 7.4 | 4.2 |
+| Korean | 9.9 | 12.0 | 5.7 | 6.8 | 4.4 |
+| Japanese | 20.2 | 122.5 | 27.3 | 32.6 | 14.4 |
+| Chinese | 33.3 | 67.4 | 31.9 | 37.9 | 25.7 |
+| Russian | 8.1 | 126.0 | 120.3 | 124.5 | 100.0 |
+| Language changes halfway | 12.5 | 26.3 | 18.3 | 22.0 | 8.1 |
+
 ## A given language that is not the spoken one
 
 `wrong_hint.py`: 30 Common Voice clips per spoken language, half under 2.5 s and half 4 to 10 s,

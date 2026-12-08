@@ -7,6 +7,8 @@ Arms (each replays the same seeded sessions; transcripts are cached per clip and
   cohere-lock-K      start in auto; the pipeline's text language detector reads each auto
                      transcript; after K agreeing confident turns the language is locked and
                      passed as the hint for the rest of the session (one request per turn)
+  cohere-seeden-N    start with "en" as the hint; every turn is also transcribed in auto and the
+                     hint moves after N consecutive confident turns of another language
   cohere-track-K-N   as lock-K, but every turn is also transcribed in auto and the lock moves
                      after N consecutive confident turns of another language (two requests)
   nemotron-auto      production today
@@ -120,9 +122,14 @@ def run_arm(arm: str, session: dict, transcribe: Transcriber, detect) -> list[tu
     if arm in {"cohere-oracle", "nemotron-oracle"}:
         return [(t, transcribe(arm.split("-")[0], t, t["lang"]), t["lang"]) for t in session["turns"]]
     parts = arm.split("-")
-    track, lock_after = parts[1] == "track", int(parts[2])
-    switch_after = int(parts[3]) if track else None
-    lock, candidate, streak = None, None, 0
+    if parts[1] == "seeden":
+        # Start on "en" instead of auto; an auto transcript of every turn can still move the lock.
+        track, lock_after, switch_after, lock = True, 1, int(parts[2]), "en"
+    else:
+        track, lock_after = parts[1] == "track", int(parts[2])
+        switch_after = int(parts[3]) if track else None
+        lock = None
+    candidate, streak = None, 0
     for turn in session["turns"]:
         auto_text = transcribe("cohere", turn, None) if (lock is None or track) else None
         text = auto_text if lock is None else transcribe("cohere", turn, lock)
