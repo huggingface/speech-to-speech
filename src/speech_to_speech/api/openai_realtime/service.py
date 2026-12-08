@@ -445,6 +445,8 @@ class RealtimeService:
         self.stt_language_capabilities = SpeechLanguageCapabilities()
         self.tts_language_capabilities = SpeechLanguageCapabilities()
         self.stt_auto_reset_supported: bool = True
+        # True replaces a session language the STT model does not cover with "auto" instead of refusing it.
+        self.stt_unsupported_language_auto: bool = False
         self._conns: dict[str, ConnState] = {}
         self.total_usage = GlobalUsageMetrics()
 
@@ -541,6 +543,7 @@ class RealtimeService:
     def unregister(self, conn_id: str) -> None:
         self.history.close_session(conn_id)
         st = self._conns.pop(conn_id, None)
+        self.session.pop_update_notice(conn_id)
         if st is not None:
             # Suppress any in-flight compaction splice so a daemon worker can't
             # mutate a Chat tied to a closed session, and don't make further
@@ -627,6 +630,10 @@ class RealtimeService:
 
     def build_session_updated(self, conn_id: str) -> SessionUpdatedEvent:
         return self.session.build_session_updated(conn_id)
+
+    def pop_session_update_notice(self, conn_id: str) -> Optional[RealtimeErrorEvent]:
+        """A non-fatal notice about the last accepted session.update, to send after session.updated."""
+        return self.session.pop_update_notice(conn_id)
 
     def handle_session_update(self, conn_id: str, event: SessionUpdateEvent) -> Optional[RealtimeErrorEvent]:
         error = self.session.handle_session_update(conn_id, event)

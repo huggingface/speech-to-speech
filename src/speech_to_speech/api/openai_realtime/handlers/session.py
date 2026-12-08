@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 class SessionHandler(RealtimeBaseHandler):
     """Owns session lifecycle: config updates and lifecycle events."""
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._update_notices: dict[str, RealtimeErrorEvent] = {}
+
     def handle_session_update(self, conn_id: str, event: SessionUpdateEvent) -> Optional[RealtimeErrorEvent]:
         """Apply session config changes.
 
@@ -50,6 +54,7 @@ class SessionHandler(RealtimeBaseHandler):
         if fi_error is not None:
             return self.make_error(message=fi_error, _type="invalid_request_error")
 
+        notice: RealtimeErrorEvent | None = None
         transcription = s.audio.input.transcription if s.audio is not None and s.audio.input is not None else None
         if transcription is not None and isinstance(transcription.language, str):
             language = normalize_language(transcription.language)
@@ -68,6 +73,24 @@ class SessionHandler(RealtimeBaseHandler):
                     ("TTS", self._service.tts_supported_languages, self._service.tts_language_capabilities),
                 ):
                     if supported is not None and language not in supported:
+                        if (
+                            backend == "STT"
+                            and self._service.stt_unsupported_language_auto
+                            and self._service.stt_auto_reset_supported
+                            and capabilities.supports_language_selection
+                            and capabilities.supports_auto is not False
+                        ):
+                            # Keep the rest of the update; the client learns of the change from
+                            # session.updated and from this notice.
+                            notice = self.make_error(
+                                message=(
+                                    f"Language {language!r} is not supported by the active STT backend; "
+                                    "using automatic language detection instead."
+                                ),
+                                _type="unsupported_language_fallback",
+                            )
+                            language = "auto"
+                            break
                         message = f"Language {language!r} is not supported by the active {backend} backend."
                         # A backend can cover a language it cannot be steered to.
                         if not capabilities.supports_language_selection and (
@@ -93,7 +116,14 @@ class SessionHandler(RealtimeBaseHandler):
         else:
             cfg.apply_session_update(s)
         logger.info("Session configuration updated")
+        if notice is not None:
+            self._update_notices[conn_id] = notice
+        else:
+            self._update_notices.pop(conn_id, None)
         return None
+
+    def pop_update_notice(self, conn_id: str) -> RealtimeErrorEvent | None:
+        return self._update_notices.pop(conn_id, None)
 
     def build_session_created(self, conn_id: str) -> SessionCreatedEvent:
         """Build a SessionCreatedEvent populated with the current config."""

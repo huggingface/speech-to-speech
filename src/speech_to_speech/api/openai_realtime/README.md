@@ -195,6 +195,14 @@ discovery reads the language metadata in a local or cached Hub model card.
 Use the flags when checkpoint metadata is unavailable. Check the deployed model's
 configuration rather than inferring support from its served name.
 
+A `session.update` that selects a language outside the STT coverage is refused
+with an `invalid_request_error`, and none of that update applies. Pass
+`--stt_unsupported_language auto` to apply the update with automatic language
+detection instead. The client then receives `session.updated` with
+`transcription.language` set to `auto`, followed by an `error` event of type
+`unsupported_language_fallback` that names the language. That event is a notice:
+the session keeps running. A language the TTS backend cannot speak is still refused.
+
 ### Terminal status details
 
 For the Chat Completions and Responses LLM backends, an explicit provider token

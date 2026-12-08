@@ -708,6 +708,9 @@ def _build_pipeline_unit(
     stt_handler = handlers[stt_index]
     service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
     service.transcribes_speech = module_kwargs.stt != "none"
+    if module_kwargs.stt_unsupported_language not in {"reject", "auto"}:
+        raise ValueError("--stt_unsupported_language must be 'reject' or 'auto'")
+    service.stt_unsupported_language_auto = module_kwargs.stt_unsupported_language == "auto"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())

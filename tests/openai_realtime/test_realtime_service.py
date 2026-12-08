@@ -347,6 +347,68 @@ console.log(JSON.stringify(client._sessionConfig().audio.input.transcription));
         assert "TTS" in error.error.message
         assert runtime_config.selected_language is None
 
+    def test_unsupported_stt_language_can_fall_back_to_auto_with_a_notice(self, service, conn_id, runtime_config):
+        service.stt_supported_languages = {"en", "es"}
+        service.tts_supported_languages = {"en", "es", "ru"}
+        service.stt_unsupported_language_auto = True
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": "Keep these instructions",
+                    "audio": {"input": {"transcription": {"language": "ru"}}},
+                },
+            }
+        )
+
+        assert service.handle_session_update(conn_id, update) is None
+
+        assert runtime_config.selected_language == "auto"
+        updated = service.build_session_updated(conn_id).session
+        assert updated.audio.input.transcription.language == "auto"
+        assert updated.instructions == "Keep these instructions"
+        notice = service.pop_session_update_notice(conn_id)
+        assert isinstance(notice, RealtimeErrorEvent)
+        assert notice.error.type == "unsupported_language_fallback"
+        assert "'ru'" in notice.error.message and "automatic" in notice.error.message
+        assert service.pop_session_update_notice(conn_id) is None
+
+    def test_supported_language_after_a_fallback_leaves_no_notice(self, service, conn_id, runtime_config):
+        service.stt_supported_languages = {"en", "es"}
+        service.stt_unsupported_language_auto = True
+
+        def update(language):
+            return SessionUpdateEvent.model_validate(
+                {
+                    "type": "session.update",
+                    "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": language}}}},
+                }
+            )
+
+        assert service.handle_session_update(conn_id, update("ru")) is None
+        assert service.handle_session_update(conn_id, update("es")) is None
+
+        assert runtime_config.selected_language == "es"
+        assert service.pop_session_update_notice(conn_id) is None
+
+    def test_fallback_does_not_hide_a_language_the_tts_cannot_speak(self, service, conn_id, runtime_config):
+        service.stt_supported_languages = {"en", "nl"}
+        service.tts_supported_languages = {"en"}
+        service.stt_unsupported_language_auto = True
+        update = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": "nl"}}}},
+            }
+        )
+
+        error = service.handle_session_update(conn_id, update)
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert "TTS" in error.error.message
+        assert runtime_config.selected_language is None
+
     def test_parakeet_route_rejects_named_session_language(self, service, conn_id, runtime_config):
         # Parakeet advertises no steerable STT languages to the session handler.
         service.stt_supported_languages = set()
