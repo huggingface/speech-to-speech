@@ -132,25 +132,46 @@ def test_paraformer_skips_mps_cache_clear_on_cpu(monkeypatch):
     assert isinstance(result[0], Transcription)
 
 
+@pytest.mark.parametrize("mode", ["progressive", "final"])
 @pytest.mark.parametrize(
-    ("model_text", "expected"),
+    ("language", "model_text", "expected"),
     [
-        # FunASR's timestamp path joins every token with a space. Chinese text
-        # should come out as its plain path returns it; English words keep theirs.
-        (" 今 天 天 气 不 错 ", "今天天气不错"),
-        ("hello world how are you", "hello world how are you"),
-        ("我 喜 欢 python 编 程", "我喜欢python编程"),
-        ("我 有 3 个", "我有3个"),
-        ("今 天 ， 好 。", "今天，好。"),
-        ("i have 3 apples", "i have 3 apples"),
+        # FunASR's Chinese timestamp path joins every token with a space; its
+        # plain path does not. Both should produce compact Chinese and digits
+        # while keeping English word boundaries.
+        ("zh", " 今 天 天 气 不 错 ", "今天天气不错"),
+        ("zh", "今天天气不错", "今天天气不错"),
+        ("zh", "hello world how are you", "hello world how are you"),
+        ("zh", "我 喜 欢 python 编 程", "我喜欢python编程"),
+        ("zh", "我 喜 欢 machine learning 编 程", "我喜欢machine learning编程"),
+        ("zh", "我 有 3 个", "我有3个"),
+        ("zh", "我 有 3 4 个", "我有34个"),
+        ("zh", "我有34个", "我有34个"),
+        ("zh", "我 有 1 0 0 个", "我有100个"),
+        ("zh", "3 . 1 4", "3.14"),
+        ("zh", "今 天 ， 好 。", "今天，好。"),
+        ("zh", "今天，好。", "今天，好。"),
+        ("zh", "i have 3 apples", "i have 3 apples"),
+        ("zh", "hello, world", "hello, world"),
+        ("zh", "yes. next question", "yes. next question"),
+        ("zh", "café au lait", "café au lait"),
+        # FunASR's English SentencePiece checkpoints render spaces directly.
+        ("en", " hello world how are you ", "hello world how are you"),
+        ("en", "hello, world", "hello, world"),
+        ("en", "yes. next question", "yes. next question"),
+        ("en", "i have 3 apples", "i have 3 apples"),
+        ("en", "café au lait", "café au lait"),
+        ("en", "1 2 3", "1 2 3"),
     ],
 )
-def test_paraformer_keeps_spaces_only_between_latin_or_digit_words(monkeypatch, model_text, expected):
+def test_paraformer_preserves_english_spaces_and_compacts_chinese_tokens(
+    monkeypatch, mode, language, model_text, expected
+):
     monkeypatch.setattr(paraformer_handler.console, "print", lambda *args, **kwargs: None)
-    handler = _handler()
+    handler = _handler(language=language)
     handler.model = MagicMock()
     handler.model.generate.return_value = [{"text": model_text}]
 
-    result = list(handler.process(VADAudio(audio=np.zeros(16000, dtype=np.float32), mode="final")))
+    result = list(handler.process(VADAudio(audio=np.zeros(16000, dtype=np.float32), mode=mode)))
 
     assert result[0].text == expected
