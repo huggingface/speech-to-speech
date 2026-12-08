@@ -216,9 +216,85 @@ test("queued language choices update options before the SDK session exists", asy
     const settings = { language: "auto" };
     let change;
     const mainLanguage = { value: "es", addEventListener: (_, callback) => { change = callback; } };
-    vm.runInNewContext(handler, { mainLanguage, inputLanguage: {}, settings, saveSettings() {}, client,
+    const languageNotice = { hidden: false };
+    vm.runInNewContext(handler, { mainLanguage, inputLanguage: {}, languageNotice, settings, saveSettings() {}, client,
       currentState, LIVE_STATES: new Set(["listening"]) });
     change();
     assert.equal(client.options.language, "es");
+    // A notice about the previous selection does not outlive it.
+    assert.equal(languageNotice.hidden, true);
   }
+});
+
+function languageReports(client) {
+  const reports = [];
+  client.addEventListener("language-effective", (event) => reports.push(event.detail));
+  return reports;
+}
+
+test("a language no pipeline accepts is sent as Auto and reported as a fallback", async (t) => {
+  const client = new S2sRealtimeClient({
+    transport: "websocket", voice: "Aiden", instructions: "Be helpful.", language: "ru",
+  });
+  await discoverCapabilities(t, client, conversationCapabilities(["en", "es"]));
+  const events = [];
+  client._transport = { sendEvent: (event) => events.push(event) };
+  const reports = languageReports(client);
+
+  client._sendLanguageUpdate(client.options.language);
+
+  assert.equal(events[0].session.audio.input.transcription.language, "auto");
+  assert.deepEqual(reports, [{ requested: "ru", effective: "auto", fallback: true }]);
+
+  // The server's acknowledgement of the same substitution is not announced twice.
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.equal(reports.length, 1);
+
+  client.options.language = "es";
+  client._sendLanguageUpdate("es");
+  assert.deepEqual(reports.at(-1), { requested: "es", effective: "es", fallback: false });
+});
+
+test("a server that answers a selected language with Auto is reported as a fallback", () => {
+  const client = new S2sRealtimeClient({
+    transport: "websocket", voice: "Aiden", instructions: "Be helpful.", language: "ru",
+  });
+  // No readable capabilities: the client sends the selection as is.
+  const events = [];
+  client._transport = { sendEvent: (event) => events.push(event) };
+  const reports = languageReports(client);
+
+  client._sendLanguageUpdate(client.options.language);
+  assert.equal(events[0].session.audio.input.transcription.language, "ru");
+  assert.deepEqual(reports, [{ requested: "ru", effective: "ru", fallback: false }]);
+
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.deepEqual(reports.at(-1), { requested: "ru", effective: "auto", fallback: true });
+
+  client.options.language = "auto";
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.deepEqual(reports.at(-1), { requested: "auto", effective: "auto", fallback: false });
+});
+
+test("the page shows a notice for a fallback and clears it for an accepted language", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../main.js", import.meta.url), "utf8");
+  const start = source.indexOf('c.addEventListener("language-effective"');
+  const handler = source.slice(start, source.indexOf('c.addEventListener("input-level"', start));
+  let report;
+  const languageNotice = { hidden: true, textContent: "" };
+  const mainLanguage = { querySelector: (selector) => (selector.includes("ru") ? { textContent: " Russian " } : null) };
+  vm.runInNewContext(handler, {
+    c: { addEventListener: (_, callback) => { report = callback; } },
+    mainLanguage, languageNotice, CSS: { escape: (value) => value },
+  });
+
+  report({ detail: { requested: "ru", effective: "auto", fallback: true } });
+  assert.equal(languageNotice.hidden, false);
+  assert.match(languageNotice.textContent, /^Russian isn't available here\./);
+
+  report({ detail: { requested: "es", effective: "es", fallback: false } });
+  assert.equal(languageNotice.hidden, true);
+  assert.equal(languageNotice.textContent, "");
 });

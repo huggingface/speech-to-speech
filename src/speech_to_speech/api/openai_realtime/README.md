@@ -198,10 +198,15 @@ configuration rather than inferring support from its served name.
 A `session.update` that selects a language outside the STT coverage is refused
 with an `invalid_request_error`, and none of that update applies. Pass
 `--stt_unsupported_language auto` to apply the update with automatic language
-detection instead. The client then receives `session.updated` with
-`transcription.language` set to `auto`, followed by an `error` event of type
-`unsupported_language_fallback` that names the language. That event is a notice:
-the session keeps running. A language the TTS backend cannot speak is still refused.
+detection instead. `session.updated` then reports `transcription.language` as
+`auto`, so a client that compares it with the language it asked for can tell its
+user. The bundled demo client does this and shows a notice next to the language
+picker.
+
+The fallback needs a backend that declares automatic detection: discovered, or
+`--stt_auto_language_supported true` for a remote model. Unknown detection
+support keeps the refusal. A language the TTS backend cannot speak is refused
+before any fallback, and the previous session settings stay in place.
 
 ### Terminal status details
 

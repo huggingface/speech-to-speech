@@ -17,10 +17,10 @@
  * @typedef {S2sRealtimeClient} RealtimeClient
  */
 
-import { S2sRealtimeClient, normalizePlaybackBufferMs } from "./s2s-realtime-client.js?v=reasoning-language-20261110";
+import { S2sRealtimeClient, normalizePlaybackBufferMs } from "./s2s-realtime-client.js?v=language-fallback-20261208";
 import { ReasoningControl } from "./ui/reasoning.js";
 import { $, truncateError, errorMessage, DEBUG } from "./ui/dom.js";
-import { ChatView } from "./ui/chat.js?v=reasoning-language-20261110";
+import { ChatView } from "./ui/chat.js?v=language-fallback-20261208";
 import { Account } from "./ui/account.js";
 
 const DEFAULT_VOICE = "Aiden";
@@ -288,6 +288,8 @@ const inputVoice = $("#voice");
 const inputLanguage = $("#conversation-language");
 /** @type {HTMLSelectElement} */
 const mainLanguage = $("#main-language");
+/** @type {HTMLElement} */
+const languageNotice = $("#language-notice");
 /** @type {HTMLSelectElement} */
 const inputAudioInput = $("#audio-input");
 /** @type {HTMLSelectElement} */
@@ -1118,6 +1120,8 @@ function promptServerUrl() {
 }
 
 mainLanguage.addEventListener("change", () => {
+  // The notice belongs to the previous selection; the client reports again for the new one.
+  languageNotice.hidden = true;
   settings.language = mainLanguage.value || "auto";
   inputLanguage.value = settings.language;
   saveSettings(settings);
@@ -1598,6 +1602,15 @@ async function doStart(audioContext = null) {
       option.disabled = !autoSupported;
       option.textContent = autoSupported ? "🌐 Auto detect" : "Backend default";
     }
+  });
+  c.addEventListener("language-effective", (event) => {
+    // A selected language the backend cannot transcribe runs as automatic detection.
+    const { requested, fallback } = /** @type {CustomEvent<{ requested: string; fallback: boolean }>} */ (event).detail;
+    const name = mainLanguage.querySelector(`option[value="${CSS.escape(requested)}"]`)?.textContent?.trim();
+    languageNotice.textContent = fallback
+      ? `${name || requested} isn't available here. Detecting the language automatically.`
+      : "";
+    languageNotice.hidden = !fallback;
   });
   c.addEventListener("input-level", (e) => {
     const { rms } = /** @type {CustomEvent<{ rms: number }>} */ (e).detail;

@@ -618,8 +618,7 @@ async def _dispatch_client_event(
         else:
             if service.session_min_interruption_words(session_id) <= 0:
                 _drop_suspended_reply(unit, session_id, "recovery disabled")
-            notice = service.pop_session_update_notice(session_id)
-            await send_correlated([service.build_session_updated(session_id), *([notice] if notice else [])])
+            await send_correlated([service.build_session_updated(session_id)])
 
     elif isinstance(event, ConversationItemCreateEvent):
         _drop_suspended_reply(unit, session_id, "conversation.item.create")
