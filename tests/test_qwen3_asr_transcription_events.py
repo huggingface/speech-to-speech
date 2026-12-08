@@ -90,37 +90,19 @@ def _handler(
     return handler
 
 
-def test_session_language_overrides_setup_without_mutating_handler():
+@pytest.mark.parametrize("selected,requested,reported", [("es", "es", "es"), ("auto", None, "es-auto")])
+def test_session_selection_overrides_setup_language(selected, requested, reported):
     processor = _FakeProcessor(language="Spanish", text="hola")
     handler = _handler(language="en", processor=processor)
     config = RuntimeConfig(
         session=RealtimeSessionCreateRequest(
             type="realtime",
-            audio={"input": {"transcription": {"language": "es"}}},
+            audio={"input": {"transcription": {"language": selected}}},
         )
     )
-
-    outputs = list(handler.process(VADAudio(audio=np.zeros(160, dtype=np.float32), runtime_config=config)))
-
-    assert processor.requests[-1]["language"] == "es"
-    assert outputs[0].language_code == "es"
-    assert handler.forced_language == "en"
-
-
-def test_session_auto_resets_setup_language_for_qwen3_asr():
-    processor = _FakeProcessor(language="Spanish", text="hola")
-    handler = _handler(language="en", processor=processor)
-    config = RuntimeConfig(
-        session=RealtimeSessionCreateRequest(
-            type="realtime",
-            audio={"input": {"transcription": {"language": "auto"}}},
-        )
-    )
-
-    outputs = list(handler.process(VADAudio(audio=np.zeros(160, dtype=np.float32), runtime_config=config)))
-
-    assert processor.requests[-1]["language"] is None
-    assert outputs[0].language_code == "es-auto"
+    (result,) = handler.process(VADAudio(audio=np.zeros(160, dtype=np.float32), runtime_config=config))
+    assert processor.requests[-1]["language"] == requested
+    assert result.language_code == reported
     assert handler.forced_language == "en"
 
 
@@ -189,35 +171,20 @@ def test_resolve_torch_dtype(
 # ── transcription events ─────────────────────────────────────────────
 
 
-def test_final_transcription_reports_text_and_detected_language() -> None:
-    result = list(_handler().process(_vad_audio("final")))
-
-    assert len(result) == 1
-    assert isinstance(result[0], Transcription)
-    assert result[0].text == "hello world"
-    assert result[0].language_code == "en-auto"
-    assert result[0].turn_id == "turn_1"
-    assert result[0].turn_revision == 1
-    assert result[0].speech_stopped_at_s == 123.0
-
-
-def test_final_transcription_in_auto_mode_lets_the_model_detect_language() -> None:
+@pytest.mark.parametrize("mode,event_type", [("final", Transcription), ("progressive", PartialTranscription)])
+def test_detected_transcription_preserves_turn_fields(mode, event_type):
     handler = _handler()
-
-    list(handler.process(_vad_audio("final")))
-
+    (result,) = handler.process(_vad_audio(mode))
+    assert isinstance(result, event_type)
+    assert result.text == "hello world"
+    assert result.turn_id == "turn_1"
+    assert result.turn_revision == 1
     assert handler.processor.requests[0]["language"] is None
-
-
-def test_progressive_transcription_is_partial() -> None:
-    result = list(_handler().process(_vad_audio("progressive")))
-
-    assert len(result) == 1
-    assert isinstance(result[0], PartialTranscription)
-    assert result[0].text == "hello world"
-    assert result[0].turn_id == "turn_1"
-    assert result[0].turn_revision == 1
-    assert not hasattr(result[0], "language_code")
+    if mode == "final":
+        assert result.language_code == "en-auto"
+        assert result.speech_stopped_at_s == 123.0
+    else:
+        assert not hasattr(result, "language_code")
 
 
 def test_progressive_reuses_last_final_language_in_auto_mode() -> None:
@@ -230,14 +197,6 @@ def test_progressive_reuses_last_final_language_in_auto_mode() -> None:
     list(handler.process(_vad_audio("final")))
 
     assert [request["language"] for request in processor.requests] == [None, "fr", None]
-
-
-def test_progressive_before_any_final_uses_auto_detection() -> None:
-    handler = _handler()
-
-    list(handler.process(_vad_audio("progressive")))
-
-    assert handler.processor.requests[0]["language"] is None
 
 
 @pytest.mark.parametrize("language", ["auto", "AUTO", " auto ", "", " "])
@@ -257,35 +216,14 @@ def test_session_reset_restores_auto_detection_for_next_client(language: str) ->
     assert result[0].language_code == "fr-auto"
 
 
-def test_forced_language_is_passed_on_every_request_and_reported() -> None:
-    processor = _FakeProcessor()
-    handler = _handler(language="de", processor=processor)
-
+@pytest.mark.parametrize("language,expected", [("de", "de"), ("German", "de"), ("sw", "sw")])
+def test_forced_language_reaches_each_request(language, expected):
+    handler = _handler(language=language)
     list(handler.process(_vad_audio("progressive")))
-    result = list(handler.process(_vad_audio("final")))
-
-    assert [request["language"] for request in processor.requests] == ["de", "de"]
-    assert isinstance(result[0], Transcription)
-    assert result[0].language_code == "de"
-
-
-def test_forced_language_accepts_full_name() -> None:
-    handler = _handler(language="German")
-
-    result = list(handler.process(_vad_audio("final")))
-
-    assert handler.processor.requests[0]["language"] == "de"
-    assert result[0].language_code == "de"
-
-
-def test_forced_language_outside_the_map_is_passed_through() -> None:
-    """The processor validates the checkpoint's languages, so the handler does not gatekeep."""
-    handler = _handler(language="sw")
-
-    result = list(handler.process(_vad_audio("final")))
-
-    assert handler.processor.requests[0]["language"] == "sw"
-    assert result[0].language_code == "sw"
+    (result,) = handler.process(_vad_audio("final"))
+    assert [request["language"] for request in handler.processor.requests] == [expected, expected]
+    assert isinstance(result, Transcription)
+    assert result.language_code == expected
 
 
 def test_unknown_detected_language_is_not_sticky_and_falls_back() -> None:
@@ -441,7 +379,6 @@ def _context() -> HandlerContext:
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
 
 

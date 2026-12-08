@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from queue import Queue
 from threading import Event
@@ -40,8 +40,8 @@ class _PendingShortSegment:
 
 
 # Fragments with less active speech than this are treated as noise and never
-# held for stitching, so sub-threshold bursts cannot sum past min_speech_ms
-# and fire a false barge-in.
+# held for stitching, so sub-threshold bursts cannot sum past the speech-start
+# threshold and fire a false barge-in.
 _SHORT_SEGMENT_MIN_FRAGMENT_MS = 100
 
 
@@ -66,6 +66,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         sample_rate: int = 16000,
         min_silence_ms: int = 64,
         min_speech_ms: int = 384,
+        barge_in_ms: int = 0,
         min_speech_continuation_ms: int = 192,
         max_speech_ms: float = float("inf"),
         speech_pad_ms: int = 30,
@@ -90,11 +91,20 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         idle_after_s: float = 0.0,
         idle_min_speech_ms: int = 0,
         idle_min_confident_speech_ms: int = 0,
+        response_playing: Event | None = None,
+        has_pending_playback: Callable[[], bool] | None = None,
+        barge_in_min_confident_speech_ms: int = 0,
     ) -> None:
         if not 0 < confident_thresh <= 1:
             raise ValueError("confident_thresh must be in (0, 1]")
+        if barge_in_ms < 0:
+            raise ValueError("barge_in_ms must not be negative")
+        if barge_in_min_confident_speech_ms < 0:
+            raise ValueError("barge_in_min_confident_speech_ms must not be negative")
         if min(min_confident_speech_ms, idle_min_speech_ms, idle_min_confident_speech_ms) < 0 or idle_after_s < 0:
             raise ValueError("Confident-speech and idle turn-opening settings must not be negative")
+        if barge_in_min_confident_speech_ms > 0 and min_confident_speech_ms <= 0:
+            raise ValueError("barge_in_min_confident_speech_ms requires min_confident_speech_ms > 0")
         if (idle_after_s or idle_min_speech_ms or idle_min_confident_speech_ms) and min_confident_speech_ms <= 0:
             raise ValueError("Idle turn-opening settings require min_confident_speech_ms > 0")
         if vad != "silero" and min_confident_speech_ms > 0:
@@ -106,9 +116,13 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # Audio time of the last accepted segment; with the last finished response it dates idleness.
         self._last_accept_audio_ms = 0
         self.should_listen = should_listen
+        self.response_playing = response_playing if response_playing is not None else Event()
+        self.has_pending_playback = has_pending_playback
         self.sample_rate = sample_rate
         self.min_silence_ms = min_silence_ms
         self.min_speech_ms = min_speech_ms
+        self.barge_in_ms = barge_in_ms
+        self.barge_in_min_confident_speech_ms = barge_in_min_confident_speech_ms
         self.min_speech_continuation_ms = self._resolve_min_speech_continuation_ms(
             self.min_speech_ms,
             min_speech_continuation_ms,
@@ -281,10 +295,23 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             max(_SHORT_SEGMENT_MIN_FRAGMENT_MS, min_speech_continuation_ms),
         )
 
+    def _is_response_playing(self) -> bool:
+        event = getattr(self, "response_playing", None)
+        if event is not None and event.is_set():
+            return True
+        pending = getattr(self, "has_pending_playback", None)
+        return pending is not None and pending()
+
+    def _barge_in_speech_min_ms(self) -> int:
+        barge_in_ms = getattr(self, "barge_in_ms", 0)
+        return barge_in_ms if barge_in_ms > 0 else self.min_speech_ms
+
     def _active_speech_min_ms(self, start_ms: int) -> float:
-        """Duration hysteresis for speech that continues a reopenable turn."""
+        """Active speech needed to start: less to continue a reopenable turn, barge_in_ms while playing."""
         if self.speculative_turns.has_speech_candidate() or self.speculative_turns.can_reopen(start_ms):
             return self.min_speech_continuation_ms
+        if self._is_response_playing():
+            return self._barge_in_speech_min_ms()
         return self.min_speech_ms
 
     def _should_score_new_turn(self, start_ms: int, *, stitched: bool = False) -> bool:
@@ -310,14 +337,20 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         """Score a new-turn candidate; it opens at 1.0 or more. Returns (score, idle seconds).
 
         Confident speech counts against min_confident_speech_ms and the rest of the active
-        speech against min_speech_ms, so a few very confident chunks open a turn alone, enough
-        ordinary ones do too, and mixtures add up. After idle_after_s of nothing, the idle pair
-        replaces both requirements where it is set.
+        speech against min_speech_ms (or barge_in_ms while a response is playing or buffered
+        for playback), so a few very confident chunks open a turn alone, enough ordinary ones
+        do too, and mixtures add up. After idle_after_s of nothing, the idle pair replaces
+        both requirements where it is set.
         """
         idle_s = self._idle_s(start_ms)
         min_speech_ms: float = self.min_speech_ms
         min_confident_ms: float = self.min_confident_speech_ms
-        if self.idle_after_s > 0 and idle_s > self.idle_after_s:
+        barge_in_ms = getattr(self, "barge_in_ms", 0)
+        barge_in_confident_ms = getattr(self, "barge_in_min_confident_speech_ms", 0)
+        if self._is_response_playing() and (barge_in_ms > 0 or barge_in_confident_ms > 0):
+            min_speech_ms = barge_in_ms or min_speech_ms
+            min_confident_ms = barge_in_confident_ms or min_confident_ms
+        elif self.idle_after_s > 0 and idle_s > self.idle_after_s:
             min_speech_ms = self.idle_min_speech_ms or min_speech_ms
             min_confident_ms = self.idle_min_confident_speech_ms or min_confident_ms
         # A zero effective minimum disables duration filtering for VAD-detected speech.
@@ -626,8 +659,10 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             return
 
         # Normal listening mode
-        self._log_chunks += 1
         audio_int16 = np.frombuffer(audio_chunk, dtype=np.int16)
+        if audio_int16.size == 0:
+            return
+        self._log_chunks += 1
         self._total_samples += len(audio_int16)
         audio_float32 = int2float(audio_int16)
         was_triggered = self.iterator.triggered
@@ -811,6 +846,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                             audio_end_ms=self._audio_ms,
                             turn_id=turn_id,
                             turn_revision=turn_revision,
+                            discarded=True,
                         )
                     )
                 if self._speech_started_emitted:
@@ -883,6 +919,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                             audio_end_ms=self._audio_ms,
                             turn_id=turn_id,
                             turn_revision=turn_revision,
+                            discarded=True,
                         )
                     )
                 if self._speech_started_emitted:
@@ -921,6 +958,9 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     turn_id,
                     turn_revision,
                 )
+                # Smart Turn's grace and processing delay run from finalization, so
+                # its inference and any audio enhancement happen inside both windows.
+                finalized_at = time.monotonic()
                 analysis_audio = self._combined_raw_turn_audio(array)
                 reopen_grace_ms, processing_delay_ms = self._smart_turn_timing_ms(analysis_audio)
                 store = getattr(self, "turn_latency_store", None)
@@ -964,6 +1004,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     end_ms,
                     output_hold_ms=reopen_grace_ms,
                     processing_delay_ms=processing_delay_ms,
+                    finalized_at=finalized_at,
                 )
                 # Queue the provider boundary before yielding downstream. The
                 # next microphone chunk can then never overtake this commit.
@@ -975,7 +1016,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     mode="final",
                     turn_id=turn_id,
                     turn_revision=turn_revision,
-                    processing_delay_s=processing_delay_ms / 1000.0,
+                    # Consumers count this from message creation: pass what remains.
+                    processing_delay_s=max(0.0, finalized_at + processing_delay_ms / 1000.0 - time.monotonic()),
                     speech_end_at_s=speech_end_at_s,
                 )
                 self.last_process_time = 0.0

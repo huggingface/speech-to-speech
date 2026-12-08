@@ -23,30 +23,28 @@ fix does not remove the need for this lock.
 
 import logging
 import types
-from threading import Lock, RLock, current_thread, get_ident
-from time import perf_counter, sleep
-from typing import Literal
+from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import TIMEOUT_MAX, Condition, current_thread, get_ident
+from time import perf_counter
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mlx.core import Stream, ThreadLocalStream
 
 from speech_to_speech.pipeline.turn_latency import active_turn_latency_tracker
 
 logger = logging.getLogger(__name__)
 
-# Global reentrant lock for MLX model access
-# Using RLock (reentrant lock) so the same thread can acquire it multiple times
-_mlx_lock = RLock()
-_mlx_lock_state = Lock()
+_condition = Condition()
 _lock_owner_ident: int | None = None
 _lock_owner_thread: str | None = None
 _lock_owner_handler: str | None = None
 _lock_acquired_at: float | None = None
 _lock_depth = 0
-# Threads waiting for the lock, and those among them waiting for short work
-# that must not wait out a long hold, such as a final transcription during a
-# reply (see hand_over_mlx_lock).
-_waiters = 0
-_priority_waiters = 0
-# How long hand_over_mlx_lock waits for a priority waiter to take the lock.
-_HAND_OVER_WAIT_S = 0.05
+# FIFO among final transcriptions and holders resuming after a handover.
+_priority_waiters: deque[int] = deque()
 
 
 def _owner_snapshot(now: float | None = None) -> str:
@@ -56,48 +54,6 @@ def _owner_snapshot(now: float | None = None) -> str:
     if _lock_acquired_at is not None:
         elapsed = f" for {(now or perf_counter()) - _lock_acquired_at:.3f}s"
     return f"{_lock_owner_handler} on {_lock_owner_thread}{elapsed}"
-
-
-def _record_lock_acquired(handler_name: str) -> int:
-    global _lock_acquired_at, _lock_depth, _lock_owner_handler, _lock_owner_ident, _lock_owner_thread
-    ident = get_ident()
-    thread_name = current_thread().name
-    now = perf_counter()
-    with _mlx_lock_state:
-        if _lock_owner_ident == ident:
-            _lock_depth += 1
-        else:
-            _lock_owner_ident = ident
-            _lock_owner_thread = thread_name
-            _lock_owner_handler = handler_name
-            _lock_acquired_at = now
-            _lock_depth = 1
-        return _lock_depth
-
-
-def _record_lock_released(handler_name: str) -> tuple[int, float | None]:
-    global _lock_acquired_at, _lock_depth, _lock_owner_handler, _lock_owner_ident, _lock_owner_thread
-    ident = get_ident()
-    now = perf_counter()
-    with _mlx_lock_state:
-        if _lock_owner_ident != ident:
-            logger.warning(
-                "%s: MLX lock release requested by non-owner thread; owner=%s",
-                handler_name,
-                _owner_snapshot(now),
-            )
-            return _lock_depth, None
-
-        hold_s = None if _lock_acquired_at is None else now - _lock_acquired_at
-        _lock_depth -= 1
-        depth = _lock_depth
-        if _lock_depth <= 0:
-            _lock_owner_ident = None
-            _lock_owner_thread = None
-            _lock_owner_handler = None
-            _lock_acquired_at = None
-            _lock_depth = 0
-        return depth, hold_s
 
 
 def acquire_mlx_lock(
@@ -120,28 +76,48 @@ def acquire_mlx_lock(
     Returns:
         True if lock was acquired, False if timeout occurred
     """
-    global _priority_waiters, _waiters
-    with _mlx_lock_state:
-        owner_before = _owner_snapshot()
-        _waiters += 1
-        if priority:
-            _priority_waiters += 1
-    logger.debug("%s: Attempting to acquire MLX lock (owner=%s)", handler_name, owner_before)
+    global _lock_acquired_at, _lock_depth, _lock_owner_handler, _lock_owner_ident, _lock_owner_thread
+    if timeout == -1:
+        timeout = None
+    if timeout is not None:
+        if not timeout >= 0:
+            raise ValueError("timeout must be non-negative or -1")
+        if timeout > TIMEOUT_MAX:
+            raise OverflowError("timeout exceeds threading.TIMEOUT_MAX")
+    ident = get_ident()
+
+    def can_acquire() -> bool:
+        if _lock_owner_ident is not None:
+            return _lock_owner_ident == ident
+        return not _priority_waiters or _priority_waiters[0] == ident
+
     start = perf_counter()
-    try:
-        acquired = _mlx_lock.acquire(timeout=timeout) if timeout else _mlx_lock.acquire(blocking=True)
-    finally:
-        with _mlx_lock_state:
-            _waiters -= 1
+    with _condition:
+        owner_before = _owner_snapshot()
+        if priority:
+            _priority_waiters.append(ident)
+        try:
+            acquired = _condition.wait_for(can_acquire, timeout=timeout)
+            if acquired:
+                if _lock_depth == 0:
+                    _lock_owner_ident = ident
+                    _lock_owner_thread = current_thread().name
+                    _lock_owner_handler = handler_name
+                    _lock_acquired_at = perf_counter()
+                _lock_depth += 1
+                depth = _lock_depth
+        finally:
             if priority:
-                _priority_waiters -= 1
+                _priority_waiters.remove(ident)
+                if _lock_owner_ident is None:
+                    # A timed-out waiter may have been first in line.
+                    _condition.notify_all()
     wait_s = perf_counter() - start
     tracker = active_turn_latency_tracker()
     if tracker is not None:
         tracker.record_mlx_lock_wait(wait_s, handler_name)
 
     if acquired:
-        depth = _record_lock_acquired(handler_name)
         if wait_s >= 0.25:
             logger.info(
                 "%s: MLX lock acquired after %.2fs (previous_owner=%s, depth=%d)",
@@ -159,7 +135,7 @@ def acquire_mlx_lock(
                 depth,
             )
     else:
-        with _mlx_lock_state:
+        with _condition:
             owner_after = _owner_snapshot()
         logger.log(
             miss_log_level,
@@ -180,31 +156,37 @@ def release_mlx_lock(handler_name: str = "Unknown") -> None:
     Args:
         handler_name: Name of the handler releasing the lock (for logging)
     """
-    try:
-        depth, hold_s = _record_lock_released(handler_name)
-        _mlx_lock.release()
-        if hold_s is not None and depth == 0:
-            tracker = active_turn_latency_tracker()
-            if tracker is not None:
-                tracker.record_mlx_lock_hold(hold_s, handler_name)
-        if hold_s is not None and depth == 0 and hold_s >= 0.25:
-            logger.info("%s: MLX lock released after holding %.2fs", handler_name, hold_s)
-        else:
-            logger.debug(
-                "%s: MLX lock released%s",
-                handler_name,
-                "" if hold_s is None else f" after holding {hold_s:.3f}s (depth={depth})",
-            )
-    except RuntimeError as e:
-        logger.error(f"{handler_name}: Failed to release MLX lock: {e}")
+    global _lock_acquired_at, _lock_depth, _lock_owner_handler, _lock_owner_ident, _lock_owner_thread
+    with _condition:
+        if _lock_owner_ident != get_ident():
+            logger.error("%s: MLX lock release requested by non-owner (owner=%s)", handler_name, _owner_snapshot())
+            return
+        _lock_depth -= 1
+        if _lock_depth:
+            return
+        assert _lock_acquired_at is not None
+        hold_s = perf_counter() - _lock_acquired_at
+        _lock_owner_ident = _lock_owner_thread = _lock_owner_handler = _lock_acquired_at = None
+        _condition.notify_all()
+    tracker = active_turn_latency_tracker()
+    if tracker is not None:
+        tracker.record_mlx_lock_hold(hold_s, handler_name)
+    logger.log(
+        logging.INFO if hold_s >= 0.25 else logging.DEBUG,
+        "%s: MLX lock released after holding %.2fs",
+        handler_name,
+        hold_s,
+    )
 
 
-def _synchronize_mlx() -> None:
+def _synchronize_mlx(stream: "Stream | ThreadLocalStream | None" = None) -> None:
     try:
         import mlx.core as mx
     except ImportError:
         return
     mx.synchronize()
+    if stream is not None:
+        mx.synchronize(stream)
 
 
 def hand_over_mlx_lock(handler_name: str = "Unknown") -> bool:
@@ -217,29 +199,47 @@ def hand_over_mlx_lock(handler_name: str = "Unknown") -> bool:
     releases the lock, and takes it back after the waiter is done. Returns
     whether the lock was handed over.
 
-    Ordinary waiters, which may hold the lock for long, are not let in. A
-    release wakes every thread already queued before the owner gets the lock
-    back, so the lock is handed over only when all of them are priority
-    waiters; with an ordinary one queued, the owner keeps it to the end.
+    The resuming owner queues behind the waiting finals and ahead of ordinary
+    work, so a queued LLM cannot interrupt synthesis midway through a reply.
     """
-    with _mlx_lock_state:
-        if (
-            not _priority_waiters
-            or _waiters != _priority_waiters
-            or _lock_owner_ident != get_ident()
-            or _lock_depth != 1
-        ):
+    with _condition:
+        if not _priority_waiters or _lock_owner_ident != get_ident() or _lock_depth != 1:
             return False
     _synchronize_mlx()
-    release_mlx_lock(handler_name=handler_name)
-    deadline = perf_counter() + _HAND_OVER_WAIT_S
-    while perf_counter() < deadline:
-        with _mlx_lock_state:
-            if _lock_owner_ident is not None or not _priority_waiters:
-                break
-        sleep(0.0005)
-    acquire_mlx_lock(handler_name=handler_name)
+    with _condition:
+        if not _priority_waiters:  # All finals timed out during synchronization.
+            return False
+        release_mlx_lock(handler_name)
+        acquire_mlx_lock(handler_name=handler_name, priority=True)
     return True
+
+
+@contextmanager
+def suspend_mlx_lock(stream: "Stream | ThreadLocalStream | None" = None) -> Iterator[None]:
+    """Release the MLX lock while its owner blocks on non-MLX work, then re-acquire.
+
+    Callers that suspend mid-generator (such as MLX TTS handlers yielding before
+    a reopen-grace commit gate) must materialize any MLX arrays they need before
+    yielding so no unevaluated Metal graph races another MLX handler.
+    """
+    with _condition:
+        if _lock_owner_ident == get_ident() and _lock_depth > 0:
+            depth = _lock_depth
+            handler_name = _lock_owner_handler or "Unknown"
+        else:
+            depth = 0
+            handler_name = "Unknown"
+    if depth == 0:
+        yield
+        return
+    _synchronize_mlx(stream)
+    for _ in range(depth):
+        release_mlx_lock(handler_name=handler_name)
+    try:
+        yield
+    finally:
+        for _ in range(depth):
+            acquire_mlx_lock(handler_name=handler_name)
 
 
 class MLXLockContext:

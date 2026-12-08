@@ -4,26 +4,21 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from math import gcd
 from pathlib import Path
 from threading import Event
 from typing import Any, Iterator
 
-import numpy as np
-import scipy.signal
-
 from speech_to_speech.pipeline.cancel_scope import CancelScope
-from speech_to_speech.pipeline.console import console
-from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse
+from speech_to_speech.pipeline.handler_types import TTSOut
+from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.speech_languages import SpeechLanguageCapabilities
 from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.pcm_blocks import padded_waveform_blocks
 from speech_to_speech.utils.utils import resolve_device
 
 logger = logging.getLogger(__name__)
 
-PIPELINE_SAMPLE_RATE = 16000
 IRODORI_DEVICES = ("cuda", "xpu", "mps", "cpu")
 
 # With neither a caption nor a reference clip the model draws a new voice for every sentence.
@@ -101,22 +96,12 @@ class IrodoriTTSHandler(BaseTTSHandler):
         self.runtime.synthesize(self._request(text="こんにちは。"))
         logger.info("%s warmed up", self.__class__.__name__)
 
-    def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
-        if isinstance(tts_input, EndOfResponse):
-            if self._gate_end_of_response(tts_input):
-                yield AUDIO_RESPONSE_DONE
-            return
-
-        if not self._admit_input(tts_input):
-            return
-
+    def _synthesize_input(self, tts_input: TTSInput) -> Iterator[TTSOut]:
         text = tts_input.text
         if not text.strip():
             return
 
         cancel_generation = self.cancel_scope.generation if self.cancel_scope else None
-
-        console.print(f"[green]ASSISTANT: {text}")
         # Synthesis start: after the speculative gate, before provider work.
         timer = self._latency_timer(tts_input, cancel_generation)
         result = self.runtime.synthesize(self._request(text=text))
@@ -135,30 +120,8 @@ class IrodoriTTSHandler(BaseTTSHandler):
         timer.first_provider_audio()
 
         source_sample_rate = int(result.sample_rate)
-        if source_sample_rate != PIPELINE_SAMPLE_RATE:
-            divisor = gcd(source_sample_rate, PIPELINE_SAMPLE_RATE)
-            audio = scipy.signal.resample_poly(
-                audio,
-                PIPELINE_SAMPLE_RATE // divisor,
-                source_sample_rate // divisor,
-            )
-
-        audio_int16 = np.clip(audio * 32768, -32768, 32767).astype(np.int16)
-
-        def emit(block: np.ndarray) -> Iterator[TTSOut]:
-            timer.first_yield()
+        for block in padded_waveform_blocks(audio, source_sample_rate, self.blocksize):
+            if self._is_stale(cancel_generation):
+                logger.info("Irodori TTS output cancelled (interruption)")
+                return
             yield block
-
-        full_block_samples = (len(audio_int16) // self.blocksize) * self.blocksize
-        for offset in range(0, full_block_samples, self.blocksize):
-            if self._is_stale(cancel_generation):
-                logger.info("Irodori TTS output cancelled (interruption)")
-                return
-            yield from emit(audio_int16[offset : offset + self.blocksize])
-
-        if full_block_samples < len(audio_int16):
-            if self._is_stale(cancel_generation):
-                logger.info("Irodori TTS output cancelled (interruption)")
-                return
-            tail = audio_int16[full_block_samples:]
-            yield from emit(np.pad(tail, (0, self.blocksize - len(tail))))

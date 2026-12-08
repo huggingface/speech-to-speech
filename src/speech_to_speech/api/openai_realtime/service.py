@@ -52,6 +52,7 @@ from openai.types.realtime.realtime_response_create_params import RealtimeRespon
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from speech_to_speech.api.openai_realtime.false_interruption import RetainedAudio, SuspendedReply
 from speech_to_speech.api.openai_realtime.handlers import (
     AudioHandler,
     ConversationHandler,
@@ -283,6 +284,9 @@ class ConnState(BaseModel):
     # chat may hold different text (speaker annotations) or nothing (empty
     # transcripts), so conversation.item.retrieve answers from here.
     published_input_transcripts: dict[str, str] = Field(default_factory=dict)
+    # Speech items of turns dismissed as false interruptions. Like an empty
+    # transcript they never enter the chat, but the client was sent them.
+    dismissed_input_item_ids: set[str] = Field(default_factory=set)
     # Delivered assistant messages that were audio. The chat holds their text,
     # so retrieval restores the output_audio shape the client saw.
     audio_output_item_ids: dict[str, None] = Field(default_factory=dict)
@@ -305,6 +309,19 @@ class ConnState(BaseModel):
     assistant_audio_segments: dict[str, list[list[Any]]] = Field(default_factory=dict)
     # Played position (pipeline samples) each truncated assistant item was cut to.
     assistant_audio_cuts: dict[str, int] = Field(default_factory=dict)
+    # False-interruption recovery (see false_interruption.py): audio delivered
+    # for the newest audio item, and the reply an unsettled interruption cut.
+    retained_audio: RetainedAudio | None = None
+    suspended: SuspendedReply | None = None
+    # Generation of a suspended reply. From its suspension on, its history is
+    # written from what is delivered, as an interrupted reply's is.
+    detached_response_key: str | None = None
+    # While a response carries a suspended reply on: the item its first
+    # message continues. That is none when nothing of the cut item was heard
+    # and it began the reply.
+    continued_item_id: str | None = None
+    # Language detected in the speech the newest implicit response answers.
+    last_input_language_code: str | None = None
     # Keyed by output index so response.done can preserve interleaving with
     # assistant message items.
     pending_function_calls: dict[int, RealtimeConversationItemFunctionCall] = Field(default_factory=dict)
@@ -374,9 +391,21 @@ class ConnState(BaseModel):
         self.pending_response_keys.discard(response_key)
         self.pending_token_usage.pop(response_key, None)
         self.closed_response_keys[response_key] = None
+        if response_key == self.detached_response_key:
+            self.detached_response_key = None
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
         self.response_pending = bool(self.pending_response_keys)
+
+    @property
+    def carries_on_reply(self) -> bool:
+        """Whether the open response carries a suspended reply on."""
+        return self.current_response_key is not None and self.current_response_key == self.detached_response_key
+
+    def published_outside_chat(self, item_id: str) -> bool:
+        """Whether the client was sent this speech item although it never entered the chat."""
+        transcript = self.published_input_transcripts.get(item_id)
+        return transcript == "" or (transcript is not None and item_id in self.dismissed_input_item_ids)
 
 
 class RealtimeService:
@@ -395,6 +424,8 @@ class RealtimeService:
         speculative_turns: SpeculativeTurnTracker | None = None,
         turn_latency_store: TurnLatencyStore | None = None,
         default_instructions: str | None = None,
+        min_interruption_words: int = 0,
+        false_interruption_timeout_ms: int = 2000,
     ) -> None:
         self.text_prompt_queue = text_prompt_queue
         self.should_listen = should_listen
@@ -404,12 +435,18 @@ class RealtimeService:
         if speculative_turns is not None:
             speculative_turns.wait_observer = self.turn_latency_store.record_smart_wait
         self._default_instructions = default_instructions
+        self.min_interruption_words = max(0, min_interruption_words)
+        self.false_interruption_timeout_ms = max(1, false_interruption_timeout_ms)
+        # False when the pipeline has no STT: nothing would settle an interruption.
+        self.transcribes_speech: bool = True
         # None means the active backend does not declare a complete language set.
         self.stt_supported_languages: set[str] | None = None
         self.tts_supported_languages: set[str] | None = None
         self.stt_language_capabilities = SpeechLanguageCapabilities()
         self.tts_language_capabilities = SpeechLanguageCapabilities()
         self.stt_auto_reset_supported: bool = True
+        # True replaces a session language the STT model does not cover with "auto" instead of refusing it.
+        self.stt_unsupported_language_auto: bool = False
         self._conns: dict[str, ConnState] = {}
         self.total_usage = GlobalUsageMetrics()
 
@@ -473,6 +510,17 @@ class RealtimeService:
         }
 
     # ── Connection lifecycle ─────────────────────
+
+    def session_min_interruption_words(self, conn_id: str) -> int:
+        cfg = self._state(conn_id).runtime_config
+        # Recovery needs a transcript to decide on and speech that interrupts.
+        if not self.transcribes_speech or not cfg.interrupt_response_enabled:
+            return 0
+        return self.min_interruption_words if cfg.min_interruption_words is None else cfg.min_interruption_words
+
+    def session_false_interruption_timeout_s(self, conn_id: str) -> float:
+        override = self._state(conn_id).runtime_config.false_interruption_timeout_ms
+        return (self.false_interruption_timeout_ms if override is None else override) / 1000.0
 
     def register(self) -> str:
         """Register a new connection and return its session_id."""
@@ -611,8 +659,9 @@ class RealtimeService:
         conn_id: str,
         response_key: str | None = None,
         samples: int = 0,
+        pcm: bytes = b"",
     ) -> tuple[str, str, int, list[ServerEvent]]:
-        return self.audio.begin_audio_output(conn_id, response_key, samples)
+        return self.audio.begin_audio_output(conn_id, response_key, samples, pcm)
 
     def encode_audio_chunk(
         self,
@@ -910,8 +959,22 @@ class RealtimeService:
             accounting.speech_stopped_at_s = event.speech_stopped_at_s
 
         cfg = st.runtime_config
-        transcript = event.transcript
-        if event.speaker_attribution is not None:
+        # A turn that only interrupted a reply and had too few words is
+        # published to the client, but neither enters the chat nor is answered.
+        # ``note_interrupting_event`` decided that before this event was dispatched.
+        dismissed = (
+            st.suspended is not None
+            and st.suspended.dismissed
+            and event.turn_id is not None
+            and st.suspended.turn_id == event.turn_id
+        )
+        transcript = "" if dismissed else event.transcript
+        # A reopened turn keeps its item, so a later revision can undo this.
+        if dismissed:
+            st.dismissed_input_item_ids.add(completed_events[0].item_id)
+        else:
+            st.dismissed_input_item_ids.discard(completed_events[0].item_id)
+        if transcript and event.speaker_attribution is not None:
             transcript = event.speaker_attribution.for_llm(transcript)
         user_item_id = accounting.user_item_id if accounting is not None else None
         user_message = make_user_message(transcript)
@@ -952,6 +1015,7 @@ class RealtimeService:
                 turn_revision=event.turn_revision,
             )
             st.mark_response_pending(request.response_key)
+            st.last_input_language_code = event.language_code
             queue.put(request)
         else:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)

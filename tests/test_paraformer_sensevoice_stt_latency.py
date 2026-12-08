@@ -28,93 +28,29 @@ def _quiet_consoles(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(paraformer_handler.torch.mps, "empty_cache", lambda: None)
 
 
-def test_paraformer_final_records_stt_duration(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [100.0]
-    monkeypatch.setattr(paraformer_handler, "perf_counter", lambda: clock[0])
-
-    handler = _paraformer_handler()
+@pytest.mark.parametrize(
+    "module,make_handler",
+    [
+        (paraformer_handler, _paraformer_handler),
+        (sense_voice_handler, _sensevoice_handler),
+    ],
+)
+@pytest.mark.parametrize("mode,event_type", [("final", Transcription), ("progressive", PartialTranscription)])
+def test_provider_latency_measures_final_generation(monkeypatch, module, make_handler, mode, event_type):
+    now = 100.0
+    monkeypatch.setattr(module, "perf_counter", lambda: now)
+    handler = make_handler()
     store = handler.turn_latency_store = TurnLatencyStore()
     tracker = store.get_or_create_for_turn("turn_1", 2)
-
-    original_generate = handler.model.generate
-
-    def timed_generate(audio):
-        clock[0] = 100.15
-        return original_generate(audio)
-
-    handler.model.generate = timed_generate  # type: ignore[method-assign]
-
-    events = list(handler.process(_vad_audio("final")))
-
-    assert len(events) == 1
-    assert isinstance(events[0], Transcription)
-    assert tracker.stt_s == pytest.approx(0.15)
-
-
-def test_paraformer_progressive_does_not_record_stt(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [50.0]
-    monkeypatch.setattr(paraformer_handler, "perf_counter", lambda: clock[0])
-
-    handler = _paraformer_handler()
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_for_turn("turn_1", 2)
-
-    original_generate = handler.model.generate
+    target, method = (handler.model, "generate") if module is paraformer_handler else (handler, "_generate")
+    generate = getattr(target, method)
 
     def timed_generate(audio):
-        clock[0] = 50.22
-        return original_generate(audio)
+        nonlocal now
+        now += 0.15
+        return generate(audio)
 
-    handler.model.generate = timed_generate  # type: ignore[method-assign]
-
-    events = list(handler.process(_vad_audio("progressive")))
-
-    assert len(events) == 1
-    assert isinstance(events[0], PartialTranscription)
-    assert tracker.stt_s is None
-
-
-def test_sensevoice_final_records_stt_duration(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [10.0]
-    monkeypatch.setattr(sense_voice_handler, "perf_counter", lambda: clock[0])
-
-    handler = _sensevoice_handler()
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_for_turn("turn_1", 2)
-
-    original_generate = handler._generate
-
-    def timed_generate(audio):
-        clock[0] = 10.11
-        return original_generate(audio)
-
-    handler._generate = timed_generate  # type: ignore[method-assign]
-
-    events = list(handler.process(_vad_audio("final")))
-
-    assert len(events) == 1
-    assert isinstance(events[0], Transcription)
-    assert tracker.stt_s == pytest.approx(0.11)
-
-
-def test_sensevoice_progressive_does_not_record_stt(monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = [20.0]
-    monkeypatch.setattr(sense_voice_handler, "perf_counter", lambda: clock[0])
-
-    handler = _sensevoice_handler()
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_for_turn("turn_1", 2)
-
-    original_generate = handler._generate
-
-    def timed_generate(audio):
-        clock[0] = 20.09
-        return original_generate(audio)
-
-    handler._generate = timed_generate  # type: ignore[method-assign]
-
-    events = list(handler.process(_vad_audio("progressive")))
-
-    assert len(events) == 1
-    assert isinstance(events[0], PartialTranscription)
-    assert tracker.stt_s is None
+    monkeypatch.setattr(target, method, timed_generate)
+    (event,) = handler.process(_vad_audio(mode))
+    assert isinstance(event, event_type)
+    assert tracker.stt_s == (pytest.approx(0.15) if mode == "final" else None)

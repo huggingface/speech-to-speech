@@ -77,6 +77,13 @@ class WhisperSTTHandler(BaseSTTHandler):
             torch_dtype=self.torch_dtype,
         ).to(self.device)
 
+        # English-only Transformers checkpoints reject even task="transcribe" and language="en".
+        if self._english_only:
+            if self.gen_kwargs.get("task") == "transcribe":
+                self.gen_kwargs.pop("task")
+            if str(self.gen_kwargs.get("language")).strip().lower() in {"en", "english"}:
+                self.gen_kwargs.pop("language")
+
         # compile
         if self.compile_mode:
             self.model.generation_config.cache_implementation = "static"
@@ -220,6 +227,10 @@ class WhisperSTTHandler(BaseSTTHandler):
 
         return self._code_from_language_tokens(token_ids[:_LANGUAGE_TOKEN_SCAN_DEPTH])
 
+    @property
+    def _english_only(self) -> bool:
+        return getattr(getattr(self.model, "generation_config", None), "is_multilingual", None) is False
+
     def _forced_language(self) -> Optional[str]:
         """The language explicitly requested for generation, if any."""
         forced = self.gen_kwargs.get("language")
@@ -236,10 +247,10 @@ class WhisperSTTHandler(BaseSTTHandler):
         gen_kwargs: dict[str, Any] = dict(self.gen_kwargs)
         if selected is not None:
             gen_kwargs.pop("language", None)
-            if forced_language is not None:
+            if forced_language is not None and not self._english_only:
                 gen_kwargs["language"] = forced_language
-        language_code = forced_language
-        if forced_language is None:
+        language_code = "en" if self._english_only else forced_language
+        if language_code is None:
             # Auto-detect mode: ask Whisper which language this is, then force it so the
             # transcription and the reported code cannot disagree.
             encoder_outputs, detected = self._detect_language(input_features)
@@ -263,7 +274,7 @@ class WhisperSTTHandler(BaseSTTHandler):
         # languages, so an unsupported one never becomes the sticky fallback.
         if language_code in SUPPORTED_LANGUAGES and (selected is None or selected == "auto"):
             self.last_language = language_code
-        else:
+        elif language_code not in SUPPORTED_LANGUAGES:
             logger.warning("Whisper detected unsupported language: %s", language_code)
 
         pred_text = self.processor.batch_decode(pred_ids, skip_special_tokens=True, decode_with_timestamps=False)[0]
@@ -276,18 +287,8 @@ class WhisperSTTHandler(BaseSTTHandler):
             language_code += "-auto"
 
         if vad_audio.mode == "progressive":
-            yield PartialTranscription(
-                text=pred_text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, pred_text)
             return
 
         self._record_final_stt(vad_audio, perf_counter() - started_at_s)
-        yield Transcription(
-            text=pred_text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, pred_text, language_code)

@@ -253,6 +253,8 @@ def test_streaming_vad_gates_idle_audio_and_keeps_partials_and_interruptions(
     vad = _vad_handler_for_iterator(
         VADIterator(_FakeVADModel(probabilities), min_silence_duration_ms=64, speech_pad_ms=speech_pad_ms)
     )
+    # Exercise the real reopen gate without waiting for the production grace period.
+    vad.speculative_reopen_ms = 10
     chunks = [np.full(512, index + 1, dtype=np.int16).tobytes() for index in range(len(probabilities))]
     committed_audio: list[bytes] = []
     current_audio = bytearray()

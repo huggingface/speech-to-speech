@@ -9,16 +9,19 @@ Run with pytest, or standalone:  python tests/test_chat_completions_backend.py
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import queue
 import threading
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import httpx2
 import numpy as np
 import pytest
-from openai import APIConnectionError, InternalServerError, RateLimitError
+from openai import APIConnectionError, InternalServerError, NotFoundError, RateLimitError
 from openai.types.realtime.conversation_item import (
     RealtimeConversationItemFunctionCall,
     RealtimeConversationItemFunctionCallOutput,
@@ -32,7 +35,13 @@ from openai.types.responses import ResponseFunctionToolCall
 import speech_to_speech.LLM.base_openai_compatible_language_model as base_mod
 import speech_to_speech.LLM.chat_completions_language_model as ccm
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
-from speech_to_speech.LLM.chat import Chat, make_system_message, make_user_audio_message, make_user_message
+from speech_to_speech.LLM.chat import (
+    Chat,
+    make_assistant_message,
+    make_system_message,
+    make_user_audio_message,
+    make_user_message,
+)
 from speech_to_speech.LLM.chat_completions_language_model import (
     ChatCompletionsApiModelHandler,
     _to_chat_tool_choice,
@@ -104,7 +113,15 @@ class _FakeClient:
         return self
 
 
-def _make_handler(stream=True, *, base_url="http://fake/v1", reasoning_effort=None):
+def _make_handler(
+    stream=True,
+    *,
+    base_url="http://fake/v1",
+    reasoning_effort=None,
+    enable_lang_prompt=False,
+    audio_input=False,
+    audio_content_type="input_audio",
+):
     """Build a handler whose warmup hits the fake client (no network)."""
     orig_openai = base_mod.OpenAI
     orig_async_client = ChatCompletionsApiModelHandler._make_async_client
@@ -123,7 +140,10 @@ def _make_handler(stream=True, *, base_url="http://fake/v1", reasoning_effort=No
                 stream=stream,
                 disable_thinking=True,
                 reasoning_effort=reasoning_effort,
+                enable_lang_prompt=enable_lang_prompt,
                 compact_history=False,
+                audio_input=audio_input,
+                audio_content_type=audio_content_type,
             ),
         )
     finally:
@@ -136,7 +156,34 @@ def _make_handler(stream=True, *, base_url="http://fake/v1", reasoning_effort=No
 def test_warmup_uses_request_scoped_sdk_retries():
     handler = _make_handler()
 
+    assert handler.client.chat.completions.last_kwargs["max_completion_tokens"] == 64
     assert handler.client.last_options == {"max_retries": base_mod.WARMUP_MAX_RETRIES}
+
+
+@pytest.mark.parametrize(
+    "audio_input,audio_content_type", [(False, "input_audio"), (True, "input_audio"), (True, "audio_url")]
+)
+def test_warmup_uses_selected_input_format(audio_input, audio_content_type):
+    handler = _make_handler(audio_input=audio_input, audio_content_type=audio_content_type)
+
+    kwargs = handler.client.chat.completions.last_kwargs
+    user = kwargs["messages"][-1]
+    if not audio_input:
+        assert user["content"] == "Hello"
+        return
+
+    (part,) = user["content"]
+    assert part["type"] == audio_content_type
+    if audio_content_type == "input_audio":
+        assert part["input_audio"]["format"] == "wav"
+        data = part["input_audio"]["data"]
+    else:
+        prefix, data = part["audio_url"]["url"].split(",", 1)
+        assert prefix == "data:audio/wav;base64"
+
+    with wave.open(io.BytesIO(base64.b64decode(data))) as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth(), wav.getnframes()) == (16000, 1, 2, 1600)
+        assert wav.readframes(1600) == bytes(3200)
 
 
 def _chunk(content=None, tool_calls=None, usage=None):
@@ -159,6 +206,7 @@ def _drive(
     chat=None,
     response=None,
     instructions="Du bist ein Roboter.",
+    language_code="de",
 ):
     chat = chat or Chat(10)
     if user:
@@ -170,7 +218,7 @@ def _drive(
         session.tool_choice = tool_choice
     rc = RuntimeConfig(chat=chat, session=session)
     req = GenerateResponseRequest(
-        runtime_config=rc, response=response, language_code="de", turn_id="turn_1", turn_revision=0
+        runtime_config=rc, response=response, language_code=language_code, turn_id="turn_1", turn_revision=0
     )
     text, tools_out, usage, end = "", [], None, None
     for out in drive_llm(handler, req):
@@ -280,6 +328,91 @@ def test_build_extra_body_variants():
     assert f("http://x/v1", True, "") == {"chat_template_kwargs": {"enable_thinking": False}}  # empty effort ignored
     assert f("http://x/v1", False, None) is None
     assert f(None, True, None) is None
+
+
+def test_chat_completions_keeps_system_announcement_after_assistant():
+    chat = Chat(5)
+    chat.add_item(make_user_message("Weather?"))
+    chat.add_item(make_assistant_message("Sunny."))
+    chat.add_item(make_system_message("Run 21 finished."))
+
+    messages = ChatCompletionsApiModelHandler._chat_messages(chat)
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "system"]
+    assert messages[-1]["content"] == "Run 21 finished."
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_retry_when_provider_rejects_mid_history_system_role(stream):
+    handler = _make_handler(stream=stream)
+    chat = Chat(5)
+    chat.add_item(make_assistant_message("Sunny."))
+    announcement = chat.add_item(make_system_message("Run 21 finished."))
+    chat.add_item(
+        RealtimeConversationItemUserMessage(
+            type="message",
+            role="user",
+            content=[
+                UserContent(type="input_text", text="Which run?"),
+                UserContent(type="input_image", image_url="https://example.test/run.png"),
+            ],
+        )
+    )
+    requests = []
+
+    def create(**kwargs):
+        requests.append(kwargs)
+        if len(requests) == 1:
+            raise NotFoundError(
+                "Error code: 404",
+                response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")),
+                body="System message must be at the beginning.",
+            )
+        if stream:
+            return _FakeStream([_chunk(content="Run 21."), _finish("stop")])
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Run 21.", tool_calls=[]), finish_reason="stop")],
+            usage=None,
+        )
+
+    handler.client.chat.completions.create = create
+    text, _, _, _, end = _drive(handler, chat=chat, user=None, tool_choice="none")
+    assert end.error is None
+    assert text == "Run 21."
+    native, framed = requests
+    assert [m["role"] for m in native["messages"]] == ["system", "assistant", "system", "user"]
+    assert framed["messages"] == [
+        *native["messages"][:2],
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "[System message]\nRun 21 finished.\n[/System message]\nWhich run?"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/run.png"}},
+            ],
+        },
+    ]
+    assert {k: v for k, v in framed.items() if k != "messages"} == {k: v for k, v in native.items() if k != "messages"}
+    assert chat.get_item(announcement.id).role == "system"
+
+
+@pytest.mark.parametrize("error,attempts", [("model not found", 1), ("System message must be at the beginning.", 2)])
+def test_template_fallback_propagates_provider_errors(error, attempts):
+    handler = _make_handler(stream=False)
+    chat = Chat(5)
+    chat.add_item(make_user_message("Hello"))
+    chat.add_item(make_system_message("Run 21 finished."))
+    requests = []
+
+    def reject(**kwargs):
+        requests.append(kwargs)
+        raise NotFoundError(
+            error, response=httpx2.Response(404, request=httpx2.Request("POST", "https://example.test")), body=None
+        )
+
+    handler.client.chat.completions.create = reject
+    _, _, _, _, end = _drive(handler, chat=chat, user=None)
+    assert error in end.error
+    assert len(requests) == attempts
 
 
 def test_chat_messages_encodes_tool_arguments_as_string():
@@ -1268,9 +1401,6 @@ def test_out_of_band_does_not_commit_to_default_conversation():
     assert not any(getattr(i, "role", None) == "assistant" for i in chat.buffer)
 
 
-# ── Standalone runner (no pytest required) ────────────────────────────────────
-
-
 def test_chat_backend_keeps_injected_context_with_session_instructions():
     handler = _make_handler(stream=False)
     chat = Chat(10)
@@ -1286,15 +1416,20 @@ def test_chat_backend_keeps_injected_context_with_session_instructions():
         assert snapshot.content[0].text == "CURRENT CHAT SNAPSHOT"
 
 
+@pytest.mark.parametrize(
+    "enabled, code, expected", [(True, "sv-auto", "swedish"), (False, "sv-auto", None), (True, "xx-auto", None)]
+)
+def test_language_instruction_in_sent_system_prompt(enabled, code, expected):
+    handler = _make_handler(stream=False, enable_lang_prompt=enabled)
+    _drive(handler, language_code=code, user="Hej, hur mar du?", instructions="You are a robot.")
+    messages = handler.client.chat.completions.last_kwargs["messages"]
+    prefix = "Please reply to my message in "
+    instructions = [m["content"] for m in messages if m["role"] == "system" and isinstance(m["content"], str)]
+    if expected:
+        assert any(f"{prefix}{expected}." in content for content in instructions)
+    else:
+        assert all(prefix not in content for content in instructions)
+
+
 if __name__ == "__main__":
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
-    failed = 0
-    for t in tests:
-        try:
-            t()
-            print(f"PASS  {t.__name__}")
-        except Exception as e:  # noqa: BLE001
-            failed += 1
-            print(f"FAIL  {t.__name__}: {type(e).__name__}: {e}")
-    print(f"\n{len(tests) - failed}/{len(tests)} passed")
-    raise SystemExit(1 if failed else 0)
+    raise SystemExit(pytest.main([__file__]))
