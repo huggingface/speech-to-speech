@@ -1,6 +1,7 @@
 import base64
 import io
 import re
+import unicodedata
 from collections.abc import Callable
 from datetime import datetime, tzinfo
 from typing import Optional
@@ -157,16 +158,51 @@ def remove_markdown(text: str) -> str:
     return _restore_markdown_code(text, protected_code)
 
 
+# Variation selectors only choose a glyph (emoji/text style, ideograph variants) and
+# are not spoken; dropping them also removes the U+FE0F left by emoji.
+_VARIATION_SELECTORS = frozenset([*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)])
+_JOINERS = "\u200c\u200d"
+
+
 def remove_unspeechable(text: str) -> str:
     """Keep only speechable characters: letters, digits, punctuation, whitespace.
     support unicode characters (english, arabic, chinese, japanese, korean, etc.)
 
-    Safe to call per streaming delta. Markdown stripping is intentionally not
-    included here -- unlike character filtering, it needs complete text (see
-    remove_markdown), so callers apply it separately once a full sentence exists.
+    Combining marks (Indic vowel signs and viramas, Thai tone marks, Arabic
+    harakat, decomposed accents) and the zero-width joiners that Persian and
+    Indic scripts use inside words are kept next to the letters they modify.
+    Marks that belong to an emoji (variation selectors, keycap enclosures) are
+    dropped with it.
+
+    Use remove_unspeechable_delta for a stream split across chunks. Markdown stripping is
+    intentionally not included here -- unlike character filtering, it needs
+    complete text (see remove_markdown), so callers apply it separately once a
+    full sentence exists.
     """
+    return remove_unspeechable_delta(text, None)[0]
+
+
+def remove_unspeechable_delta(text: str, previous: str | None) -> tuple[str, str | None]:
+    """Carry the last kept source character, or an empty string if it was dropped."""
     text = text.translate(SMART_PUNCT_TRANSLATION)
-    return SPEECHABLE_PATTERN.sub("", text)
+    kept: list[str] = []
+    for index, char in enumerate(text):
+        keep = SPEECHABLE_PATTERN.match(char) is None
+        if not keep and previous != "":
+            if char in _JOINERS and previous is not None:
+                keep = unicodedata.category(previous)[0] in "LM"
+            elif char in _JOINERS:
+                following = text[index + 1 : index + 2]
+                # First in a delta: the previous character is not known. Streamed emoji
+                # sequences arrive one code point per delta, so a ZWJ that ends a delta
+                # is dropped; a ZWNJ is kept for Persian.
+                keep = unicodedata.category(following)[0] in "LM" if following else char == "\u200c"
+            else:
+                keep = unicodedata.category(char) in ("Mn", "Mc") and ord(char) not in _VARIATION_SELECTORS
+        if keep:
+            kept.append(char)
+        previous = char if keep else ""
+    return "".join(kept), previous
 
 
 def format_language_instruction(lang_name: str) -> str:
