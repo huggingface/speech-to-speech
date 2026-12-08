@@ -703,3 +703,30 @@ def test_openai_api_key_is_not_sent_to_other_endpoints(monkeypatch):
     assert local_handler.api_key is None
     assert official_handler.api_key == "official-secret"
     assert explicit_handler.api_key == "endpoint-secret"
+
+
+@pytest.mark.parametrize(
+    ("text", "audio_s", "runaway"),
+    [
+        ("Yes.", 0.3, False),
+        ("I think we should move the meeting to Thursday, if that works for everyone.", 3.0, False),
+        ("no, no, no, no, no, no", 2.0, False),
+        ("word " * 384, 3.0, True),
+        ("\u4e00\u4e8c\u4e09\u3002" * 20, 30.0, True),
+        ("a" * 201, 1.0, True),
+        ("This sentence is ordinary speech at an ordinary pace. " * 20, 60.0, False),
+    ],
+)
+def test_runaway_transcript_detection(text, audio_s, runaway):
+    assert stt_module.is_runaway_transcript(text, audio_s) is runaway
+
+
+def test_openai_stt_fails_the_turn_on_a_runaway_repetition(monkeypatch):
+    handler = _handler(monkeypatch)
+    _FakeOperation.results = [HttpTranscriptionResult(text="okay " * 384, language="en")]
+
+    outputs = _run_final(handler)
+
+    assert len(outputs) == 1
+    assert isinstance(outputs[0], TranscriptionFailure)
+    assert outputs[0].message == "transcription response is a runaway repetition"

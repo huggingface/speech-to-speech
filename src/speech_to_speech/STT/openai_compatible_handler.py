@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import re
 import wave
 from collections import deque
 from collections.abc import Callable
@@ -36,6 +37,18 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_SAMPLE_RATE = 16000
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+# A model caught in a repetition loop writes one word until its token limit. Fast speech is
+# about 25 characters per second, so only such output is this long for its audio.
+RUNAWAY_CHARS_PER_SECOND = 40
+RUNAWAY_MIN_CHARS = 200
+_RUNAWAY_REPEATS = re.compile(r"(\w.{0,39}?)\1{15,}", re.DOTALL)
+
+
+def is_runaway_transcript(text: str, audio_s: float) -> bool:
+    """True for output no speech of this length could produce, or one phrase repeated 16 times in a row."""
+    if len(text) > max(RUNAWAY_MIN_CHARS, RUNAWAY_CHARS_PER_SECOND * audio_s):
+        return True
+    return _RUNAWAY_REPEATS.search(text) is not None
 
 
 class TranscriptionRequestError(RuntimeError):
@@ -525,7 +538,11 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
             if not self._request_is_current(request):
                 operation.cancel("superseded")
                 raise TranscriptionRequestCancelled("superseded")
-        return operation.run(cancel_check=lambda: not self._request_is_current(request))
+        result = operation.run(cancel_check=lambda: not self._request_is_current(request))
+        if is_runaway_transcript(result.text, len(audio) / PIPELINE_SAMPLE_RATE):
+            # Fail the turn like any other bad response instead of sending the loop to the LLM.
+            raise TranscriptionRequestError("transcription response is a runaway repetition")
+        return result
 
     @staticmethod
     def _trace_context(source: VADAudio) -> HttpRequestContext:
