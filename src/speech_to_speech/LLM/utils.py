@@ -145,22 +145,23 @@ def remove_unspeechable(text: str) -> str:
     Marks that belong to an emoji (variation selectors, keycap enclosures) are
     dropped with it.
 
-    Safe to call per streaming delta: a mark at the start of ``text`` is assumed
-    to belong to the last character of the previous delta. Markdown stripping is
+    Use remove_unspeechable_delta for a stream split across chunks. Markdown stripping is
     intentionally not included here -- unlike character filtering, it needs
     complete text (see remove_markdown), so callers apply it separately once a
     full sentence exists.
     """
+    return remove_unspeechable_delta(text, None)[0]
+
+
+def remove_unspeechable_delta(text: str, previous: str | None) -> tuple[str, str | None]:
+    """Carry the last kept source character, or an empty string if it was dropped."""
     text = text.translate(SMART_PUNCT_TRANSLATION)
     kept: list[str] = []
-    previous_kept = True
     for index, char in enumerate(text):
         keep = SPEECHABLE_PATTERN.match(char) is None
-        if not keep and previous_kept:
-            if char in _JOINERS and index:
-                # Inside a delta an emoji ZWJ follows a dropped emoji, so the joiner is
-                # only kept after a kept letter or mark that it joins.
-                keep = unicodedata.category(text[index - 1])[0] in "LM"
+        if not keep and previous != "":
+            if char in _JOINERS and previous is not None:
+                keep = unicodedata.category(previous)[0] in "LM"
             elif char in _JOINERS:
                 following = text[index + 1 : index + 2]
                 # First in a delta: the previous character is not known. Streamed emoji
@@ -171,8 +172,8 @@ def remove_unspeechable(text: str) -> str:
                 keep = unicodedata.category(char) in ("Mn", "Mc") and ord(char) not in _VARIATION_SELECTORS
         if keep:
             kept.append(char)
-        previous_kept = keep
-    return "".join(kept)
+        previous = char if keep else ""
+    return "".join(kept), previous
 
 
 def format_language_instruction(lang_name: str) -> str:
