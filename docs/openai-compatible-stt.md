@@ -211,7 +211,7 @@ The boost scale is server-specific; for NeMo-Speech cache-aware RNNT models,
 values of 2–3 are typical. `--openai_stt_prompt` sends OpenAI's single
 `prompt` vocabulary hint instead or in addition. Malformed `speech_contexts`
 fail at setup. Both fields apply only to the `transcription` profile and are
-not sent when unset; servers that do not support a field may ignore it.
+not sent when unset; servers that do not support a field may ignore or reject it.
 
 ## Turn and session lifecycle
 

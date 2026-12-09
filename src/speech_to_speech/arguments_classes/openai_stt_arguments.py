@@ -82,5 +82,8 @@ class OpenAICompatibleSTTHandlerArguments:
     )
     openai_stt_prompt: Optional[str] = field(
         default=None,
-        metadata={"help": "OpenAI 'prompt' form field for the transcription profile (vocabulary hint)."},
+        metadata={
+            "help": "OpenAI 'prompt' form field for the transcription profile (vocabulary hint). "
+            "Servers that don't support it may ignore or reject it."
+        },
     )

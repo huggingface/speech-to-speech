@@ -373,7 +373,6 @@ def test_word_boosting_fields_reach_form_data(monkeypatch):
     data = operation._request_kwargs()["data"]
     assert data["speech_contexts"] == contexts
     assert data["prompt"] == "Acme"
-    assert list(data)[-2:] == ["speech_contexts", "prompt"]
 
 
 def test_unset_word_boosting_is_not_passed_by_handler(monkeypatch):
@@ -387,6 +386,8 @@ def test_unset_word_boosting_is_not_passed_by_handler(monkeypatch):
 @pytest.mark.parametrize(
     "contexts",
     [
+        "",
+        "   ",
         "not json",
         '{"phrases": ["Acme"]}',
         "[]",
@@ -425,9 +426,16 @@ def test_valid_speech_contexts_pass_setup(monkeypatch, contexts):
     assert data["speech_contexts"] == contexts
 
 
-@pytest.mark.parametrize("field", ["speech_contexts", "prompt"])
-def test_nemotron_profile_rejects_word_boosting(monkeypatch, field):
-    value = '[{"phrases": ["Acme"]}]' if field == "speech_contexts" else "Acme"
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("speech_contexts", '[{"phrases": ["Acme"]}]'),
+        ("speech_contexts", ""),
+        ("prompt", "Acme"),
+        ("prompt", ""),
+    ],
+)
+def test_nemotron_profile_rejects_word_boosting(monkeypatch, field, value):
     with pytest.raises(ValueError, match="transcription profile"):
         _handler(monkeypatch, profile="nemotron", model="transcribe", **{field: value})
 

@@ -338,9 +338,9 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
             raise ValueError("STT instruction and recognition context require the nemotron profile")
         if profile == "transcription" and drop_filler_only:
             raise ValueError("STT drop_filler_only requires the nemotron profile")
-        if profile == "nemotron" and (speech_contexts or prompt):
+        if profile == "nemotron" and (speech_contexts is not None or prompt is not None):
             raise ValueError("STT speech_contexts and prompt require the transcription profile")
-        if speech_contexts:
+        if speech_contexts is not None:
             _validate_speech_contexts(speech_contexts)
         if context_terms is not None and not isinstance(context_terms, (list, tuple)):
             raise ValueError("STT context_terms must be a list of nonempty strings")
