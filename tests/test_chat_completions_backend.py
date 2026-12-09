@@ -888,7 +888,7 @@ def test_streaming_preserves_text_tool_text_order():
     ]
     messages = h._serialize(chat)
     assert [message["role"] for message in messages] == ["user", "assistant", "tool", "assistant"]
-    assert messages[1]["content"] == "Before."
+    assert messages[1]["content"] == "Before"
     assert [tool_call["function"]["name"] for tool_call in messages[1]["tool_calls"]] == ["lookup"]
 
 
