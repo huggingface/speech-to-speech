@@ -340,6 +340,30 @@ def test_remove_unspeechable_keeps_arabic_devanagari_and_halfwidth_terminators(t
     assert remove_unspeechable(text) == text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Aylık prim ₺350.",
+        "Borcunuz 1.250,50 ₺ tutarındadır.",
+        "₩10,000",
+        "₪50",
+        "₦500",
+        "₱100",
+        "20.000₫",
+        "₴200",
+        "₸500",
+        "₿0.5",
+        "$5, €5, £5, ¥5, ₹5, ₽5, 5¢",
+    ],
+)
+def test_remove_unspeechable_keeps_currency_signs(text: str) -> None:
+    assert remove_unspeechable(text) == text
+
+
+def test_remove_unspeechable_still_drops_emoji_next_to_currency() -> None:
+    assert remove_unspeechable("💰 ₺50 💸") == " ₺50 "
+
+
 @pytest.mark.parametrize("text", ["  Hello there. How are you?", "He said (hello. Then left. Bye.", "Wow!😊 Next."])
 def test_sentence_tokenization_is_unchanged_for_latin_text(text: str) -> None:
     assert sent_tokenize_preserving_markdown_code(text, sent_tokenize) == sent_tokenize(text)

@@ -21,8 +21,9 @@ SMART_PUNCT_TRANSLATION = str.maketrans(
     }
 )
 
+# \u20a0-\u20c0 is the Unicode Currency Symbols block (₺ ₩ ₪ ₦ ₱ ₫ ₴ ...), besides $ £ ¥ ¢.
 SPEECHABLE_PATTERN = re.compile(
-    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、｡؟।॥\n\r\t]",
+    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$£¥¢\u20a0-\u20c0\[\]{}<>~`^|…—–，。！？；：、｡؟।॥\n\r\t]",
     flags=re.UNICODE,
 )
 
