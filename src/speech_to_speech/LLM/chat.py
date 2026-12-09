@@ -156,8 +156,10 @@ class Chat:
     """Manages conversation history with bounded size to avoid OOM issues.
 
     The buffer stores conversation messages, function calls/outputs, and opaque
-    Responses reasoning items. System messages are
-    stored separately in ``init_chat_message`` and never placed in the buffer.
+    Responses reasoning items. A system message that arrives before any
+    conversation item is the leading prompt in ``init_chat_message``. A system
+    message that arrives after conversation items stays in the buffer at that
+    position, so a later request does not fold it into the leading prompt.
 
     History bounding is decided per ``add_item`` call via the ``compactor``
     argument:
@@ -195,6 +197,10 @@ class Chat:
         self._provisional_generations: dict[str, tuple[set[str], set[str]]] = {}
         self._provisional_output_items: dict[str, list[tuple[str, str, str | None]]] = {}
         self._assistant_item_aliases: dict[str, set[str]] = {}
+        # Realtime id of each item that carries an earlier item's reply on, the
+        # rest of a reply whose interruption was dismissed -> the first item of
+        # that reply. A model is shown the items of one reply as one message.
+        self._continued_replies: dict[str, str] = {}
         # Realtime item id of each reply removed as unheard -> where it stood,
         # so a later playback report can put it back.
         self._unheard_assistant_items: dict[str, _UnheardReply] = {}
@@ -398,8 +404,16 @@ class Chat:
 
         if isinstance(item, RealtimeConversationItemSystemMessage):
             item.id = _ensure_id(item.id, "sys")
-            self.init_chat_message = item
-            logger.debug("Set system message via conversation item")
+            # Only a system item before any conversation content is the prompt.
+            # A later one, such as a task announcement after an assistant turn,
+            # stays where it arrived. Folding it into the prompt leaves the
+            # chat ending on that assistant turn, which llama.cpp continues.
+            if not self.buffer and insert_at in (None, 0):
+                self.init_chat_message = item
+                logger.debug("Set system message via conversation item")
+            else:
+                self._place_locked(item, insert_at)
+                logger.debug("Added system message to chat at its conversation position")
 
         elif isinstance(item, RealtimeConversationItemUserMessage):
             item.id = _ensure_id(item.id, "msg")
@@ -523,9 +537,18 @@ class Chat:
         that call no longer holds back a reply.
         """
         with self._lock:
-            # A message the user did not speak, such as a camera frame sent
-            # after the result, neither answers the batch nor ends the wait.
-            newest = next((item for item in reversed(self.buffer) if not _is_unspoken_user_message(item)), None)
+            # A message the user did not speak, such as a camera frame or a
+            # system item sent after the result, neither answers the batch nor
+            # ends the wait.
+            newest = next(
+                (
+                    item
+                    for item in reversed(self.buffer)
+                    if not _is_unspoken_user_message(item)
+                    and not isinstance(item, RealtimeConversationItemSystemMessage)
+                ),
+                None,
+            )
             if not isinstance(newest, RealtimeConversationItemFunctionCallOutput):
                 return False
             unanswered: set[str] = set()
@@ -630,6 +653,7 @@ class Chat:
         with self._lock:
             # An explicit delete is final: a later playback report must not restore it.
             self._unheard_assistant_items.pop(item_id, None)
+            self._continued_replies.pop(item_id, None)
             return self._delete_item_locked(item_id)
 
     def _delete_item_locked(self, item_id: str) -> SupportedItem | None:
@@ -731,16 +755,29 @@ class Chat:
         after_item_id: str | None = None,
         kept_calls_before: Collection[str] = (),
         kept_call_after: str | None = None,
+        status: Literal["completed", "incomplete"] = "incomplete",
+        continues: str | None = None,
     ) -> None:
         """Add the heard part of an interrupted reply, addressed by its Realtime *item_id*.
 
         The response's own calls that :meth:`keep_delivered_calls` kept bound
         its position: *kept_calls_before* preceded this speech in the response
         and *kept_call_after* is the next one that followed it.
+        *continues* names the item this one carries on, as the rest of a reply
+        whose interruption was dismissed: a model is shown the items of one
+        reply joined, while each stays its own item for the client.
         """
         with self._lock:
             self._unheard_assistant_items.pop(item_id, None)
             message = self._heard_message_locked(item_id, text)
+            message.status = status
+            if continues is not None:
+                self._continued_replies = {
+                    known: first
+                    for known, first in self._continued_replies.items()
+                    if known in self._assistant_item_aliases or known in self._unheard_assistant_items
+                }
+                self._continued_replies[item_id] = self._continued_replies.get(continues, continues)
             calls = {
                 item.call_id: index
                 for index, item in enumerate(self.buffer)
@@ -1193,6 +1230,9 @@ class Chat:
         answered: set[str] = set()  # The model has replied to that input.
         seen: set[str] = set()  # Calls so far. A reply cannot be past a call that comes after it.
         for item in items:
+            if isinstance(item, RealtimeConversationItemSystemMessage):
+                # Not a user turn and not a model reply, so it leaves tool state alone.
+                continue
             if isinstance(item, RealtimeConversationItemFunctionCallOutput) and item.call_id in calls:
                 if (item.call_id in answered or item.call_id in replied_past) and item.call_id not in outputs:
                     late.add(item.call_id)
@@ -1248,25 +1288,40 @@ class Chat:
             )
         return history
 
+    def continued_reply(self, item_id: str) -> str | None:
+        """Return the first item of the reply that *item_id* carries on, if it carries one on."""
+        with self._lock:
+            return self._continued_replies.get(item_id)
+
+    def _continued_reply_by_message_locked(self) -> dict[str, str]:
+        """Map the buffer id of each item of a carried-on reply to its first item; caller holds ``_lock``."""
+        replies = {first: first for first in self._continued_replies.values()} | self._continued_replies
+        return {
+            message_id: first
+            for item_id, first in replies.items()
+            for message_id in self._assistant_item_aliases.get(item_id, {item_id})
+        }
+
     def to_responses_api_chat(self, items: list[SupportedItem] | None = None) -> ResponseInputParam:
         """Serialize the chat (system prompt + buffer) for the OpenAI Responses API.
 
         If *items* is provided, serialize that slice instead of the live buffer
-        (used by the compaction snapshot).
+        along with the leading prompt.
         """
         with self._lock:
             return self._to_responses_api_chat_locked(items if items is not None else self.buffer)
 
     def _to_responses_api_chat_locked(
-        self, items: list[SupportedItem], *, running_status: bool = True
+        self, items: list[SupportedItem], *, for_compaction: bool = False
     ) -> ResponseInputParam:
         """Body of :meth:`to_responses_api_chat`. Caller must hold ``_lock``."""
-        buffer_items = self._model_history_locked(items, running_status=running_status)
+        buffer_items = self._model_history_locked(items, running_status=not for_compaction)
+        replies = self._continued_reply_by_message_locked()
         provider_call_ids = {
             item.call_id: item.response_item.call_id for item in buffer_items if isinstance(item, ResponsesFunctionCall)
         }
         result: list[ResponseInputItemParam] = []
-        if self.init_chat_message:
+        if self.init_chat_message and not for_compaction:
             result.append(
                 ResponseMessage(
                     content=[
@@ -1306,7 +1361,15 @@ class Chat:
                         assistant_content.append(
                             ResponseOutputTextParam(text=assistant_part.text, type="output_text", annotations=[])
                         )
-                if assistant_content:
+                continued = _continued_output_message(result) if item.id in replies else None
+                if assistant_content and continued is not None and replies.get(continued["id"]) == replies[item.id]:
+                    texts = [cast(ResponseOutputTextParam, part)["text"] for part in continued["content"]]
+                    texts.extend(part["text"] for part in assistant_content)
+                    continued["content"] = [
+                        ResponseOutputTextParam(text=" ".join(texts), type="output_text", annotations=[])
+                    ]
+                    continued["status"] = item.status or "completed"
+                elif assistant_content:
                     result.append(
                         ResponseOutputMessageParam(
                             id=item.id,
@@ -1336,6 +1399,12 @@ class Chat:
                 if item.status is not None:
                     function_call["status"] = item.status
                 result.append(function_call)
+            elif isinstance(item, RealtimeConversationItemSystemMessage):
+                content = [
+                    ResponseInputTextParam(text=part.text, type="input_text") for part in item.content if part.text
+                ]
+                if content:
+                    result.append(ResponseMessage(content=content, role="system", type="message"))
             elif isinstance(item, RealtimeConversationItemFunctionCallOutput):
                 function_call_output = FunctionCallOutput(
                     call_id=provider_call_ids.get(item.call_id, item.call_id),
@@ -1349,20 +1418,32 @@ class Chat:
                 result.append(function_call_output)
         return result
 
-    def to_transformers_chat(self) -> list[dict[str, Any]]:
+    def to_transformers_chat(self, *, allow_mid_history_system_role: bool = False) -> list[dict[str, Any]]:
         """Serialize the full chat for HuggingFace transformers ``apply_chat_template``.
 
         User messages with only text produce a plain string ``content`` value.
         User messages containing images keep ``content`` as a list of dicts so
-        VLM pipelines can process them.
+        VLM pipelines can process them. Local templates such as Qwen3.5 only
+        accept a leading system role. Chat Completions can request native roles.
         """
         with self._lock:
             messages: list[TransformersChatMessage] = []
             if self.init_chat_message:
                 text = " ".join(p.text for p in self.init_chat_message.content if p.text)
                 messages.append(TransformersSystemMessage(content=text))
+            replies = self._continued_reply_by_message_locked()
+            # Position in ``messages`` of the newest assistant message, with its reply.
+            newest_reply: tuple[int, str | None] | None = None
             for item in self._model_history_locked(self.buffer):
-                if isinstance(item, RealtimeConversationItemUserMessage):
+                if isinstance(item, RealtimeConversationItemSystemMessage):
+                    text = " ".join(part.text for part in item.content if part.text)
+                    if not text:
+                        continue
+                    if allow_mid_history_system_role:
+                        messages.append(TransformersSystemMessage(content=text))
+                    else:
+                        _append_user_message(messages, frame_system_message(text))
+                elif isinstance(item, RealtimeConversationItemUserMessage):
                     has_media = any(p.type in {"input_image", "input_audio"} for p in item.content)
                     content: str | list[dict[str, Any]]
                     if has_media:
@@ -1372,7 +1453,17 @@ class Chat:
                     _append_user_message(messages, content)
                 elif isinstance(item, RealtimeConversationItemAssistantMessage):
                     text = " ".join(p.text for p in item.content if p.text)
-                    messages.append(TransformersAssistantMessage(content=text))
+                    reply = replies.get(item.id) if item.id is not None else None
+                    previous = messages[-1] if messages else None
+                    if (
+                        reply is not None
+                        and newest_reply == (len(messages) - 1, reply)
+                        and type(previous) is TransformersAssistantMessage
+                    ):
+                        previous.content = f"{previous.content} {text}"
+                    else:
+                        messages.append(TransformersAssistantMessage(content=text))
+                        newest_reply = (len(messages) - 1, reply)
                 elif isinstance(item, RealtimeConversationItemFunctionCall):
                     assert item.call_id is not None and item.call_id != ""
                     args: Any = item.arguments
@@ -1426,6 +1517,7 @@ class Chat:
             clone._deleted_tool_output_ids = set(self._deleted_tool_output_ids)
             clone._replies_past = {item_id: set(calls) for item_id, calls in self._replies_past.items()}
             clone._assistant_item_aliases = {wire_id: set(ids) for wire_id, ids in self._assistant_item_aliases.items()}
+            clone._continued_replies = dict(self._continued_replies)
             if deep:
                 state = deepcopy(state)
             (
@@ -1486,6 +1578,7 @@ class Chat:
             clone._deleted_tool_output_ids = set(self._deleted_tool_output_ids)
             clone._replies_past = {item_id: set(calls) for item_id, calls in self._replies_past.items()}
             clone._assistant_item_aliases = {wire_id: set(ids) for wire_id, ids in self._assistant_item_aliases.items()}
+            clone._continued_replies = dict(self._continued_replies)
             tracked = deepcopy(self._provisional_generations.get(response_key))
         if tracked is not None:
             item_ids, call_ids = tracked
@@ -1507,6 +1600,7 @@ class Chat:
             self._deleted_tool_output_ids.clear()
             self._replies_past.clear()
             self._assistant_item_aliases.clear()
+            self._continued_replies.clear()
             self._unheard_assistant_items.clear()
 
     def close(self) -> None:
@@ -1621,7 +1715,7 @@ class Chat:
                 and entry.call_id in output_call_ids_after_snapshot
             )
         ]
-        snapshot = self._to_responses_api_chat_locked(items=serializable_items, running_status=False)
+        snapshot = self._to_responses_api_chat_locked(items=serializable_items, for_compaction=True)
         # Strip media parts so the summarizer doesn't have to handle them.
         for raw in snapshot:
             if not isinstance(raw, dict) or raw.get("role") != "user":
@@ -1820,6 +1914,20 @@ TransformersChatMessage = Union[
 ]
 
 
+def _continued_output_message(result: list[ResponseInputItemParam]) -> ResponseOutputMessageParam | None:
+    """Return the plain assistant message that ends *result*, which a continuation joins."""
+    previous = result[-1] if result else None
+    if previous is None or previous.get("type") != "message" or previous.get("role") != "assistant":
+        return None
+    message = cast(ResponseOutputMessageParam, previous)
+    return message if all(part["type"] == "output_text" for part in message["content"]) else None
+
+
+def frame_system_message(text: str) -> str:
+    """Label system context for templates that only accept a leading system role."""
+    return f"[System message]\n{text}\n[/System message]"
+
+
 def _append_user_message(messages: list[TransformersChatMessage], content: str | list[dict[str, Any]]) -> None:
     """Append a user message, merging it into a directly preceding one.
 
@@ -1831,22 +1939,29 @@ def _append_user_message(messages: list[TransformersChatMessage], content: str |
     previous = messages[-1] if messages else None
     if not isinstance(previous, TransformersUserMessage):
         messages.append(TransformersUserMessage(content=content))
-    elif isinstance(previous.content, str) and isinstance(content, str):
-        previous.content = "\n".join(text for text in (previous.content, content) if text)
     else:
-        merged = list(_user_content_parts(previous.content))
-        parts = _user_content_parts(content)
-        last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
-        if last is not None and first is not None and last["type"] == "input_text" and first["type"] == "input_text":
-            merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
-            parts = parts[1:]
-        previous.content = merged + parts
+        previous.content = merge_user_content(previous.content, content, text_type="input_text")
 
 
-def _user_content_parts(content: str | list[dict[str, Any]]) -> list[dict[str, Any]]:
+def merge_user_content(
+    previous: str | list[dict[str, Any]], content: str | list[dict[str, Any]], *, text_type: str
+) -> str | list[dict[str, Any]]:
+    """Join adjacent user turns, preserving media and the serializer's text part type."""
+    if isinstance(previous, str) and isinstance(content, str):
+        return "\n".join(text for text in (previous, content) if text)
+    merged = list(_user_content_parts(previous, text_type))
+    parts = _user_content_parts(content, text_type)
+    last, first = (merged[-1] if merged else None), (parts[0] if parts else None)
+    if last is not None and first is not None and last["type"] == text_type and first["type"] == text_type:
+        merged[-1] = {**last, "text": f"{last['text']}\n{first['text']}"}
+        parts = parts[1:]
+    return merged + parts
+
+
+def _user_content_parts(content: str | list[dict[str, Any]], text_type: str) -> list[dict[str, Any]]:
     if isinstance(content, list):
         return content
-    return [{"type": "input_text", "text": content}] if content else []
+    return [{"type": text_type, "text": content}] if content else []
 
 
 def _append_user_input(result: list[ResponseInputItemParam], content: ResponseInputMessageContentListParam) -> None:

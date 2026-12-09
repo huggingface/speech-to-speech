@@ -29,6 +29,75 @@ def test_remove_unspeechable_keeps_chinese_punctuation() -> None:
     assert remove_unspeechable(text) == text
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "नमस्ते दुनिया",  # Hindi: viramas and vowel signs
+        "สวัสดีครับ",  # Thai
+        "வணக்கம்",  # Tamil
+        "বাংলা ভাষা",  # Bengali
+        "مَرْحَبًا",  # Arabic with harakat
+        "می\u200cخواهم",  # Persian: ZWNJ separates the prefix from the stem
+        "cafe\u0301",  # decomposed accent
+    ],
+)
+def test_remove_unspeechable_keeps_combining_marks_and_joiners(text: str) -> None:
+    assert remove_unspeechable(text) == text
+
+
+def test_remove_unspeechable_keeps_marks_that_start_a_streamed_delta() -> None:
+    # Tokens can split between a base letter and its vowel sign.
+    assert "".join(remove_unspeechable(delta) for delta in ["क", "्ष", "म", "ा"]) == "क्षमा"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "അവന്\u200d പോയി",  # Malayalam legacy chillu: the ZWJ comes before a space
+        "ശ്\u200dരീ",  # Malayalam: ZWJ between the virama and the next consonant (kept before too)
+        "അവന്\u200d",  # the ZWJ ends the text
+    ],
+)
+def test_remove_unspeechable_keeps_joiners_that_end_a_word_part(text: str) -> None:
+    assert remove_unspeechable(text) == text
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        ["ශ්\u200d", "රී"],
+        ["ශ", "්\u200d", "රී"],
+        ["ශ්", "\u200dරී"],
+        ["ශ්\u200dරී"],
+    ],
+)
+def test_remove_unspeechable_keeps_joiners_when_the_word_is_streamed(deltas: list[str]) -> None:
+    assert "".join(remove_unspeechable(delta) for delta in deltas) == "ශ්\u200dරී"
+
+
+def test_remove_unspeechable_drops_joiners_that_follow_spaces_and_punctuation() -> None:
+    assert remove_unspeechable("a \u200d b.\u200d") == "a  b."
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("☀\ufe0f", ""),
+        ("❤\ufe0f", ""),
+        ("1\ufe0f\u20e3", "1"),
+        ("👨\u200d👩\u200d👧", ""),
+        ("👍\U0001f3fd", ""),
+    ],
+)
+def test_remove_unspeechable_still_drops_emoji_sequences(text: str, expected: str) -> None:
+    assert remove_unspeechable(text) == expected
+
+
+def test_remove_unspeechable_drops_emoji_joiners_streamed_one_per_delta() -> None:
+    deltas = ["👨", "\u200d", "👩", "\u200d", "👧"]
+    assert "".join(remove_unspeechable(delta) for delta in deltas) == ""
+
+
 # --- language name coverage ---------------------------------------------------------------
 #
 # A language code with no entry in WHISPER_LANGUAGE_TO_LLM_LANGUAGE resolves to a `None`
@@ -151,87 +220,58 @@ def test_resolve_auto_language_returns_no_name_for_unknown_code():
     assert resolve_auto_language("xx-auto") == ("xx", None)
 
 
-def test_remove_markdown_strips_bold_and_italic() -> None:
-    assert remove_markdown("**bold** and *italic* text") == "bold and italic text"
-    assert remove_markdown("__bold__ and _italic_ text") == "bold and italic text"
+def test_markdown_for_speech():
+    for text, expected in [
+        ("**bold** and *italic* text", "bold and italic text"),
+        ("__bold__ and _italic_ text", "bold and italic text"),
+        ("You got grade *A* or *B* today", "You got grade A or B today"),
+        ("*a* and *b*", "a and b"),
+        ("_a_ and _b_", "a and b"),
+        ("**A** and **B**", "A and B"),
+        ("*a* *b* *c*", "a b c"),
+        ("* first\n* second\n* third", "first\nsecond\nthird"),
+        ("- one\n- two", "one\ntwo"),
+        ("# Title\nsome text", "Title\nsome text"),
+        ("### Subheading", "Subheading"),
+        ("**bold with `code`**", "bold with code"),
+        ("`inline`", "inline"),
+        ("Use `*args` and `**kwargs`.", "Use *args and **kwargs."),
+        ("Match `*.py` files.", "Match *.py files."),
+        ("```python\n*args = values\n# keep_this\n**literal**\n```", "*args = values\n# keep_this\n**literal**\n"),
+        ("```python\nname = 'Alice'\n```", "name = 'Alice'\n"),
+        ("```\ncode\n```", "code\n"),
+        ("```code```", "code"),
+    ]:
+        assert remove_markdown(text) == expected
 
 
-def test_remove_markdown_strips_adjacent_single_char_emphasis_spans() -> None:
-    # Two independent single-character emphasis spans must be stripped on their
-    # own, not merged into one span that leaks the inner delimiters into TTS.
-    assert remove_markdown("You got grade *A* or *B* today") == "You got grade A or B today"
-    assert remove_markdown("*a* and *b*") == "a and b"
-    assert remove_markdown("_a_ and _b_") == "a and b"
-    assert remove_markdown("**A** and **B**") == "A and B"
-    assert remove_markdown("*a* *b* *c*") == "a b c"
-
-
-def test_remove_markdown_keeps_snake_case_identifiers() -> None:
-    assert remove_markdown("function_call_output") == "function_call_output"
-
-
-def test_remove_markdown_strips_bullets_without_eating_following_lines() -> None:
-    assert remove_markdown("* first\n* second\n* third") == "first\nsecond\nthird"
-    assert remove_markdown("- one\n- two") == "one\ntwo"
-
-
-def test_remove_markdown_strips_headings() -> None:
-    assert remove_markdown("# Title\nsome text") == "Title\nsome text"
-    assert remove_markdown("### Subheading") == "Subheading"
-    assert remove_markdown("#include <stdio.h>") == "#include <stdio.h>"
-
-
-def test_remove_markdown_does_not_eat_multiplication() -> None:
-    assert remove_markdown("2 * 3 * 4") == "2 * 3 * 4"
-    assert remove_markdown("2*3 = 6") == "2*3 = 6"
-    assert remove_markdown("x*y") == "x*y"
-    assert remove_markdown("5**2 = 25") == "5**2 = 25"
-
-
-def test_remove_markdown_does_not_pair_independent_compact_operators() -> None:
-    assert remove_markdown("2*3 + 4*5") == "2*3 + 4*5"
-    assert remove_markdown("5**2 + 3**4") == "5**2 + 3**4"
-    assert remove_markdown("x*y and a*b") == "x*y and a*b"
-    assert remove_markdown("x*y*z") == "x*y*z"
-    assert remove_markdown("x**y**z") == "x**y**z"
-    assert remove_markdown("力*質量*時間") == "力*質量*時間"
-    assert remove_markdown("скорость*время*путь") == "скорость*время*путь"
-    assert remove_markdown("α*β*γ") == "α*β*γ"
-    assert remove_markdown("a*β*c") == "a*β*c"
-
-
-def test_remove_markdown_preserves_unmatched_delimiters_and_operators() -> None:
-    assert remove_markdown("*args") == "*args"
-    assert remove_markdown("**kwargs") == "**kwargs"
-    assert remove_markdown("_private") == "_private"
-    assert remove_markdown("file*.txt") == "file*.txt"
-    assert remove_markdown("Price is $5* tax.") == "Price is $5* tax."
-    assert remove_markdown("force*mass*time") == "force*mass*time"
-    assert remove_markdown("`unclosed") == "`unclosed"
-    assert remove_markdown("Do you mean snake case**?") == "Do you mean snake case**?"
-
-
-def test_remove_markdown_strips_nested_bold_and_code() -> None:
-    assert remove_markdown("**bold with `code`**") == "bold with code"
-
-
-def test_remove_markdown_strips_inline_code() -> None:
-    assert remove_markdown("`inline`") == "inline"
-
-
-def test_remove_markdown_preserves_markdown_like_characters_inside_code() -> None:
-    assert remove_markdown("Use `*args` and `**kwargs`.") == "Use *args and **kwargs."
-    assert remove_markdown("Match `*.py` files.") == "Match *.py files."
-    assert (
-        remove_markdown("```python\n*args = values\n# keep_this\n**literal**\n```")
-        == "*args = values\n# keep_this\n**literal**\n"
-    )
-
-
-def test_remove_markdown_strips_fenced_code_block_and_language_tag() -> None:
-    assert remove_markdown("```python\nname = 'Alice'\n```") == "name = 'Alice'\n"
-    assert remove_markdown("```\ncode\n```") == "code\n"
-    assert remove_markdown("```code```") == "code"
+def test_markdown_preserves_literal_text():
+    for text in [
+        "function_call_output",
+        "#include <stdio.h>",
+        "2 * 3 * 4",
+        "2*3 = 6",
+        "x*y",
+        "5**2 = 25",
+        "2*3 + 4*5",
+        "5**2 + 3**4",
+        "x*y and a*b",
+        "x*y*z",
+        "x**y**z",
+        "力*質量*時間",
+        "скорость*время*путь",
+        "α*β*γ",
+        "a*β*c",
+        "*args",
+        "**kwargs",
+        "_private",
+        "file*.txt",
+        "Price is $5* tax.",
+        "force*mass*time",
+        "`unclosed",
+        "Do you mean snake case**?",
+    ]:
+        assert remove_markdown(text) == text
 
 
 def test_remove_markdown_is_streaming_safe_across_split_deltas() -> None:

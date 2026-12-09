@@ -1,5 +1,7 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
+
+from speech_to_speech.arguments_classes._fields import option
 
 
 @dataclass
@@ -12,25 +14,19 @@ class ParakeetTDTSTTHandlerArguments:
     - On CUDA/CPU: Uses nano-parakeet (pure PyTorch) with nvidia/parakeet-tdt-0.6b-v3
     """
 
-    parakeet_tdt_model_name: Optional[str] = field(
-        default=None,
-        metadata={
-            "help": "The Parakeet TDT model to use. Defaults to 'mlx-community/parakeet-tdt-0.6b-v3' "
-            "for MPS or 'nvidia/parakeet-tdt-0.6b-v3' for CUDA/CPU."
-        },
+    parakeet_tdt_model_name: Optional[str] = option(
+        None,
+        "The Parakeet TDT model to use. Defaults to 'mlx-community/parakeet-tdt-0.6b-v3' "
+        "for MPS or 'nvidia/parakeet-tdt-0.6b-v3' for CUDA/CPU.",
     )
-    parakeet_tdt_device: str = field(
-        default="auto",
-        metadata={
-            "help": "Device to run the model on. 'auto' will use MPS on macOS, otherwise CUDA, then NPU, then CPU. "
-            "Options: 'auto', 'cuda', 'npu', 'mps', 'cpu'. Default is 'auto'."
-        },
+    parakeet_tdt_device: str = option(
+        "auto",
+        "Device to run the model on. 'auto' will use MPS on macOS, otherwise CUDA, then NPU, then CPU. "
+        "Options: 'auto', 'cuda', 'npu', 'mps', 'cpu'. Default is 'auto'.",
     )
-    parakeet_tdt_language: Optional[str] = field(
-        default=None,
-        metadata={
-            "help": "Accepted for compatibility with existing commands. Parakeet decoders always select the language "
-            "automatically; this value does not constrain transcription or replace detected language metadata. "
-            "Use 'auto' or leave unset for automatic language detection."
-        },
+    parakeet_tdt_language: Optional[str] = option(
+        None,
+        "Accepted for compatibility with existing commands. Parakeet decoders always select the language "
+        "automatically; this value does not constrain transcription or replace detected language metadata. "
+        "Use 'auto' or leave unset for automatic language detection.",
     )

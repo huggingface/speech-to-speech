@@ -34,6 +34,7 @@ from speech_to_speech.api.openai_realtime.transports import (
     send_ws_event,
 )
 from speech_to_speech.api.openai_realtime.visemes import SpeechToSpeechVisemesEvent
+from speech_to_speech.pipeline import language_detection
 from speech_to_speech.pipeline.control import SESSION_END, PipelineControlMessage, is_control_message
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
@@ -81,6 +82,9 @@ SEND_LOOP_WAIT_TIMEOUT_S = 1.0
 # write (response announcement, speculative reopen grace), so re-check them at
 # the old poll cadence instead of the idle safety net (#692).
 SEND_LOOP_HOLD_RETRY_S = 0.01
+# How often the WebSocket receive loop stops waiting for the client to check
+# whether the server is shutting down.
+CLIENT_RECEIVE_POLL_S = 0.1
 # How long the release path waits for SESSION_END to propagate through the
 # handler chain back to output_queue before warning that the unit is stuck.
 # Tests monkeypatch this to a small value since their fixtures usually skip
@@ -225,15 +229,20 @@ def _flush_queue(
                 on_discard(item)
         except Empty:
             break
-    if preserved:
-        with q.mutex:
-            for item in reversed(preserved):
-                q.queue.appendleft(item)
-            q.not_empty.notify(len(preserved))
-        # Re-insert bypasses NotifyingQueue.put; wake the send loop explicitly.
-        notify = getattr(getattr(q, "_signal", None), "notify_threadsafe", None)
-        if notify is not None:
-            notify()
+    _put_first(q, preserved)
+
+
+def _put_first(q: Queue[QItem], items: list[QItem]) -> None:
+    """Insert *items* at the front of *q*, ahead of anything a pipeline thread enqueued."""
+    if not items:
+        return
+    with q.mutex:
+        q.queue.extendleft(reversed(items))
+        q.not_empty.notify(len(items))
+    # This bypasses NotifyingQueue.put; wake the send loop explicitly.
+    notify = getattr(getattr(q, "_signal", None), "notify_threadsafe", None)
+    if notify is not None:
+        notify()
 
 
 def _clean_unit(
@@ -375,9 +384,11 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
         return
     old_session.released_at = time.monotonic()
     # The send loop can be parked on output from an unclaimed internal
-    # prefetch. Invalidate that response while its connection state is still
-    # registered, and drop the per-session held item so SESSION_END can drain.
+    # prefetch or a suspended reply. Invalidate that response while its
+    # connection state is still registered, and drop the per-session held item
+    # so SESSION_END can drain.
     try:
+        unit.service.response.drop_suspended(session_id)
         unit.service.close_pending_responses(session_id)
     except KeyError:
         pass
@@ -404,6 +415,117 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
     task = asyncio.create_task(_release_unit_after_drain(unit, old_session, session_id))
     _release_tasks.add(task)
     task.add_done_callback(_release_tasks.discard)
+
+
+def _cancel_response_pipeline(unit: PipelineUnit, session_id: str) -> None:
+    """Cancel in-flight and queued generation and drop its queued output."""
+    unit.cancel_scope.cancel()
+    unit.service.close_pending_responses(session_id)
+    _flush_queue(unit.text_prompt_queue, preserve=_keep_pipeline_control)
+    _flush_queue(unit.output_queue, preserve=_keep_cancel_bookkeeping)
+    _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
+    unit.response_playing.clear()
+
+
+def _drop_suspended_reply(unit: PipelineUnit, session_id: str, reason: str, *, playback_stopped: bool = False) -> None:
+    """Let an interruption stand: cancel the generation its suspended reply kept alive.
+
+    *playback_stopped* says the client itself cut off the audio it was playing.
+    """
+    try:
+        reply = unit.service.response.drop_suspended(session_id, playback_stopped=playback_stopped)
+    except KeyError:  # The session was unregistered meanwhile.
+        return
+    if reply is None:
+        return
+    if reply.response_key is not None:
+        _cancel_response_pipeline(unit, session_id)
+    if reply.confirmed:  # Otherwise the reply had been played, and this was an ordinary turn.
+        logger.info("Pipeline %d: interruption stands (%s), suspended reply dropped", unit.index, reason)
+
+
+async def _resume_suspended_reply(unit: PipelineUnit, session: SessionState, transport: SessionTransport) -> None:
+    """Carry a suspended reply on after its interruption was dismissed.
+
+    The interrupting turn is closed first, as an unanswered turn. A new
+    response then opens, and the reply's unheard output goes back to the head
+    of the output queue, ahead of anything its generation still holds. The
+    send loop delivers it like live output, so speech interrupts it as fast.
+    """
+    session_id = session.session_id
+    service = unit.service
+    st = service._state(session_id)
+    reply = st.suspended
+    assert reply is not None
+    settled = service.audio.dismiss_input_turn(session_id, reply.turn_id)
+    if settled is None:
+        return  # Resumed speech is being checked; the next pass tries again.
+    if settled:
+        await transport.send_events(settled)
+    if st.suspended is not reply or session.released_at is not None:
+        return
+    if reply.reissue:
+        created = service.response.reissue_suspended(session_id)
+        if created is None or created.type != "response.created":
+            logger.info("Pipeline %d: interruption dismissed, but its reply could not be requested again", unit.index)
+            return
+        unit.cancel_scope.new_response()
+        response_key = st.current_response_key
+        await transport.send_events([created])
+        service.response.mark_response_created_sent(session_id, response_key)
+        logger.info("Pipeline %d: interruption dismissed, reply requested again", unit.index)
+        return
+    resumed = service.response.resume_suspended(session_id)
+    if resumed is None:
+        _drop_suspended_reply(unit, session_id, "nothing of its reply can be sent again")
+        return
+    events, parts = resumed
+    logger.info(
+        "Pipeline %d: interruption dismissed, resuming reply (%.0f ms of sent audio, generating=%s)",
+        unit.index,
+        sum(len(pcm) for _text, pcm in parts) / 2 / PIPELINE_SAMPLE_RATE * 1000,
+        reply.response_key is not None,
+    )
+    tags: dict[str, Any] = {"response_key": st.current_response_key, "cancel_generation": unit.cancel_scope.generation}
+    turn: dict[str, Any] = {"turn_id": st.current_response_turn_id, "turn_revision": st.current_response_turn_revision}
+    output: list[Any] = []
+    sequence = st.next_assistant_output_sequence
+    for text, pcm in parts:
+        if text:
+            output.append(AssistantOutputEvent(text=text, output_sequence=sequence, **turn, **tags))
+            sequence += 1
+        output.extend(
+            AudioOutput(audio=pcm[offset : offset + MAX_AUDIO_BATCH_BYTES], **tags)
+            for offset in range(0, len(pcm), MAX_AUDIO_BATCH_BYTES)
+        )
+    if reply.response_key is None:
+        # The generation had ended: nothing more will come from the pipeline.
+        output.append(AudioOutput(audio=AUDIO_RESPONSE_DONE, **tags))
+    if session.pending_output_item is not None:
+        output.append(session.pending_output_item)
+        session.pending_output_item = None
+    # Queued before anything is awaited, so whatever ends this response from
+    # here on also discards its output.
+    _put_first(unit.output_queue, output)
+    await transport.send_events(events)
+
+
+async def _settle_suspended_reply(
+    unit: PipelineUnit, session: SessionState | None, transport: SessionTransport | None
+) -> None:
+    """Resume a suspended reply whose interruption was dismissed, or drop one that timed out."""
+    if session is None or transport is None or not session.session_id or session.released_at is not None:
+        return
+    try:
+        reply = unit.service._state(session.session_id).suspended
+    except KeyError:
+        return
+    if reply is None:
+        return
+    if reply.dismissed:
+        await _resume_suspended_reply(unit, session, transport)
+    elif time.monotonic() >= min(reply.give_up_at, reply.deadline or reply.give_up_at):
+        _drop_suspended_reply(unit, session.session_id, "no transcript in time")
 
 
 async def _dispatch_client_event(
@@ -474,6 +596,7 @@ async def _dispatch_client_event(
                 ]
             )
             return
+        _drop_suspended_reply(unit, session_id, "output_audio_buffer.clear", playback_stopped=True)
         _flush_queue(unit.output_queue, preserve=_keep_non_audio_output)
         # The send loop may have stashed an audio chunk it pulled while batching;
         # it is consumed before the queue, so drop it too. Only touch the session
@@ -493,14 +616,18 @@ async def _dispatch_client_event(
         if err:
             await send_correlated([err])
         else:
+            if service.session_min_interruption_words(session_id) <= 0:
+                _drop_suspended_reply(unit, session_id, "recovery disabled")
             await send_correlated([service.build_session_updated(session_id)])
 
     elif isinstance(event, ConversationItemCreateEvent):
+        _drop_suspended_reply(unit, session_id, "conversation.item.create")
         events = service.handle_conversation_item_create(session_id, event)
         if events:
             await send_correlated(events)
 
     elif isinstance(event, ConversationItemDeleteEvent):
+        _drop_suspended_reply(unit, session_id, "conversation.item.delete")
         events = service.handle_conversation_item_delete(session_id, event)
         if events:
             await send_correlated(events)
@@ -516,6 +643,7 @@ async def _dispatch_client_event(
         service.handle_conversation_item_truncate(session_id, event)
 
     elif isinstance(event, ResponseCreateEvent):
+        _drop_suspended_reply(unit, session_id, "response.create")
         result = service.handle_response_create(session_id, event)
         if result:
             response_key = None
@@ -527,6 +655,7 @@ async def _dispatch_client_event(
                 service.response.mark_response_created_sent(session_id, response_key)
 
     elif isinstance(event, ResponseCancelEvent):
+        _drop_suspended_reply(unit, session_id, "response.cancel", playback_stopped=True)
         st = service._state(session_id)
         had_response = st.in_response or st.response_pending
         if had_response:
@@ -559,11 +688,15 @@ def _send_loop_wait_timeout(unit: PipelineUnit) -> float:
     if not session_id:
         return SEND_LOOP_WAIT_TIMEOUT_S
     try:
-        pending_terminals = unit.service._state(session_id).pending_input_terminals
+        st = unit.service._state(session_id)
     except KeyError:
         return SEND_LOOP_WAIT_TIMEOUT_S
-    if pending_terminals:
+    if st.pending_input_terminals or (st.suspended is not None and st.suspended.dismissed):
         return SEND_LOOP_HOLD_RETRY_S
+    if st.suspended is not None:
+        # A suspended reply is dropped at its deadline even if nothing else arrives.
+        deadline = min(st.suspended.give_up_at, st.suspended.deadline or st.suspended.give_up_at)
+        return min(SEND_LOOP_WAIT_TIMEOUT_S, max(SEND_LOOP_HOLD_RETRY_S, deadline - time.monotonic()))
     return SEND_LOOP_WAIT_TIMEOUT_S
 
 
@@ -607,9 +740,13 @@ def create_app(
     pool: list[PipelineUnit],
     stop_event: ThreadingEvent,
     llm_proxy_config: LLMProxyConfig | None = None,
+    *,
+    warm_auto_language_detector: bool = False,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if warm_auto_language_detector and any(unit.service.stt_auto_reset_supported for unit in pool):
+            language_detection.warm_language_detector()
         # One send loop per pipeline unit; notifications wake it to forward
         # queued output to the transport currently attached via unit.session.
         send_tasks = [asyncio.create_task(_send_loop_for(unit)) for unit in pool]
@@ -685,13 +822,26 @@ def create_app(
 
             await send_ws_event(ws, unit.service.build_session_created(session_id))
 
-            while not stop_event.is_set():
-                try:
-                    raw = await asyncio.wait_for(ws.receive_json(), timeout=0.1)
-                except asyncio.TimeoutError:
-                    continue
+            # One receive stays pending across polls of stop_event. Cancelling it
+            # on every poll timeout (asyncio.wait_for) can drop a client event:
+            # a transport that hands the message straight to the waiting receive
+            # (the anyio memory stream under Starlette's TestClient) loses it when
+            # the cancellation lands before the receive runs again.
+            receive_task: asyncio.Future[Any] | None = None
+            try:
+                while not stop_event.is_set():
+                    if receive_task is None:
+                        receive_task = asyncio.ensure_future(ws.receive_json())
+                    done, _ = await asyncio.wait({receive_task}, timeout=CLIENT_RECEIVE_POLL_S)
+                    if not done:
+                        continue
+                    raw = receive_task.result()
+                    receive_task = None
 
-                await _dispatch_client_event(unit, session_id, raw, transport)
+                    await _dispatch_client_event(unit, session_id, raw, transport)
+            finally:
+                if receive_task is not None:
+                    receive_task.cancel()
 
         except WebSocketDisconnect:
             logger.info(f"Client {session_id} disconnected from pipeline {unit.index}")
@@ -976,6 +1126,13 @@ def create_app(
                             _discard_obsolete_response_key(unit, session_id, response_key)
                             continue
                     is_speech_start = isinstance(text_msg, SpeechStartedEvent)
+                    if (
+                        session_id
+                        and isinstance(text_msg, PipelineEvent)
+                        and unit.service.response.note_interrupting_event(session_id, text_msg)
+                    ):
+                        # Before dispatch, so the turn's own request is not flushed.
+                        _drop_suspended_reply(unit, session_id, "words in the interrupting turn")
 
                     was_in_response = False
                     was_response_pending = False
@@ -1019,20 +1176,33 @@ def create_app(
                             # finished it as cancelled, so the cut is not
                             # skipped as in-progress output.
                             unit.service.truncate_unplayed_audio(session_id, transport.discard_pending_audio())
+                            if not was_in_response:
+                                # Before speech_started goes out: the client's playback
+                                # report for it must find the reply already suspended.
+                                unit.service.response.suspend_idle_reply(session_id, text_msg)
 
                     if events and transport is not None:
                         await transport.send_events(events)
 
                     if isinstance(text_msg, SpeechStartedEvent) and session_id:
-                        if was_in_response or was_response_pending:
+                        suspended = None
+                        if interrupt_enabled and transport is not None:
+                            suspended = unit.service._state(session_id).suspended
+                        if was_in_response and suspended is not None and suspended.response_key is not None:
+                            # Playback is cut like any barge-in, but the generation
+                            # lives on until the interrupting turn has a transcript.
+                            unit.response_playing.clear()
+                            logger.info(
+                                "Pipeline %d: speech during response: reply suspended until turn %s settles",
+                                unit.index,
+                                suspended.turn_id,
+                            )
+                        elif was_in_response or was_response_pending:
                             if interrupt_enabled:
-                                unit.cancel_scope.cancel()
-                                unit.service.close_pending_responses(session_id)
-                                _flush_queue(unit.text_prompt_queue, preserve=_keep_pipeline_control)
-                                _flush_queue(unit.output_queue, preserve=_keep_cancel_bookkeeping)
-                                _flush_queue(unit.text_output_queue, preserve=_keep_user_text_event)
-                                if unit.response_playing.is_set():
-                                    unit.response_playing.clear()
+                                if suspended is not None and suspended.response_key is not None:
+                                    # Cancelling the pipeline ends that generation too.
+                                    _drop_suspended_reply(unit, session_id, "pipeline cancelled")
+                                _cancel_response_pipeline(unit, session_id)
                                 logger.info(
                                     "Pipeline %d: speech during %s: cancelled, queue flushed",
                                     unit.index,
@@ -1051,6 +1221,7 @@ def create_app(
                     settled_input = unit.service.audio.resolve_input_terminals(session_id)
                     if settled_input:
                         await transport.send_events(settled_input)
+                await _settle_suspended_reply(unit, session, transport)
 
                 try:
                     if session is not None and session.pending_output_item is not None:

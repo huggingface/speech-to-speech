@@ -7,192 +7,96 @@ from speech_to_speech.LLM.tool_call.function_call import parse_function_call, pa
 from speech_to_speech.LLM.tool_call.function_tool import FunctionTool
 from speech_to_speech.LLM.tool_call.signature_from_schema import _annotation_from_spec, signature_from_schema
 
-# --- _annotation_from_spec tests ---
+
+@pytest.mark.parametrize(
+    "spec,expected",
+    [
+        ({"type": "string"}, str),
+        ({"type": "number"}, float),
+        ({"type": "boolean"}, bool),
+        ({"type": "integer"}, int),
+        ({"type": "object"}, dict),
+        ({"type": "array"}, list),
+        ({"type": "null"}, type(None)),
+        ({"type": "string", "enum": ["a", "b", "c"]}, Literal["a", "b", "c"]),
+        ({"enum": []}, Any),
+        ({"const": "turbo"}, Literal["turbo"]),
+        ({"type": ["string", "null"]}, Optional[str]),
+        ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, Union[str, int]),
+        ({"oneOf": [{"type": "boolean"}, {"type": "number"}]}, Union[bool, float]),
+        ({"oneOf": [{"type": "string"}]}, str),
+        ({"allOf": [{"type": "string"}, {"enum": ["x", "y"]}]}, Literal["x", "y"]),
+        ({"type": "array", "items": {"type": "integer"}}, list[int]),
+        ({"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}, list[Literal["a", "b"]]),
+        ({"type": "foobar"}, Any),
+        ({}, Any),
+        (None, Any),
+    ],
+)
+def test_annotation_from_spec(spec, expected):
+    assert _annotation_from_spec(spec) == expected
 
 
-class TestAnnotationFromSpec:
-    def test_basic_string(self):
-        assert _annotation_from_spec({"type": "string"}) is str
-
-    def test_basic_number(self):
-        assert _annotation_from_spec({"type": "number"}) is float
-
-    def test_basic_boolean(self):
-        assert _annotation_from_spec({"type": "boolean"}) is bool
-
-    def test_basic_integer(self):
-        assert _annotation_from_spec({"type": "integer"}) is int
-
-    def test_basic_object(self):
-        assert _annotation_from_spec({"type": "object"}) is dict
-
-    def test_basic_array(self):
-        assert _annotation_from_spec({"type": "array"}) is list
-
-    def test_null(self):
-        assert _annotation_from_spec({"type": "null"}) is type(None)
-
-    def test_enum(self):
-        result = _annotation_from_spec({"type": "string", "enum": ["a", "b", "c"]})
-        assert result == Literal["a", "b", "c"]
-
-    def test_enum_empty(self):
-        assert _annotation_from_spec({"enum": []}) is Any
-
-    def test_const(self):
-        assert _annotation_from_spec({"const": "turbo"}) == Literal["turbo"]
-
-    def test_nullable_type_list(self):
-        result = _annotation_from_spec({"type": ["string", "null"]})
-        assert result == Optional[str]
-
-    def test_any_of(self):
-        spec = {"anyOf": [{"type": "string"}, {"type": "integer"}]}
-        assert _annotation_from_spec(spec) == Union[str, int]
-
-    def test_one_of(self):
-        spec = {"oneOf": [{"type": "boolean"}, {"type": "number"}]}
-        assert _annotation_from_spec(spec) == Union[bool, float]
-
-    def test_one_of_single(self):
-        spec = {"oneOf": [{"type": "string"}]}
-        assert _annotation_from_spec(spec) is str
-
-    def test_all_of_merge(self):
-        spec = {"allOf": [{"type": "string"}, {"enum": ["x", "y"]}]}
-        assert _annotation_from_spec(spec) == Literal["x", "y"]
-
-    def test_array_with_items(self):
-        spec = {"type": "array", "items": {"type": "integer"}}
-        assert _annotation_from_spec(spec) == list[int]
-
-    def test_array_with_nested_enum_items(self):
-        spec = {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}
-        assert _annotation_from_spec(spec) == list[Literal["a", "b"]]
-
-    def test_unknown_type(self):
-        assert _annotation_from_spec({"type": "foobar"}) is Any
-
-    def test_missing_type(self):
-        assert _annotation_from_spec({}) is Any
-
-    def test_none_spec(self):
-        assert _annotation_from_spec(None) is Any
-
-
-# --- signature_from_schema tests ---
-
-
-class TestSignatureFromSchema:
-    def test_empty_schema(self):
-        sig = signature_from_schema({})
-        assert str(sig) == "()"
-
-    def test_none_schema(self):
-        sig = signature_from_schema(None)
-        assert str(sig) == "()"
-
-    def test_no_properties(self):
-        sig = signature_from_schema({"type": "object"})
-        assert str(sig) == "()"
-
-    def test_required_param(self):
-        schema = {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"],
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(name: str)"
-
-    def test_optional_param_defaults_to_none(self):
-        schema = {
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(name: str = None)"
-
-    def test_schema_default_on_required(self):
-        schema = {
-            "type": "object",
-            "properties": {"count": {"type": "integer", "default": 5}},
-            "required": ["count"],
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(count: int = 5)"
-
-    def test_schema_default_on_optional(self):
-        schema = {
-            "type": "object",
-            "properties": {"limit": {"type": "integer", "default": 10}},
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(limit: int = 10)"
-
-    def test_enum_required(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "direction": {"type": "string", "enum": ["left", "right"]},
+@pytest.mark.parametrize(
+    "schema,expected",
+    [
+        ({}, "()"),
+        (None, "()"),
+        ({"type": "object"}, "()"),
+        ({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}, "(name: str)"),
+        ({"type": "object", "properties": {"name": {"type": "string"}}}, "(name: str = None)"),
+        (
+            {"type": "object", "properties": {"count": {"type": "integer", "default": 5}}, "required": ["count"]},
+            "(count: int = 5)",
+        ),
+        ({"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}}, "(limit: int = 10)"),
+        (
+            {
+                "type": "object",
+                "properties": {"direction": {"type": "string", "enum": ["left", "right"]}},
+                "required": ["direction"],
             },
-            "required": ["direction"],
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(direction: Literal['left', 'right'])"
-
-    def test_mixed_required_optional_no_star(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "default": 10},
-                "verbose": {"type": "boolean"},
+            "(direction: Literal['left', 'right'])",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer", "default": 10},
+                    "verbose": {"type": "boolean"},
+                },
+                "required": ["query"],
             },
-            "required": ["query"],
-        }
-        sig = signature_from_schema(schema)
-        assert "*" not in str(sig)
-        assert str(sig) == "(query: str, limit: int = 10, verbose: bool = None)"
-
-    def test_required_property_after_optional_property(self):
-        """JSON Schema property order need not be valid Python parameter order."""
-        schema = {
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer"},
-                "query": {"type": "string"},
+            "(query: str, limit: int = 10, verbose: bool = None)",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"limit": {"type": "integer"}, "query": {"type": "string"}},
+                "required": ["query"],
             },
-            "required": ["query"],
-        }
-
-        sig = signature_from_schema(schema)
-
-        assert str(sig) == "(query: str, limit: int = None)"
-
-    def test_all_required(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "a": {"type": "string"},
-                "b": {"type": "integer"},
+            "(query: str, limit: int = None)",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "integer"}},
+                "required": ["a", "b"],
             },
-            "required": ["a", "b"],
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(a: str, b: int)"
+            "(a: str, b: int)",
+        ),
+        (
+            {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}},
+            "(x: float = None, y: float = None)",
+        ),
+    ],
+)
+def test_signature_from_schema(schema, expected):
+    assert str(signature_from_schema(schema)) == expected
 
-    def test_all_optional(self):
-        schema = {
-            "type": "object",
-            "properties": {
-                "x": {"type": "number"},
-                "y": {"type": "number"},
-            },
-        }
-        sig = signature_from_schema(schema)
-        assert str(sig) == "(x: float = None, y: float = None)"
 
+class TestIdentifierSanitization:
     def test_invalid_identifier_hyphen(self):
         """Property name with hyphen should be sanitized to underscore."""
         schema = {

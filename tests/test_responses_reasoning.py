@@ -35,7 +35,7 @@ def _items(suffix="1"):
         ResponseReasoningItem(
             id=f"rs_{suffix}",
             type="reasoning",
-            summary=[],
+            summary=[{"type": "summary_text", "text": "Check the weather."}],
             encrypted_content=f"opaque-{suffix}",
             status="completed",
         ),
@@ -114,6 +114,9 @@ def test_assistant_message_payload_survives_complete_reasoning_tool_continuation
     handler.client = SimpleNamespace(responses=SimpleNamespace(create=create))
     first = list(drive_llm(handler, request))
     tool = next(item.tools[0] for item in first if isinstance(item, LLMResponseChunk) and item.tools)
+    assert tool.id.startswith("fc_") and tool.id != call.id
+    assert tool.call_id.startswith("call_") and tool.call_id != call.call_id
+    assert len(tool.call_id) <= 32
     local_message = next(
         item for item in request.runtime_config.chat.buffer if getattr(item, "role", None) == "assistant"
     )
@@ -521,6 +524,47 @@ def test_provider_payload_fields_and_opaque_ids_are_not_normalized():
     assert clone.to_responses_api_chat()[1:3] == [item.model_dump(exclude_unset=True) for item in [reasoning, call]]
 
 
+def _sdk_response(output, sequence, *, stream, reverse_done):
+    response = {
+        "id": f"resp_{sequence}",
+        "object": "response",
+        "created_at": 0,
+        "model": "test-model",
+        "status": "completed",
+        "output": output,
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "metadata": {},
+        "parallel_tool_calls": True,
+        "temperature": 1,
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1,
+        "usage": None,
+    }
+    if not stream:
+        return httpx2.Response(200, json=response)
+    indexes = list(range(len(output)))
+    if reverse_done:
+        indexes.reverse()
+    events = [
+        {
+            "type": "response.output_item.done",
+            "sequence_number": sequence,
+            "output_index": index,
+            "item": output[index],
+        }
+        for sequence, index in enumerate(indexes)
+    ]
+    events.append({"type": "response.completed", "sequence_number": len(events), "response": response})
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+    )
+
+
 @pytest.mark.parametrize("stream, reverse_done", [(False, False), (True, False), (True, True)])
 def test_pinned_sdk_pending_snapshot_preserves_previous_completed_response(stream, reverse_done):
     """A completed answer without a tool must survive a later pending response."""
@@ -537,44 +581,7 @@ def test_pinned_sdk_pending_snapshot_preserves_previous_completed_response(strea
         body = json.loads(request.content)
         requests.append(body)
         output = first if len(requests) == 1 else pending if len(requests) == 2 else []
-        response = {
-            "id": f"resp_{len(requests)}",
-            "object": "response",
-            "created_at": 0,
-            "model": "test-model",
-            "status": "completed",
-            "output": output,
-            "error": None,
-            "incomplete_details": None,
-            "instructions": None,
-            "metadata": {},
-            "parallel_tool_calls": True,
-            "temperature": 1,
-            "tool_choice": "auto",
-            "tools": [],
-            "top_p": 1,
-            "usage": None,
-        }
-        if not stream:
-            return httpx2.Response(200, json=response)
-        indexes = list(range(len(output)))
-        if reverse_done:
-            indexes.reverse()
-        events = [
-            {
-                "type": "response.output_item.done",
-                "sequence_number": sequence,
-                "output_index": index,
-                "item": output[index],
-            }
-            for sequence, index in enumerate(indexes)
-        ]
-        events.append({"type": "response.completed", "sequence_number": len(events), "response": response})
-        return httpx2.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
-        )
+        return _sdk_response(output, len(requests), stream=stream, reverse_done=reverse_done)
 
     handler = _make_handler(stream=stream)
     request = _make_request(chat_size=5)
@@ -622,45 +629,11 @@ def test_pinned_sdk_parses_and_serializes_reasoning_tool_continuation(stream, re
         body = json.loads(request.content)
         requests.append(body)
         output = originals if len(requests) == 1 else []
-        response = {
-            "id": f"resp_{len(requests)}",
-            "object": "response",
-            "created_at": 0,
-            "model": "test-model",
-            "status": "completed",
-            "output": output,
-            "error": None,
-            "incomplete_details": None,
-            "instructions": None,
-            "metadata": {},
-            "parallel_tool_calls": True,
-            "temperature": 1,
-            "tool_choice": "auto",
-            "tools": [],
-            "top_p": 1,
-            "usage": None,
-        }
         if len(requests) == 2:
             end = 2 + len(originals)
             assert body["input"][2:end] == originals
             assert body["input"][end]["call_id"] == "call_1"
-        if not stream:
-            return httpx2.Response(200, json=response)
-        indexes = list(range(len(output)))
-        if reverse_done:
-            indexes.reverse()
-        events = [
-            {
-                "type": "response.output_item.done",
-                "sequence_number": sequence,
-                "output_index": index,
-                "item": output[index],
-            }
-            for sequence, index in enumerate(indexes)
-        ]
-        events.append({"type": "response.completed", "sequence_number": len(events), "response": response})
-        data = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=data)
+        return _sdk_response(output, len(requests), stream=stream, reverse_done=reverse_done)
 
     handler = _make_handler(stream=stream)
     request = _make_request(chat_size=5)
