@@ -136,9 +136,10 @@ class MLXAudioWhisperSTTHandler(BaseSTTHandler):
         assert isinstance(vad_audio.audio, np.ndarray), "Audio must be a numpy array"
         audio_input = vad_audio.audio.astype(np.float32)
 
-        # Copy decoding options; the session's language policy remains authoritative.
+        # Copy decoding options; the handler owns language policy and single-result mode.
         gen_kwargs = {"verbose": False, **self.gen_kwargs}
         gen_kwargs.pop("language", None)
+        gen_kwargs.pop("stream", None)
 
         # Add language if specified
         selected = vad_audio.runtime_config.selected_language if vad_audio.runtime_config else None

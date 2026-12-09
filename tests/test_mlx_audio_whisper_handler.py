@@ -219,7 +219,12 @@ def test_forced_language_is_authoritative_and_passed_to_generate():
 
 def test_process_passes_generation_options_without_mutating_them():
     handler = make_handler(start_language="en", result=FakeResult("Hello.", "en"))
-    options = {"initial_prompt": "Acme terminology.", "language": "fr", "verbose": False}
+    options = {
+        "initial_prompt": "Acme terminology.",
+        "language": "fr",
+        "stream": True,
+        "verbose": False,
+    }
     handler.gen_kwargs = options.copy()
 
     run(handler)
