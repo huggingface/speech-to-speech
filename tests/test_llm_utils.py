@@ -296,6 +296,8 @@ def test_sentence_tokenization_preserves_complete_emphasis_pairs() -> None:
         ("本当ですか！？すごいですね。", ["本当ですか！？", "すごいですね。"]),
         ("नमन। आप कैसे हैं? मैं ठीक हूँ।", ["नमन।", "आप कैसे हैं?", "मैं ठीक हूँ।"]),
         ("مرحبا؟ كيف حالك؟ أنا بخير.", ["مرحبا؟", "كيف حالك؟", "أنا بخير."]),
+        ("میں ٹھیک ہوں۔ آپ کیسے ہیں؟ شکریہ۔", ["میں ٹھیک ہوں۔", "آپ کیسے ہیں؟", "شکریہ۔"]),
+        ("قال: «هل الموعد غداً؟» نعم، بالتأكيد.", ["قال: «هل الموعد غداً؟»", "نعم، بالتأكيد."]),
         ("Hello. How are you? 你好。再见。", ["Hello.", "How are you?", "你好。", "再见。"]),
         # Closing quotes and brackets stay with the sentence they close.
         ('他说："今天很好。"然后走了。', ['他说："今天很好。"', "然后走了。"]),
@@ -335,7 +337,19 @@ def test_sentence_tokenization_leaves_unmatched_markdown_to_punkt(text: str) -> 
     assert sent_tokenize_preserving_markdown_code(text, sent_tokenize) == [text]
 
 
-@pytest.mark.parametrize("text", ["كيف حالك؟", "नमन।", "॥", "ｺﾝﾆﾁﾊ｡"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "كيف حالك؟",
+        "مرحبا، كيف حالك؛ هل تريد المتابعة؟",
+        "الجرعة ٣٫٥ ملغ بنسبة ١٢٫٥٪ لعدد ١٠٬٥٠٠ عينة.",
+        "قال: «نعم، هذا صحيح».",
+        "میں ٹھیک ہوں۔ شکریہ۔",
+        "नमन।",
+        "॥",
+        "ｺﾝﾆﾁﾊ｡",
+    ],
+)
 def test_remove_unspeechable_keeps_arabic_devanagari_and_halfwidth_terminators(text: str) -> None:
     assert remove_unspeechable(text) == text
 
