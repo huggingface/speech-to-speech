@@ -50,8 +50,6 @@ services:
       - http://llama:8080/v1
       - --responses_api_api_key
       - ""
-      - --init_chat_role
-      - system
       - --init_chat_prompt
       - "You are a helpful assistant"
     expose:
