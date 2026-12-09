@@ -1287,7 +1287,7 @@ def test_generation_continues_while_ordered_tool_output_is_pending():
 
 def test_responses_api_timing_logs_only_text_chunks():
     handler = object.__new__(ResponsesApiModelHandler)
-    handler._times = [0.01]
+    handler._last_time = 0.01
 
     assert handler.timing_log_level == logging.INFO
     assert handler.should_log_timing(LLMResponseChunk(text="Hello."))

@@ -1342,3 +1342,36 @@ def test_pocket_farsi_model_cli_routes_to_setup():
     assert args.tts_backend.config["voice"] == "/voices/farsi.wav"
     assert args.tts_backend.config["temperature"] == 0.3
     assert args.tts_backend.config["eos_threshold"] == -2.0
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(None, False), ("reject", False), ("auto", True), ("skip", ValueError)]
+)
+def test_unsupported_stt_language_policy_reaches_the_service(monkeypatch, value, expected):
+    argv = ["--stt", "openai", "--tts", "chatTTS", "--stt_supported_languages", "en", "es"]
+    args = parse_arguments(argv if value is None else [*argv, "--stt_unsupported_language", value])
+    prepare_all_args(args)
+    monkeypatch.setattr(
+        s2s_pipeline,
+        "_build_handlers",
+        lambda **kwargs: [SimpleNamespace(), SimpleNamespace(model="m"), *[SimpleNamespace() for _ in range(4)]],
+    )
+
+    def build():
+        return s2s_pipeline._build_pipeline_unit(
+            index=0,
+            stop_event=Event(),
+            module_kwargs=args.module_kwargs,
+            vad_handler_kwargs=args.vad_handler_kwargs,
+            stt_backend=args.stt_backend,
+            llm_backend=args.llm_backend,
+            tts_backend=args.tts_backend,
+        )
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="stt_unsupported_language"):
+            build()
+        return
+    unit = build()
+    assert unit.service.stt_unsupported_language_auto is expected
+    assert unit.service.stt_supported_languages == {"en", "es"}

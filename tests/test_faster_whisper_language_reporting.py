@@ -231,7 +231,7 @@ def test_segment_text_is_joined_and_stripped(handler_module):
 
 def test_timing_logs_only_final_transcriptions(handler_module):
     handler = make_handler(handler_module)
-    handler._times = [0.01]
+    handler._last_time = 0.01
 
     final = run(handler)
     audio = vad_audio()

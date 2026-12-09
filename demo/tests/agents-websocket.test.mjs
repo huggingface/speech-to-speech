@@ -150,6 +150,76 @@ test("RealtimeSession covers the core GA flow over the stock WebSocket transport
   assert.deepEqual(toolState.toolOutputs, ["result:sdk"]);
 });
 
+test("RealtimeSession carries a reply on after a false interruption", async (t) => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+
+  const transport = new sdk.OpenAIRealtimeWebSocket({ useInsecureApiKey: true });
+  const { session, events: rawEvents, errors } = makeSession(sdk, transport, SDK_CONFIG);
+  const audio = [];
+  session.on("audio", (event) => audio.push(event));
+
+  await session.connect({ apiKey: "test-key", url: server.ws });
+  t.after(() => session.close());
+  await waitFor(() => rawEvents.some((event) => event.type === "session.updated"));
+
+  // Recovery is opt-in per session, as an extension of turn_detection.
+  const updatesBefore = rawEvents.filter((event) => event.type === "session.updated").length;
+  transport.sendEvent({
+    type: "session.update",
+    session: {
+      type: "realtime",
+      audio: {
+        input: { turn_detection: { type: "server_vad", interrupt_response: true, min_interruption_words: 2 } },
+      },
+    },
+  });
+  await waitFor(() => rawEvents.filter((event) => event.type === "session.updated").length > updatesBefore);
+
+  // Five seconds of reply, so nearly all of it is still unplayed when the noise starts.
+  await post(server.http, "/test/start-audio?seconds=5");
+  await waitFor(() => audio.length > 0);
+  const firstResponse = rawEvents.find((event) => event.type === "response.created").response.id;
+  await post(server.http, "/test/noise-start");
+  await waitFor(() => rawEvents.some(
+    (event) => event.type === "response.done" && event.response?.status === "cancelled",
+  ));
+
+  await post(server.http, "/test/noise-end");
+  const transcribed = await waitFor(() => rawEvents.find(
+    (event) => event.type === "conversation.item.input_audio_transcription.completed",
+  ));
+  assert.equal(transcribed.transcript, "Oh.");
+  // The SDK refreshes the dismissed turn's item like any other transcribed user item.
+  const retrieved = await waitFor(() => rawEvents.find(
+    (event) => event.type === "conversation.item.retrieved" && event.item?.id === transcribed.item_id,
+  ));
+  assert.deepEqual(
+    retrieved.item.content.map((part) => [part.type, part.transcript]),
+    [["input_audio", "Oh."]],
+  );
+  await waitFor(() => session.history.some(
+    (item) => item.itemId === transcribed.item_id && item.content?.[0]?.transcript === "Oh.",
+  ));
+
+  // The reply carries on as a new response, and the noise is not answered.
+  const resumed = await waitFor(() => rawEvents.find(
+    (event) => event.type === "response.created" && event.response.id !== firstResponse,
+  ));
+  await waitFor(() => rawEvents.some(
+    (event) => event.type === "response.output_audio.delta" && event.response_id === resumed.response.id,
+  ));
+  await post(server.http, "/test/finish-response");
+  await waitFor(() => rawEvents.some(
+    (event) => event.type === "response.done"
+      && event.response.id === resumed.response.id
+      && event.response.status === "completed",
+  ));
+  assert.equal((await state(server.http)).responseRequests, 0);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rawEvents.filter((event) => event.type === "error"), []);
+});
+
 test("audio asset version propagates to the worklets", async (t) => {
   const browser = await chromium.launch();
   t.after(() => browser.close());

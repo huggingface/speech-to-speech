@@ -56,6 +56,7 @@ from speech_to_speech.LLM.utils import (
     prompt_timezone,
     remove_markdown,
     remove_unspeechable,
+    remove_unspeechable_delta,
     resolve_auto_language,
     sent_tokenize_preserving_markdown_code,
 )
@@ -843,6 +844,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         streaming = self.stream
         cancelled = False
         printable_text = ""
+        previous: str | None = None
         sentence_batch: list[str] = []
 
         def _flush(batch: list[str]) -> Iterator[LLMOut]:
@@ -881,6 +883,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             elif isinstance(event, ToolCall):
                 if state.ending.status != "completed":
                     continue
+                previous = None
                 # Flush any pending spoken text before emitting the tool call.
                 if printable_text.strip():
                     sentence_batch.append(remove_markdown(printable_text.strip()))
@@ -916,7 +919,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                             break
                         yield self._chunk(turn, state, text=event.text)
                     continue
-                new_text = remove_unspeechable(event.text)
+                new_text, previous = remove_unspeechable_delta(event.text, previous)
                 state.clean_text += new_text
                 printable_text += new_text
                 trailing_whitespace = printable_text[len(printable_text.rstrip()) :]

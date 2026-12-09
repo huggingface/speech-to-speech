@@ -20,6 +20,12 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     tts_supported_languages: Optional[list[str]] = option(
         None, "Declare the active TTS model's language coverage, overriding inferred metadata."
     )
+    stt_unsupported_language: str = option(
+        "reject",
+        "What a session gets when it selects a language the STT model does not cover: 'reject' refuses the "
+        "session update; 'auto' applies it with automatic language detection, which session.updated reports. "
+        "'auto' needs --stt_auto_language_supported true or a backend that declares detection.",
+    )
     stt_auto_language_supported: Optional[bool] = option(
         None, "Declare whether the active STT model can select its language automatically."
     )
@@ -103,6 +109,18 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     )
     live_transcription_update_interval: float = option(
         0.5, "Update interval for live transcription in seconds (default: 0.5s = 500ms)"
+    )
+    min_interruption_words: int = option(
+        0,
+        "Transcribed words that make speech during assistant playback a real interruption. Below that, "
+        "the reply carries on after the noise instead of being lost. 1 recovers from turns with no words (a cough, "
+        "a failed transcription); higher values also dismiss shorter utterances, in any language. "
+        "0 (default) disables false-interruption recovery.",
+    )
+    false_interruption_timeout_ms: int = option(
+        2000,
+        "How long (ms) the transcript of speech that interrupted a reply may take once that speech has "
+        "stopped. Past it the interruption stands. Only used when --min_interruption_words > 0. Default is 2000 ms.",
     )
     enable_llm_proxy: bool = option(
         False,
