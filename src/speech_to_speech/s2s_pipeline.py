@@ -193,7 +193,7 @@ def parse_arguments(
     _is_json = len(pipeline_args) == 1 and pipeline_args[0].endswith(".json")
     pipeline_json: dict[str, Any] | None = None
     if _is_json:
-        with open(pipeline_args[0]) as _f:
+        with open(pipeline_args[0], encoding="utf-8") as _f:
             pipeline_json = json.load(_f)
         _mac_preset_enabled = bool(pipeline_json.get("mac_optimal_settings", False))
         _llm_name = pipeline_json.get("llm_backend") or (
