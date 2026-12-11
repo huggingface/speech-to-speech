@@ -24,7 +24,7 @@ from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 logger = logging.getLogger(__name__)
 
 PIPELINE_SAMPLE_RATE = 16000
-OPENAI_REALTIME_BASE_URL = "wss://api.openai.com/v1"
+OPENAI_REALTIME_HOST = "api.openai.com"
 
 
 class StreamingTranscriptionError(RuntimeError):
@@ -308,7 +308,7 @@ def _endpoint_url(base_url: str, model: str, *, include_model_query: bool) -> st
     # Hosted OpenAI transcription sessions select the session type with
     # intent=transcription. A transcription model in the query is rejected as
     # the realtime session model.
-    if split.hostname == "api.openai.com":
+    if split.hostname == OPENAI_REALTIME_HOST:
         query.setdefault("intent", "transcription")
         query.pop("model", None)
     elif include_model_query:
@@ -958,9 +958,10 @@ class StatefulStreamingSTTHandler(BaseSTTHandler):
             model.strip(),
             include_model_query=self.include_model_query,
         )
+        endpoint = urlsplit(endpoint_url)
         if (
             self.protocol_type is OpenAIRealtimeProtocol
-            and urlsplit(endpoint_url).hostname == "api.openai.com"
+            and endpoint.hostname == OPENAI_REALTIME_HOST
             and audio_sample_rate != 24000
         ):
             raise ValueError("Hosted OpenAI Realtime STT requires 24 kHz PCM")
@@ -979,8 +980,14 @@ class StatefulStreamingSTTHandler(BaseSTTHandler):
             language=language.strip() if language else None,
             audio_sample_rate=audio_sample_rate,
         )
-        normalized_endpoint = urlsplit(endpoint_url)._replace(query="", fragment="").geturl()
-        if api_key is None and normalized_endpoint == f"{OPENAI_REALTIME_BASE_URL}/realtime":
+        if (
+            api_key is None
+            and endpoint.scheme == "wss"
+            and endpoint.hostname == OPENAI_REALTIME_HOST
+            and endpoint.path == "/v1/realtime"
+            and endpoint.username is None
+            and endpoint.port in (None, 443)
+        ):
             api_key = os.getenv("OPENAI_API_KEY")
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self._session = _StreamingSession(
