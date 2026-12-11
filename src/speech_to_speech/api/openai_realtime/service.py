@@ -251,6 +251,7 @@ class ConnState(BaseModel):
     in_response: bool = False
     response_pending: bool = False
     pending_response_keys: set[str] = Field(default_factory=set)
+    pending_response_params: dict[str, RealtimeResponseCreateParams] = Field(default_factory=dict)
     closed_response_keys: dict[str, None] = Field(default_factory=dict)
     audio_buffer_has_data: bool = False
     audio_remainder: bytes = b""
@@ -369,18 +370,22 @@ class ConnState(BaseModel):
     # fast or already-buffered generation cannot overtake that lifecycle event.
     response_created_pending_key: str | None = None
 
-    def mark_response_pending(self, response_key: str) -> None:
+    def mark_response_pending(self, response_key: str, response: RealtimeResponseCreateParams | None = None) -> None:
         """Track an implicit response from queueing until its first output."""
         self.closed_response_keys.pop(response_key, None)
         self.pending_response_keys.add(response_key)
+        if response is not None:
+            self.pending_response_params[response_key] = response
         self.response_pending = True
 
     def clear_pending_response(self, response_key: str | None = None) -> None:
         """Clear one queued response, or every queued response on cancellation."""
         if response_key is None:
             self.pending_response_keys.clear()
+            self.pending_response_params.clear()
         else:
             self.pending_response_keys.discard(response_key)
+            self.pending_response_params.pop(response_key, None)
         self.response_pending = bool(self.pending_response_keys)
 
     def close_response_key(self, response_key: str | None) -> None:
@@ -388,14 +393,13 @@ class ConnState(BaseModel):
         if response_key is None:
             self.response_pending = bool(self.pending_response_keys)
             return
-        self.pending_response_keys.discard(response_key)
+        self.clear_pending_response(response_key)
         self.pending_token_usage.pop(response_key, None)
         self.closed_response_keys[response_key] = None
         if response_key == self.detached_response_key:
             self.detached_response_key = None
         while len(self.closed_response_keys) > 128:
             self.closed_response_keys.pop(next(iter(self.closed_response_keys)))
-        self.response_pending = bool(self.pending_response_keys)
 
     @property
     def carries_on_reply(self) -> bool:
@@ -1003,6 +1007,7 @@ class RealtimeService:
         if queue and transcript and cfg.create_response_enabled:
             request = GenerateResponseRequest(
                 runtime_config=cfg,
+                response=cfg.resolve_response_modalities(),
                 language_code=event.language_code,
                 turn_id=event.turn_id,
                 turn_revision=event.turn_revision,
@@ -1014,7 +1019,7 @@ class RealtimeService:
                 turn_id=event.turn_id,
                 turn_revision=event.turn_revision,
             )
-            st.mark_response_pending(request.response_key)
+            st.mark_response_pending(request.response_key, request.response)
             st.last_input_language_code = event.language_code
             queue.put(request)
         else:
@@ -1103,6 +1108,7 @@ class RealtimeService:
             )
             request = GenerateResponseRequest(
                 runtime_config=st.runtime_config,
+                response=st.runtime_config.resolve_response_modalities(),
                 input_item_id=input_item_id,
                 audio=event.audio,
                 audio_sample_rate=event.audio_sample_rate,
@@ -1116,7 +1122,7 @@ class RealtimeService:
                 turn_id=event.turn_id,
                 turn_revision=event.turn_revision,
             )
-            st.mark_response_pending(request.response_key)
+            st.mark_response_pending(request.response_key, request.response)
             queue.put(request)
         return self.audio.resolve_input_terminals(conn_id)
 

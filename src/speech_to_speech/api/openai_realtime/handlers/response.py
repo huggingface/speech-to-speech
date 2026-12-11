@@ -174,6 +174,8 @@ class ResponseHandler(RealtimeBaseHandler):
         ):
             raise RuntimeError("Cannot attach output to a different active response")
         if st.current_response_id is None:
+            if response_key is not None:
+                st.current_response_params = st.pending_response_params.get(response_key, st.current_response_params)
             st.current_response_id = _generate_id("resp")
             st.current_response_key = response_key
             self._start_item(conn_id)
@@ -341,6 +343,7 @@ class ResponseHandler(RealtimeBaseHandler):
         turn_id, turn_revision, speech_stopped_at_s = reference
         request = GenerateResponseRequest(
             runtime_config=st.runtime_config,
+            response=st.runtime_config.resolve_response_modalities(),
             turn_id=turn_id,
             turn_revision=turn_revision,
             speech_stopped_at_s=speech_stopped_at_s,
@@ -444,7 +447,12 @@ class ResponseHandler(RealtimeBaseHandler):
             st.completed_tool_response_keys.pop(origin_response_key, None)
         st.in_response = True
         st.clear_pending_response(request.response_key)
-        st.current_response_params = event.response
+        if event.response is not None and request.response is not None:
+            st.current_response_params = event.response.model_copy(
+                update={"output_modalities": request.response.output_modalities}
+            )
+        else:
+            st.current_response_params = event.response or request.response
         st.current_response_id = _generate_id("resp")
         st.current_response_key = request.response_key
         st.current_response_turn_id = request.turn_id
@@ -1002,7 +1010,7 @@ class ResponseHandler(RealtimeBaseHandler):
         turn_id, turn_revision, speech_stopped_at_s = reference
         request = GenerateResponseRequest(
             runtime_config=cfg,
-            response=event.response,
+            response=cfg.resolve_response_modalities(event.response),
             language_code=language_code,
             turn_id=None if out_of_band else turn_id,
             turn_revision=None if out_of_band else turn_revision,
@@ -1028,7 +1036,7 @@ class ResponseHandler(RealtimeBaseHandler):
             )
         st.in_response = True
         st.clear_pending_response(request.response_key)
-        st.current_response_params = event.response
+        st.current_response_params = request.response
         st.current_response_id = _generate_id("resp")
         st.current_response_key = request.response_key
         st.current_response_turn_id = request.turn_id
@@ -1717,7 +1725,10 @@ class ResponseHandler(RealtimeBaseHandler):
                     st.next_assistant_output_sequence,
                     output_sequence,
                 )
-        wants_audio = response_wants_audio(st.current_response_params)
+        params = st.current_response_params
+        if st.current_response_id is None and event.response_key is not None:
+            params = st.pending_response_params.get(event.response_key, params)
+        wants_audio = response_wants_audio(params)
         meaningful_parts = [
             part
             for part in event.parts

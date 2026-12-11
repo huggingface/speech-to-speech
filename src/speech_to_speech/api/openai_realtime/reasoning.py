@@ -18,7 +18,7 @@ from openai.types.realtime.realtime_response_create_params import RealtimeRespon
 from openai.types.realtime.realtime_transcription_session_create_request import (
     RealtimeTranscriptionSessionCreateRequest,
 )
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field
 
 # The SDK types ``reasoning.effort`` as minimal..xhigh. This server also takes
 # ``none``, which the SDK's models refuse to parse and warn about when dumped.
@@ -28,6 +28,9 @@ from pydantic import BaseModel
 
 
 class SessionRequest(RealtimeSessionCreateRequest):
+    output_modalities: list[Literal["text", "audio"]] | None = Field(
+        default=None, validation_alias=AliasChoices("output_modalities", "modalities")
+    )
     reasoning: Any = None
 
     @classmethod
@@ -54,6 +57,9 @@ class SessionUpdated(SessionUpdatedEvent):
 
 
 class ResponseParams(RealtimeResponseCreateParams):
+    output_modalities: list[Literal["text", "audio"]] | None = Field(
+        default=None, validation_alias=AliasChoices("output_modalities", "modalities")
+    )
     reasoning: Any = None
 
 
