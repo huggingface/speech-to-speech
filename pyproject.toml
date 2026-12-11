@@ -154,6 +154,9 @@ asyncio_mode = "auto"
 required-version = ">=0.13.4"
 package = true
 prerelease = "allow"
+# nemo-toolkit 3.0.0 lets uv's universal resolver backtrack wandb to 0.13.0rc1,
+# whose pathtools dependency cannot build on Python >= 3.12 (no `imp` module).
+constraint-dependencies = ["wandb>=0.17"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
