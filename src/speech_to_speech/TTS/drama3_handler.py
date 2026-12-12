@@ -19,6 +19,8 @@ from speech_to_speech.TTS.openai_compatible_handler import PIPELINE_SAMPLE_RATE,
 
 
 class Drama3TTSHandler(OpenAICompatibleTTSHandler):
+    _hint_rejected_client_voice = False
+
     def setup(  # type: ignore[override]
         self,
         should_listen: Event,

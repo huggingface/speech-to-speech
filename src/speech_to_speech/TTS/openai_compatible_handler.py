@@ -40,7 +40,14 @@ class SpeechRequestCancelled(RuntimeError):
 class SpeechRequestError(RuntimeError):
     """Sanitized HTTP/protocol failure safe to log or surface."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
+
+# Statuses servers commonly use to refuse a request over a bad parameter such as the voice.
+_VOICE_REJECTION_STATUS_CODES = frozenset({400, 404, 422})
+_VOICE_NAME_MAX_CHARS = 64
 _SPEECH_STREAM_DONE = object()
 _SPEECH_STREAM_QUEUE_MAXSIZE = 2
 _SPEECH_STREAM_POLL_INTERVAL_S = 0.025
@@ -173,7 +180,10 @@ class HttpSpeechOperation:
                 try:
                     response.raise_for_status()
                 except httpx2.HTTPStatusError as exc:
-                    raise SpeechRequestError(f"speech server returned HTTP {exc.response.status_code}") from exc
+                    status_code = exc.response.status_code
+                    raise SpeechRequestError(
+                        f"speech server returned HTTP {status_code}", status_code=status_code
+                    ) from exc
                 self._validate_content_type(response)
                 async for chunk in response.aiter_bytes():
                     if self._cancelled.is_set():
@@ -303,6 +313,8 @@ class OpenAICompatibleTTSHandler(BaseTTSHandler):
     """Client handler for POST /v1/audio/speech with cancellable audio streaming."""
 
     _print_assistant_text = False
+    # The rejected-voice hint names the --openai_tts_* flags, so subclasses with their own options opt out.
+    _hint_rejected_client_voice = True
 
     def setup(
         self,
@@ -451,6 +463,7 @@ class OpenAICompatibleTTSHandler(BaseTTSHandler):
         operation: HttpSpeechOperation | None = None
         source_chunks: Iterator[bytes] | None = None
         decoded_chunks: Iterator[np.ndarray] | None = None
+        voice: str | dict[str, str] | None = None
 
         def record_first_provider_audio() -> None:
             timer.first_provider_audio()
@@ -516,7 +529,7 @@ class OpenAICompatibleTTSHandler(BaseTTSHandler):
         except SpeechRequestCancelled:
             logger.info("OpenAI-compatible TTS request cancelled")
         except Exception as exc:
-            message = str(exc) if isinstance(exc, SpeechRequestError) else "speech request failed"
+            message = self._failure_message(exc, voice)
             logger.error("OpenAI-compatible TTS failed: %s", message, exc_info=True)
             if not cancel_check():
                 with self._operation_lock:
@@ -544,6 +557,27 @@ class OpenAICompatibleTTSHandler(BaseTTSHandler):
                 with self._operation_lock:
                     if self._active_operation is operation:
                         self._active_operation = None
+
+    def _failure_message(self, exc: Exception, voice: str | dict[str, str] | None) -> str:
+        if not isinstance(exc, SpeechRequestError):
+            return "speech request failed"
+        message = str(exc)
+        if (
+            self._hint_rejected_client_voice
+            and exc.status_code in _VOICE_REJECTION_STATUS_CODES
+            and not self.voice_override
+            and voice is not None
+            and voice != self.voice
+        ):
+            name = voice if isinstance(voice, str) else voice["id"]
+            if len(name) > _VOICE_NAME_MAX_CHARS:
+                name = f"{name[:_VOICE_NAME_MAX_CHARS]}..."
+            # Only a hint: the status code alone does not prove that the voice caused the rejection.
+            message += (
+                f" for client voice {name!r} (hint: the server may not know this voice; "
+                "see --openai_tts_voice and --openai_tts_voice_override)"
+            )
+        return message
 
     @staticmethod
     def _response_identity(

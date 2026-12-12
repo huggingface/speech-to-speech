@@ -659,6 +659,139 @@ def test_openai_tts_invalid_custom_voice_emits_failure(monkeypatch):
     assert failure.response_key == "response-1"
 
 
+_REJECTED_VOICE_HINT = (
+    "(hint: the server may not know this voice; see --openai_tts_voice and --openai_tts_voice_override)"
+)
+
+
+def _failed_message(handler: OpenAICompatibleTTSHandler, tts_input: TTSInput) -> str:
+    assert list(handler.process(tts_input)) == []
+    failure = handler.queue_out.get_nowait()
+    assert isinstance(failure, ResponseFailedEvent)
+    return failure.message
+
+
+def _server_rejects_request(status_code: int | None) -> None:
+    if status_code is None:
+        _FakeSpeechOperation.startup_error = tts_module.SpeechRequestError("speech request timed out")
+    else:
+        _FakeSpeechOperation.startup_error = tts_module.SpeechRequestError(
+            f"speech server returned HTTP {status_code}", status_code=status_code
+        )
+
+
+def _rejecting_voice_handler(
+    monkeypatch, status_code: int | None, voice_override: str | None = None
+) -> OpenAICompatibleTTSHandler:
+    handler = _voice_override_handler(monkeypatch, voice_override)
+    _reset_fake_speech_operation()
+    _server_rejects_request(status_code)
+    return handler
+
+
+@pytest.mark.parametrize(("source", "voice"), [("response", "Aiden"), ("session", "Ryan")])
+def test_openai_tts_rejected_client_voice_names_voice_and_flags(monkeypatch, source, voice):
+    handler = _rejecting_voice_handler(monkeypatch, 400)
+
+    message = _failed_message(handler, _voice_inputs()[source])
+
+    assert message == f"speech server returned HTTP 400 for client voice '{voice}' {_REJECTED_VOICE_HINT}"
+
+
+def test_openai_tts_rejected_client_custom_voice_id_is_named(monkeypatch):
+    handler = _rejecting_voice_handler(monkeypatch, 400)
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": {"id": "voice_custom"}}})
+
+    message = _failed_message(handler, TTSInput(text="Hello", response=response))
+
+    assert message == f"speech server returned HTTP 400 for client voice 'voice_custom' {_REJECTED_VOICE_HINT}"
+
+
+@pytest.mark.parametrize(
+    ("status_code", "hinted"),
+    [(400, True), (404, True), (422, True), (401, False), (403, False), (429, False), (500, False), (None, False)],
+)
+def test_openai_tts_voice_hint_only_for_rejection_statuses(monkeypatch, status_code, hinted):
+    handler = _rejecting_voice_handler(monkeypatch, status_code)
+
+    message = _failed_message(handler, _voice_inputs()["response"])
+
+    assert ("client voice" in message) is hinted
+    assert ("--openai_tts_voice_override" in message) is hinted
+
+
+@pytest.mark.parametrize("source", ["none", "same_as_configured"])
+def test_openai_tts_rejected_configured_voice_keeps_plain_message(monkeypatch, source):
+    handler = _rejecting_voice_handler(monkeypatch, 400)
+    tts_inputs = _voice_inputs()
+    tts_inputs["same_as_configured"] = TTSInput(
+        text="Hello",
+        response=RealtimeResponseCreateParams(audio={"output": {"voice": "configured"}}),
+    )
+
+    assert _failed_message(handler, tts_inputs[source]) == "speech server returned HTTP 400"
+    assert _FakeSpeechOperation.instances[0].payload["voice"] == "configured"
+
+
+def test_openai_tts_voice_override_rejection_keeps_plain_message(monkeypatch):
+    handler = _rejecting_voice_handler(monkeypatch, 400, voice_override="narrator")
+
+    assert _failed_message(handler, _voice_inputs()["response"]) == "speech server returned HTTP 400"
+    assert _FakeSpeechOperation.instances[0].payload["voice"] == "narrator"
+
+
+def test_openai_tts_rejected_client_voice_name_is_escaped_and_truncated(monkeypatch):
+    handler = _rejecting_voice_handler(monkeypatch, 400)
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": "bad\nvoice" + "x" * 200}})
+
+    message = _failed_message(handler, TTSInput(text="Hello", response=response))
+
+    assert "\n" not in message
+    assert message.startswith("speech server returned HTTP 400 for client voice 'bad\\nvoice" + "x" * 55 + "...'")
+
+
+def test_openai_tts_drama3_does_not_hint_at_openai_voice_flags(monkeypatch):
+    handler = _openai_tts_handler(monkeypatch, backend="drama3")
+    _server_rejects_request(400)
+
+    assert _failed_message(handler, _voice_inputs()["session"]) == "speech server returned HTTP 400"
+
+
+def test_openai_tts_rejected_client_voice_keeps_provider_body_out_of_logs_and_events(monkeypatch, caplog):
+    provider_detail = "provider-secret-detail"
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return tts_module.httpx2.Response(
+            400,
+            headers={"Content-Type": "application/json"},
+            json={"error": {"message": f"voice 'alloy' not found, {provider_detail}"}},
+            request=request,
+        )
+
+    client = tts_module.httpx2.AsyncClient(transport=tts_module.httpx2.MockTransport(respond))
+    monkeypatch.setattr(tts_module.httpx2, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(OpenAICompatibleTTSHandler, "warmup", lambda self: None)
+    handler = OpenAICompatibleTTSHandler(
+        Event(),
+        queue_in=Queue(),
+        queue_out=Queue(),
+        setup_args=(Event(),),
+        setup_kwargs={"voice": "configured", "blocksize": 512},
+    )
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": "alloy"}})
+
+    with caplog.at_level("ERROR"):
+        message = _failed_message(handler, TTSInput(text="Hello", response=response))
+
+    assert requests[0]["voice"] == "alloy"
+    assert message == f"speech server returned HTTP 400 for client voice 'alloy' {_REJECTED_VOICE_HINT}"
+    assert provider_detail not in message
+    assert provider_detail not in caplog.text
+    assert "client voice 'alloy'" in caplog.text
+
+
 def _wav_payload(samples, *, unknown_length):
     encoded = io.BytesIO()
     wavfile.write(encoded, 24000, np.arange(samples, dtype=np.int16))

@@ -41,6 +41,8 @@ class MiniMaxTTSHandler(OpenAICompatibleTTSHandler):
     HTTP speech adapter. No model download or paid warmup request is needed.
     """
 
+    _hint_rejected_client_voice = False
+
     # Provider setup options differ; processing and transport hooks are shared.
     def setup(  # type: ignore[override]
         self,
