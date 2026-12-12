@@ -26,7 +26,7 @@ class ZeroGPULLMHandler(BaseLanguageModelHandler):
     def _generate(self, chat, language_code, gen, ctx, runtime_config=None, response=None):
         messages = chat.to_transformers_chat()
         ids = self.tokenizer.apply_chat_template(
-            messages, tokenize=True, add_generation_prompt=True, enable_thinking=False
+            messages, tokenize=True, add_generation_prompt=True, enable_thinking=self.enable_thinking
         )
         ctx.input_tokens += len(ids if isinstance(ids, list) else ids["input_ids"])
         aborted = Event()
@@ -37,7 +37,9 @@ class ZeroGPULLMHandler(BaseLanguageModelHandler):
                 return True
             return self._check_stop(gen, ctx)
 
-        source = runtime.tokens(messages, self.gen_kwargs, cancelled=cancelled)
+        gen_kwargs = dict(self.gen_kwargs)
+        gen_kwargs["enable_thinking"] = self.enable_thinking
+        source = runtime.tokens(messages, gen_kwargs, cancelled=cancelled)
         if ctx.prefetch_transaction is not None:
             ctx.prefetch_transaction.register_abort(aborted.set)
         tracker = active_turn_latency_tracker()
