@@ -70,6 +70,9 @@ speech-to-speech serve \
 Available preset voices include:
 `alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`.
 
+With `--pocket_tts_language spanish` or `german`, numbers are spelled out before synthesis
+(`number_spelling.py`), because those checkpoints cannot read digits.
+
 For Persian speech, see the [Pocket TTS Farsi v2 setup](../../../README.md#pocket-tts-farsi-v2).
 Select `--pocket_tts_model_name mehdi-hf/pocket-tts-farsi-v2` and provide reference
 audio with `--pocket_tts_voice`. This requires the author's Pocket TTS fork and
