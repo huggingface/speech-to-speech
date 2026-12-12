@@ -5,6 +5,7 @@ are written, nested BaseModels recurse without clobbering siblings, and
 explicit None clears a previously-set value.
 """
 
+import pytest
 from openai.types.realtime import RealtimeSessionCreateRequest
 from openai.types.realtime.session_update_event import SessionUpdateEvent
 
@@ -78,6 +79,30 @@ class TestApplySessionUpdate:
             )
         )
         assert cfg.session.audio.input.turn_detection is None
+
+    @pytest.mark.parametrize("audio", [None, {"input": None}, {"output": None}])
+    def test_explicit_none_audio_keeps_audio_structure(self, audio):
+        """``"audio": null`` clears the audio settings but leaves no ``None`` behind."""
+        cfg = RuntimeConfig()
+        cfg.apply_session_update(
+            _parse_session(
+                audio={
+                    "input": {"turn_detection": {"type": "server_vad", "interrupt_response": False}},
+                    "output": {"voice": "coral"},
+                },
+            )
+        )
+        assert cfg.interrupt_response_enabled is False
+
+        cfg.apply_session_update(_parse_session(audio=audio))
+
+        assert cfg.session.audio is not None
+        assert cfg.session.audio.input is not None
+        assert cfg.session.audio.output is not None
+        if audio is None or "input" in audio:
+            assert cfg.interrupt_response_enabled is True
+        if audio is None or "output" in audio:
+            assert cfg.session.audio.output.voice is None
 
     def test_nested_sibling_preserved(self):
         """Updating audio.output.voice must not touch audio.input.turn_detection."""
