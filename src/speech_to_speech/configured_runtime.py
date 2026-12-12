@@ -311,6 +311,16 @@ def _build_runtime(arguments: dict[str, ParsedArguments], stop_event: Event) -> 
     return result
 
 
+def _resolve_server_api_key(configured: str | None) -> str | None:
+    """Resolve the key serve requires before any model loads; local's loopback client sends none."""
+    from speech_to_speech.api.openai_realtime.auth import resolve_api_key
+
+    try:
+        return resolve_api_key(configured)
+    except ValueError:
+        raise ConfigurationError("The server API key is empty or uses characters clients cannot send.") from None
+
+
 def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local: bool = False) -> ConfiguredRuntime:
     """Publish one definition through a server, with an optional loopback client."""
     _validate_counts(config)
@@ -318,13 +328,14 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
         raise ConfigurationError("Serving requires exactly one selected pipeline definition.")
     client_config = build_configured_client(config, local=True) if local else None
     arguments = _adapt(config)
+    args = next(iter(arguments.values()))
+    api_key = None if local else _resolve_server_api_key(args.realtime_server_kwargs.api_key)
     result = _build_runtime(arguments, stop_event)
     try:
         from speech_to_speech.api.openai_realtime.audio_client import RealtimeAudioClient
         from speech_to_speech.api.openai_realtime.server import RealtimeServer
         from speech_to_speech.s2s_pipeline import build_llm_proxy_config
 
-        args = next(iter(arguments.values()))
         event = result._events[0]
         result.server = RealtimeServer(
             stop_event=event,
@@ -335,6 +346,7 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
             if args.module_kwargs.enable_llm_proxy
             else None,
             warm_auto_language_detector=not local,
+            api_key=api_key,
         )
         result._resources.append(result.server)
         result._handlers.append(result.server)
