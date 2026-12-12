@@ -53,6 +53,7 @@ import subprocess
 import sys
 import time
 import wave
+from collections import Counter
 from pathlib import Path
 
 import httpx2
@@ -212,6 +213,7 @@ async def consume_until_response_done(
         "transcript_in": "",
         "transcript_out": "",
         "error": None,
+        "response_status": None,
     }
     deadline = time.monotonic() + response_timeout_s
     while time.monotonic() < deadline:
@@ -236,6 +238,13 @@ async def consume_until_response_done(
             if transcript:
                 info["transcript_out"] = transcript
         elif t == "response.done":
+            response = event.get("response")
+            status = response.get("status") if isinstance(response, dict) else None
+            if status not in ("completed", "failed", "cancelled", "incomplete"):
+                status = "invalid_status"
+            info["response_status"] = status
+            if status != "completed":
+                info["error"] = f"response_{status}"
             return info
         elif t == "error":
             info["error"] = event.get("error", {}).get("message", "error event")
@@ -300,6 +309,7 @@ async def run_client(
         "rejected": False,
         "completed": 0,
         "errors": 0,
+        "response_errors": Counter(),
         "error_msg": None,
     }
 
@@ -400,6 +410,8 @@ async def run_client(
                                 )
                                 log_f.write(f"[turn {turn_idx + 1}/{args.turns}] ERROR: {info['error']}\n\n")
                                 summary["errors"] += 1
+                                if info["response_status"] is not None:
+                                    summary["response_errors"][info["response_status"]] += 1
                             else:
                                 summary["completed"] += 1
                                 logger.info(
@@ -498,8 +510,16 @@ async def run_all(args: argparse.Namespace) -> None:
     n_rej = sum(1 for s in summaries if s["rejected"])
     n_err = sum(1 for s in summaries if s["error_msg"] and not s["rejected"])
     total_turns = sum(s["completed"] for s in summaries)
-    logger.info(f"=> {n_ok} successful clients, {n_rej} rejected, {n_err} errored")
+    total_errors = sum(s["errors"] for s in summaries)
+    response_errors: Counter[str] = Counter()
+    for summary in summaries:
+        response_errors.update(summary["response_errors"])
+    logger.info(f"=> {n_ok} clients without session errors, {n_rej} rejected, {n_err} errored")
     logger.info(f"=> {total_turns} total turns completed across pool")
+    logger.info(f"=> {total_errors} total turn errors across pool")
+    if response_errors:
+        counts = " ".join(f"{status}={count}" for status, count in sorted(response_errors.items()))
+        logger.info(f"=> Non-completed response statuses across pool: {counts}")
 
 
 def main() -> None:
