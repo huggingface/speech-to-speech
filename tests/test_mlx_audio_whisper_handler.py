@@ -215,6 +215,22 @@ def test_forced_language_is_authoritative_and_passed_to_generate():
     assert result.language_code == "de"
 
 
+def test_process_passes_generation_options_without_mutating_them():
+    handler = make_handler(start_language="en", result=FakeResult("Hello.", "en"))
+    options = {
+        "initial_prompt": "Acme terminology.",
+        "language": "fr",
+        "stream": True,
+        "verbose": False,
+    }
+    handler.gen_kwargs = options.copy()
+
+    run(handler)
+
+    assert handler.model.calls == [{"initial_prompt": "Acme terminology.", "language": "en"}]
+    assert handler.gen_kwargs == options
+
+
 def test_session_language_overrides_setup_without_mutating_it():
     handler = make_handler(start_language="de", result=FakeResult("Hola.", "es"))
     config = RuntimeConfig(
