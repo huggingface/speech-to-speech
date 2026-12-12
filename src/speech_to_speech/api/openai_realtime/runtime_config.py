@@ -72,6 +72,17 @@ def validate_false_interruption(params: Any, *, transcribes_speech: bool = True)
     return None
 
 
+def validate_vad_threshold(params: Any) -> str | None:
+    """Validate the optional activation threshold for server VAD."""
+    td = _turn_detection_of(params)
+    if _turn_detection_value(td, "type") != "server_vad":
+        return None
+    threshold = _turn_detection_value(td, "threshold")
+    if threshold is not None and (not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1):
+        return "turn_detection.threshold must be a number between 0 and 1."
+    return None
+
+
 def resolve_reasoning_effort(runtime_config: Any, response: Any = None) -> str | None:
     """Effective per-request effort: ``response.create`` overrides the session.
 
