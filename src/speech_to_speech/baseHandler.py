@@ -38,6 +38,10 @@ class BaseHandler(Generic[InT, OutT]):
     The cleanup method handles stopping the handler, and PIPELINE_END is placed in the output queue.
     """
 
+    # Longest an idle worker waits on an empty queue before re-checking stop_event
+    # when nobody called wake(), for example after a bare stop_event.set().
+    IDLE_POLL_S = 1.0
+
     def __init__(
         self,
         stop_event: Event,
@@ -120,6 +124,14 @@ class BaseHandler(Generic[InT, OutT]):
         """Forward ordered events, allowing downstream stages to flush audio first."""
         yield event
 
+    def wake(self) -> None:
+        """Wake a worker blocked on an empty input queue so it re-checks ``stop_event``.
+
+        Call this after setting ``stop_event``. ``PIPELINE_END`` is consumed as a stop
+        signal by the run loop, and the queue is unbounded, so this never blocks.
+        """
+        self.queue_in.put(PIPELINE_END)
+
     def run(self) -> None:
         try:
             self._run_loop()
@@ -136,8 +148,9 @@ class BaseHandler(Generic[InT, OutT]):
         pending_history: EndOfResponse | None = None
         while not self.stop_event.is_set():
             try:
-                # Use timeout to check stop_event periodically
-                item = self.queue_in.get(timeout=0.1)
+                # Idle safety net only. Producers wake the queue when work arrives and
+                # wake() wakes it on shutdown, so a long timeout avoids idle spinning.
+                item = self.queue_in.get(timeout=self.IDLE_POLL_S)
             except Empty:
                 continue
 
