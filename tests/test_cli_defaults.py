@@ -1,3 +1,4 @@
+import functools
 import json
 import sys
 from types import SimpleNamespace
@@ -773,6 +774,22 @@ def test_additive_config_api_preserves_flat_json_contract(tmp_path):
     assert args.llm_backend.config["stream"] is False
     with pytest.raises(ValueError, match="existing flat JSON interface"):
         load_config(path)
+
+
+@pytest.mark.parametrize(
+    "prompt", ["Réponds toujours en français.", "日本語で答えてください。"], ids=["french", "japanese"]
+)
+def test_flat_json_config_is_read_as_utf8(prompt, tmp_path, monkeypatch):
+    path = tmp_path / "legacy.json"
+    config = {"stt": "openai", "llm_backend": "chat-completions", "tts": "openai", "init_chat_prompt": prompt}
+    path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+    # Linux defaults to UTF-8 and would hide a missing encoding, so give this module's open() Windows' cp1252
+    # default. A read through another API (e.g. Path.read_text) bypasses this; only Windows would then catch it.
+    monkeypatch.setattr("speech_to_speech.s2s_pipeline.open", functools.partial(open, encoding="cp1252"), raising=False)
+
+    args = parse_arguments([str(path)])
+
+    assert args.llm_backend.config["init_chat_prompt"] == prompt
 
 
 @pytest.fixture
