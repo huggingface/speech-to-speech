@@ -126,13 +126,7 @@ def _generate_id(prefix: str) -> str:
 
 
 def int2float(sound: np.ndarray) -> np.ndarray:
-    """
-    Taken from https://github.com/snakers4/silero-vad
-    """
-
-    abs_max = np.abs(sound).max(initial=0)
-    sound = sound.astype("float32")
-    if abs_max > 0:
-        sound *= 1 / 32768
-    sound = sound.squeeze()  # depends on the use case
-    return sound
+    """Convert signed 16-bit PCM to float32 (adapted from https://github.com/snakers4/silero-vad)."""
+    sound = sound.astype(np.float32)
+    sound *= 1 / 32768
+    return sound.squeeze()

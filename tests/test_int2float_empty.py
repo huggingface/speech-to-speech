@@ -1,4 +1,4 @@
-"""Empty PCM chunks must not crash the VAD conversion helper."""
+"""PCM conversion and empty chunk handling for the VAD."""
 
 from queue import Queue
 from threading import Event
@@ -17,6 +17,15 @@ def test_int2float_accepts_empty_input():
     result = int2float(np.array([], dtype=np.int16))
     assert result.dtype == np.float32
     assert result.size == 0
+
+
+def test_int2float_scales_negative_full_scale_independently_of_chunk_boundaries():
+    samples = np.array([-32768, 0, -16384, 32767], dtype=np.int16)
+    chunks = np.concatenate([int2float(samples[:2]), int2float(samples[2:])])
+
+    assert chunks.dtype == np.float32
+    np.testing.assert_array_equal(chunks, [-1.0, 0.0, -0.5, 32767 / 32768])
+    np.testing.assert_array_equal(chunks, int2float(samples))
 
 
 class _RecordingVADModel(_FakeVADModel):
