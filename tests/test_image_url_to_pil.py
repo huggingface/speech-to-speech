@@ -6,7 +6,7 @@ import pytest
 import safehttpx
 from PIL import Image
 
-from speech_to_speech.LLM.utils import image_url_to_pil
+from speech_to_speech.LLM.utils import HF_DOMAIN_WHITELIST, image_url_to_pil
 
 
 def _png_bytes() -> bytes:
@@ -34,7 +34,33 @@ def test_url_is_fetched_with_safehttpx(monkeypatch):
     monkeypatch.setattr(safehttpx, "get_sync", fake_get_sync)
     image = image_url_to_pil("https://example.com/image.png")
     assert image.size == (2, 3)
-    assert calls == [("https://example.com/image.png", {"timeout": 10, "follow_redirects": True})]
+    assert calls == [
+        (
+            "https://example.com/image.png",
+            {"domain_whitelist": HF_DOMAIN_WHITELIST, "timeout": 10, "follow_redirects": True},
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://huggingface.co/datasets/org/repo/resolve/main/image.png",
+        "https://cdn-lfs.hf.co/repos/image.png",
+    ],
+)
+def test_hugging_face_hosts_skip_the_public_address_check(monkeypatch, url):
+    def fail(*args, **kwargs):
+        raise AssertionError("a Hugging Face host must not be resolved for validation")
+
+    # Even if the host would resolve to an internal address, as it can inside
+    # Hugging Face infrastructure, the URL is fetched.
+    monkeypatch.setattr(safehttpx, "resolve_public_ips", fail, raising=False)
+    monkeypatch.setattr(safehttpx, "validate_url", fail)
+    real_client = httpx2.Client
+    local = httpx2.MockTransport(lambda request: httpx2.Response(200, content=_png_bytes()))
+    monkeypatch.setattr(httpx2, "Client", lambda transport=None: real_client(transport=local))
+    assert image_url_to_pil(url).size == (2, 3)
 
 
 @pytest.mark.parametrize(
