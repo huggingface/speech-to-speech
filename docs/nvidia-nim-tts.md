@@ -81,7 +81,6 @@ URL, voice, or language fails immediately with the NIM's error message.
 | `--nvidia_nim_tts_timeout_s` | `30` | Total timeout for one synthesis request. |
 | `--nvidia_nim_tts_api_key` | unset | Sent as `Authorization: Bearer ...`, for NVIDIA-hosted endpoints. |
 | `--nvidia_nim_tts_voice_override` | unset | Always send this voice and ignore client-requested voices. |
-| `--nvidia_nim_tts_fix_date_commas` | `true` | Drop the comma in `Month D, YYYY` so the NIM does not speak it as "sil"; see [Troubleshooting](#troubleshooting). |
 | `--nvidia_nim_tts_max_chars` | auto | Split text longer than this; auto is 450 for Chatterbox voices, else 1,800. See [Limits](#limits). |
 
 ## Voices and emotional styles
@@ -98,7 +97,7 @@ The available speakers and emotions depend on the deployed model; use
 
 Realtime clients may request a voice per session or response. A requested voice
 is used only if it looks like a NIM voice name (`Magpie-...` or
-`Model.LOCALE.Speaker[.Emotion]`). Other names, such as the Qwen3-TTS speakers
+`Model.LOCALE.Speaker[.Emotion]`) and is not a zero-shot voice. Other names, such as the Qwen3-TTS speakers
 sent by clients built for the default backend, are replaced by
 `--nvidia_nim_tts_voice` with one INFO log per session.
 `--nvidia_nim_tts_voice_override` ignores client voices entirely.
@@ -116,10 +115,9 @@ order. By default the limit is 450 characters when the configured voice
 contains `Chatterbox` and 1,800 otherwise, leaving headroom for normalisation.
 Cancelling a response stops all of its remaining pieces.
 
-SSML input (text that starts with `<speak` and ends with `</speak>`) is sent
-whole when it fits. Longer SSML is split by its text only: each piece is sent as
-its own `<speak>...</speak>` document without the inner tags, and a warning is
-logged that pronunciation tags were removed to fit the limit.
+SSML input (text that starts with `<speak` and ends with `</speak>`) is never
+split, since a tag cannot span two requests; SSML over the NIM limit is rejected
+by the NIM.
 
 ## Zero-shot voices
 
@@ -127,21 +125,8 @@ Magpie TTS Zeroshot needs an audio prompt, which this backend does not send yet.
 A voice or voice override containing `Zeroshot` fails at startup with a
 `ValueError`; use a Magpie Multilingual or Chatterbox voice instead.
 
-## Troubleshooting
+## Errors
 
-### Dates are spoken with "sil"
-
-Some NIM text normalisers (seen with Magpie TTS Multilingual NIM 26.10)
-verbalise the comma between a day and a year as the pause token "sil", and the
-voice speaks it: "November 4, 2026" comes out as "November fourth sil twenty
-twenty six". This is the same bug as
-[NeMo-Speech.cpp #18](https://github.com/NVIDIA/NeMo-Speech.cpp/issues/18),
-fixed in NeMo-Speech.cpp 0.3.0 but still present in the NIM's normaliser.
-
-`--nvidia_nim_tts_fix_date_commas` (on by default) drops only that comma before
-the text is sent, so "Wednesday, November 4, 2026" becomes
-"Wednesday, November 4 2026" and "Nov. 4th, 2026" becomes "Nov. 4th 2026". It
-matches English month names and three-letter abbreviations followed by a day
-and a year from 1900 to 2099; all other commas are left alone. Pass
-`--nvidia_nim_tts_fix_date_commas false` if your NIM handles these dates
-correctly.
+The NIM's error body can echo the input text, so it is included in error
+messages and logs only with `--log_transcripts`; otherwise only the HTTP status
+and the body length are shown.

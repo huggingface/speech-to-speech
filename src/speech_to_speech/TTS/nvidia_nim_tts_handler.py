@@ -13,9 +13,10 @@ import httpx2
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.pipeline.cancel_scope import CancelScope
-from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
-from speech_to_speech.pipeline.messages import EndOfResponse
+from speech_to_speech.pipeline.handler_types import TTSOut
+from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.TTS.openai_compatible_handler import (
     HttpSpeechOperation,
     OpenAICompatibleTTSHandler,
@@ -32,21 +33,7 @@ _ERROR_BODY_MAX_CHARS = 500
 _NIM_VOICE_PATTERN = re.compile(r"^[\w-]+\.[a-z]{2,3}-[a-z]{2,4}\.[\w-]+(\.[\w-]+)?$", re.IGNORECASE)
 _CJK_SENTENCE_END = "。！？"
 _SENTENCE_BOUNDARY = re.compile(rf"(?<=[.!?])\s+|(?<=[{_CJK_SENTENCE_END}])\s*")
-_SSML = re.compile(r"^<speak\b[^>]*>(.*)</speak>$", re.DOTALL)
-_SSML_TAG = re.compile(r"<[^>]*>")
-_SSML_WRAPPER_CHARS = len("<speak></speak>")
-_MONTH = (
-    r"(?:January|February|March|April|May|June|July|August|September|October|November|December"
-    r"|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
-)
-_DATE_DAY_YEAR_COMMA = re.compile(
-    rf"\b({_MONTH}\.?\s+\d{{1,2}}(?:st|nd|rd|th)?),\s*((?:19|20)\d{{2}})\b", re.IGNORECASE
-)
-
-
-def fix_date_commas(text: str) -> str:
-    """Drop the day-year comma in 'Month D, YYYY', which some NIM normalisers speak as 'sil'."""
-    return _DATE_DAY_YEAR_COMMA.sub(r"\1 \2", text)
+_SSML = re.compile(r"^<speak\b[^>]*>.*</speak>$", re.DOTALL)
 
 
 def is_nim_voice(voice: str) -> bool:
@@ -83,26 +70,6 @@ def is_ssml(text: str) -> bool:
     return bool(_SSML.match(text.strip()))
 
 
-def split_ssml(text: str, max_chars: int = NIM_SPLIT_CHARS) -> list[str]:
-    """Send SSML whole if it fits; otherwise split its text into separate ``<speak>`` documents.
-
-    Inner tags are dropped from split pieces, since a tag cannot span two requests.
-    Entities such as ``&amp;`` are kept as written.
-    """
-    text = text.strip()
-    if len(text) <= max_chars:
-        return [text]
-    match = _SSML.match(text)
-    if match is None:
-        raise ValueError("not an SSML <speak> document")
-    plain = " ".join(_SSML_TAG.sub(" ", match.group(1)).split())
-    logger.warning(
-        "NVIDIA NIM TTS split a long SSML document; pronunciation tags were removed to fit the %d-character limit",
-        max_chars,
-    )
-    return [f"<speak>{piece}</speak>" for piece in split_text(plain, max_chars - _SSML_WRAPPER_CHARS)]
-
-
 def is_zeroshot(name: str) -> bool:
     return "zeroshot" in name.lower()
 
@@ -119,11 +86,12 @@ class NvidiaNimSpeechOperation(HttpSpeechOperation):
     async def _raise_for_status(self, response: httpx2.Response) -> None:
         if response.is_success:
             return
+        # Error bodies can echo the input text, so they follow the transcript logging policy.
         body = " ".join((await response.aread()).decode("utf-8", errors="replace").split())
-        if len(body) > _ERROR_BODY_MAX_CHARS:
-            body = body[:_ERROR_BODY_MAX_CHARS] + "..."
         message = f"NVIDIA NIM TTS returned HTTP {response.status_code}"
-        raise SpeechRequestError(f"{message}: {body}" if body else message)
+        if body:
+            message = f"{message}: {transcript_for_log(body[:_ERROR_BODY_MAX_CHARS])}"
+        raise SpeechRequestError(message)
 
     def _validate_content_type(self, response: httpx2.Response) -> None:
         media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
@@ -139,9 +107,10 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
 
     Voice resolution: ``voice_override`` always wins. Otherwise a voice requested
     by a realtime client is used only when it looks like a NIM voice name
-    (``Magpie-...`` or ``Model.LOCALE.Speaker[.Emotion]``). Clients built for the
-    default Qwen3-TTS backend send names such as ``Aiden``, which the NIM rejects,
-    so those fall back to the configured voice with one INFO log per session.
+    (``Magpie-...`` or ``Model.LOCALE.Speaker[.Emotion]``) and is not a zero-shot
+    voice. Clients built for the default Qwen3-TTS backend send names such as
+    ``Aiden``, which the NIM rejects, so those fall back to the configured voice
+    with one INFO log per session.
     """
 
     # Provider setup options differ; processing and transport hooks are shared.
@@ -156,7 +125,6 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
         timeout_s: float = 30.0,
         api_key: str | None = None,
         voice_override: str | None = None,
-        fix_date_commas: bool = True,
         max_chars: int | None = None,
         blocksize: int = 512,
         cancel_scope: CancelScope | None = None,
@@ -167,23 +135,22 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
             raise ValueError("NVIDIA NIM sample rate must be > 0")
         if not isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("NVIDIA NIM timeout must be finite and > 0")
-        if max_chars is not None and max_chars <= _SSML_WRAPPER_CHARS:
-            raise ValueError(f"NVIDIA NIM max chars must be > {_SSML_WRAPPER_CHARS}")
-        voice_override = voice_override.strip() if voice_override and voice_override.strip() else None
+        if max_chars is not None and max_chars <= 0:
+            raise ValueError("NVIDIA NIM max chars must be > 0")
         if is_zeroshot(voice) or (voice_override and is_zeroshot(voice_override)):
             raise ValueError("Magpie Zeroshot needs an audio prompt, which this backend does not send yet")
         self._ignored_voice_logged = False
-        self.fix_date_commas = fix_date_commas
         self.max_chars = max_chars or default_max_chars(voice, voice_override)
         # The parent stream flag describes a vLLM-specific request extension;
-        # here it only selects the NIM endpoint in _make_operation below. The
-        # parent warms up with its voice, so an override is passed in for that.
+        # here it only selects the NIM endpoint in _make_operation below.
+        # api_key "" (not None) keeps OPENAI_API_KEY from being forwarded.
         super().setup(
             should_listen,
             base_url=base_url,
             api_key=api_key or "",
             model="nvidia-nim",
-            voice=voice_override or voice,
+            voice=voice,
+            voice_override=voice_override,
             language=language,
             response_format="pcm" if stream else "wav",
             sample_rate=sample_rate,
@@ -194,42 +161,22 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
             speculative_turns=speculative_turns,
             gen_kwargs=gen_kwargs,
         )
-        self.voice = voice
-        self.voice_override = voice_override
-        if voice_override:
-            logger.info(
-                "NVIDIA NIM TTS voice override active: %s (client-requested voices are ignored)", voice_override
-            )
-        self.endpoint_url = self._nim_endpoint_url()
 
-    def _nim_endpoint_url(self) -> str:
-        return f"{self.base_url}/v1/audio/{'synthesize_online' if self.stream else 'synthesize'}"
-
-    def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
-        if isinstance(tts_input, EndOfResponse):
-            yield from super().process(tts_input)
-            return
-        if self.fix_date_commas:
-            text = fix_date_commas(tts_input.text)
-            if text != tts_input.text:
-                tts_input = tts_input.model_copy(update={"text": text})
+    def _synthesize_input(self, tts_input: TTSInput) -> Iterator[TTSOut]:
         pieces = self._split(tts_input.text)
         if len(pieces) <= 1:
-            if pieces and pieces[0] != tts_input.text:
-                tts_input = tts_input.model_copy(update={"text": pieces[0]})
-            yield from super().process(tts_input)
+            yield from super()._synthesize_input(tts_input)
             return
         # One generation for all pieces, so a cancel during any piece stops the rest.
         update: dict[str, Any] = {}
         if tts_input.cancel_generation is None and self.cancel_scope is not None:
             update["cancel_generation"] = self.cancel_scope.generation
         for piece in pieces:
-            yield from super().process(tts_input.model_copy(update={**update, "text": piece}))
+            yield from super()._synthesize_input(tts_input.model_copy(update={**update, "text": piece}))
 
     def _split(self, text: str) -> list[str]:
-        if is_ssml(text):
-            return split_ssml(text, self.max_chars)
-        if len(text.strip()) <= self.max_chars:
+        # SSML is sent whole: tags cannot span two requests.
+        if is_ssml(text) or len(text.strip()) <= self.max_chars:
             return [text]
         return split_text(text, self.max_chars)
 
@@ -259,7 +206,7 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
         use_setup_language: bool = True,
     ) -> HttpSpeechOperation:
         return NvidiaNimSpeechOperation(
-            endpoint_url=self._nim_endpoint_url(),
+            endpoint_url=f"{self.base_url}/v1/audio/{'synthesize_online' if self.stream else 'synthesize'}",
             api_key=self.api_key or None,
             payload=self._request_payload(text=text, voice=voice),
             timeout_s=self.timeout,
@@ -267,10 +214,10 @@ class NvidiaNimTTSHandler(OpenAICompatibleTTSHandler):
         )
 
     def _resolve_voice(self, runtime_config: RuntimeConfig | None, response: Any) -> str | dict[str, str]:
-        if self.voice_override:
-            return self.voice_override
         requested = super()._resolve_voice(runtime_config, response)
-        if isinstance(requested, str) and is_nim_voice(requested):
+        if self.voice_override or (
+            isinstance(requested, str) and is_nim_voice(requested) and not is_zeroshot(requested)
+        ):
             return requested
         if requested != self.voice and not self._ignored_voice_logged:
             logger.info(

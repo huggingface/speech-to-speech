@@ -17,6 +17,7 @@ from openai.types.realtime.realtime_response_create_params import RealtimeRespon
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.backend_registry import TTS_BACKENDS, HandlerContext, create_backend_handler
+from speech_to_speech.pipeline import transcript_logging
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.events import ResponseFailedEvent
 from speech_to_speech.pipeline.messages import TTSInput
@@ -25,7 +26,6 @@ from speech_to_speech.s2s_pipeline import parse_arguments, prepare_all_args
 from speech_to_speech.TTS.nvidia_nim_tts_handler import (
     NvidiaNimTTSHandler,
     SpeechRequestError,
-    fix_date_commas,
     split_text,
 )
 
@@ -101,11 +101,8 @@ def test_streaming_pcm_across_odd_chunk_boundaries(monkeypatch, fragment, sample
     requests = _audio_transport(monkeypatch, lambda request: _pcm_body(samples, fragment), "application/octet-stream")
     chunks = list(_handler().process(TTSInput(text="Hello")))
     assert str(requests[-1].url) == "http://localhost:9000/v1/audio/synthesize_online"
-    assert all(chunk.dtype == np.int16 and chunk.shape == (512,) for chunk in chunks)
-    output = np.concatenate(chunks)
-    assert len(output) == ((sample_count + 511) // 512) * 512
-    np.testing.assert_array_equal(output[:sample_count], samples)
-    assert np.all(output[sample_count:] == 0)
+    assert all(chunk.dtype == np.int16 and chunk.shape == (512,) for chunk in chunks[:-1])
+    np.testing.assert_array_equal(np.concatenate(chunks), samples)
 
 
 def test_offline_wav_is_parsed(monkeypatch):
@@ -121,7 +118,7 @@ def test_offline_wav_is_parsed(monkeypatch):
 def test_offline_wav_is_resampled_to_pipeline_rate(monkeypatch):
     _audio_transport(monkeypatch, lambda request: _wav_body(np.zeros(22050), sample_rate=22050))
     chunks = list(_handler(stream=False, sample_rate=22050).process(TTSInput(text="Hello")))
-    assert sum(chunk.size for chunk in chunks) == ((16000 + 511) // 512) * 512
+    assert sum(chunk.size for chunk in chunks) == 16000
 
 
 def test_form_fields_and_no_auth_header_without_key(monkeypatch):
@@ -305,6 +302,13 @@ def test_zeroshot_voice_fails_at_setup(monkeypatch, kwargs):
     assert requests == []
 
 
+def test_zeroshot_client_voice_falls_back_to_configured_voice(monkeypatch):
+    requests = _audio_transport(monkeypatch)
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": "Magpie-Zeroshot.EN-US.Speaker"}})
+    assert list(_handler().process(TTSInput(text="Hello", response=response)))
+    assert _form(requests[-1])[b"voice"] == b"Magpie-Multilingual.EN-US.Aria"
+
+
 def test_short_ssml_is_sent_untouched(monkeypatch):
     requests = _audio_transport(monkeypatch)
     text = '<speak>Hello <break time="300ms"/> <phoneme alphabet="ipa" ph="wɝld">world</phoneme>.</speak>'
@@ -313,60 +317,17 @@ def test_short_ssml_is_sent_untouched(monkeypatch):
     assert _form(requests[-1])[b"text"].decode() == text
 
 
-@pytest.mark.parametrize(("sentences", "requests_expected"), [(40, 1), (80, 2)])
-def test_long_ssml_is_split_into_valid_speak_documents(monkeypatch, caplog, sentences, requests_expected):
+def test_long_ssml_is_sent_whole(monkeypatch):
     requests = _audio_transport(monkeypatch)
-    body = " ".join(
-        f'Sentence {i} has a <break time="200ms"/> pause and <say-as interpret-as="characters">abc</say-as> &amp; more.'
-        for i in range(sentences)
-    )
+    body = " ".join(f'Sentence {i} has a <break time="200ms"/> pause &amp; more.' for i in range(80))
     text = f'<speak version="1.0">{body}</speak>'
     assert len(text) > 1800
-    with caplog.at_level(logging.WARNING, logger="speech_to_speech.TTS.nvidia_nim_tts_handler"):
-        assert list(_handler().process(TTSInput(text=text)))
-    texts = [_form(request)[b"text"].decode() for request in requests[1:]]
-    assert len(texts) == requests_expected
-    assert all(len(piece) <= 1800 for piece in texts)
-    assert all(re.fullmatch(r"<speak>[^<>]+</speak>", piece) for piece in texts)
-    assert all(piece[len("<speak>")].strip() and piece[-len("</speak>") - 1] == "." for piece in texts)
-    assert "Sentence 0 has a pause and abc &amp; more." in texts[0]
-    assert any("pronunciation tags were removed" in record.message for record in caplog.records)
-
-
-@pytest.mark.parametrize(
-    ("text", "expected"),
-    [
-        ("November 4, 2026", "November 4 2026"),
-        ("October 29, 2026", "October 29 2026"),
-        ("November 4th, 2026", "November 4th 2026"),
-        ("November 4 2026", "November 4 2026"),
-        ("Nov. 4th, 2026", "Nov. 4th 2026"),
-        ("Wednesday, November 4, 2026", "Wednesday, November 4 2026"),
-        ("Dec 1, 1999", "Dec 1 1999"),
-        ("We meet on Jan. 2nd, 2030, at noon.", "We meet on Jan. 2nd 2030, at noon."),
-    ],
-)
-def test_fix_date_commas_drops_day_year_comma(text, expected):
-    assert fix_date_commas(text) == expected
-
-
-@pytest.mark.parametrize(
-    "text",
-    ["Hello, world", "4, 5, 6", "In 2026, we shipped it.", "Route 66, 2026 edition", "November 4, 2150"],
-)
-def test_fix_date_commas_leaves_other_commas(text):
-    assert fix_date_commas(text) == text
-
-
-@pytest.mark.parametrize(("enabled", "sent"), [(True, b"Today is November 4 2026."), (False, None)])
-def test_date_comma_fix_in_form_field(monkeypatch, enabled, sent):
-    text = "Today is November 4, 2026."
-    requests = _audio_transport(monkeypatch)
-    assert list(_handler(fix_date_commas=enabled).process(TTSInput(text=text)))
-    assert _form(requests[-1])[b"text"] == (sent or text.encode())
+    assert list(_handler().process(TTSInput(text=text)))
+    assert [_form(request)[b"text"].decode() for request in requests[1:]] == [text]
 
 
 def test_http_400_body_is_surfaced(monkeypatch):
+    monkeypatch.setattr(transcript_logging, "_log_transcripts", True)
     calls = []
 
     def respond(request):
@@ -390,7 +351,15 @@ def test_http_400_body_is_surfaced(monkeypatch):
     assert "Voice Magpie-Multilingual.EN-US.Nobody not found" in failure.message
 
 
+def test_error_body_is_hidden_unless_transcripts_are_logged(monkeypatch):
+    monkeypatch.setattr(transcript_logging, "_log_transcripts", False)
+    _transport(monkeypatch, lambda request: httpx2.Response(503, text="cannot say: secret words", request=request))
+    with pytest.raises(SpeechRequestError, match=r"^NVIDIA NIM TTS returned HTTP 503: chars=24$"):
+        _handler()
+
+
 def test_warmup_failure_surfaces_body(monkeypatch):
+    monkeypatch.setattr(transcript_logging, "_log_transcripts", True)
     _transport(monkeypatch, lambda request: httpx2.Response(503, text="model not ready", request=request))
     with pytest.raises(SpeechRequestError, match="HTTP 503: model not ready"):
         _handler()
@@ -431,14 +400,12 @@ def test_cli_registry_builds_handler(monkeypatch):
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
     assert args.tts_backend.spec is TTS_BACKENDS["nvidia_nim"]
     handler = create_backend_handler(args.tts_backend, context)
     assert isinstance(handler, NvidiaNimTTSHandler)
     assert handler.voice == "Magpie-Multilingual.EN-US.Aria.Happy"
     assert (handler.language, handler.sample_rate, handler.stream) == ("en-US", 22050, True)
-    assert handler.fix_date_commas is True
     assert handler.max_chars == 1800
     assert handler.cancel_scope is context.cancel_scope
     assert handler.speculative_turns is context.speculative_turns

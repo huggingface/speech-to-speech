@@ -48,10 +48,6 @@ class NvidiaNimTTSHandlerArguments:
         default=None,
         metadata={"help": "If set, always send this voice to the NIM and ignore voices requested by realtime clients."},
     )
-    nvidia_nim_tts_fix_date_commas: bool = field(
-        default=True,
-        metadata={"help": "Work around NIM text normalisers that speak the comma in 'Month D, YYYY' as 'sil'."},
-    )
     nvidia_nim_tts_max_chars: Optional[int] = field(
         default=None,
         metadata={
