@@ -41,7 +41,7 @@ dependencies = [
     "pydantic>=2.0",
     "PyYAML>=6,<7",
     "rich>=13.0",
-    "safehttpx>=0.3.0",
+    "safehttpx>=0.2.2",
     "scipy>=1.10.0",
     "sounddevice==0.5.3; platform_system == 'Darwin'",
     "sounddevice>=0.5.0; platform_system != 'Darwin'",
