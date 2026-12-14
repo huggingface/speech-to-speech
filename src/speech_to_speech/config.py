@@ -25,6 +25,7 @@ _MODULE_SELECTORS = {"stt", "llm_backend", "tts"}
 _MODULE_PIPELINE = {
     "stt_supported_languages",
     "tts_supported_languages",
+    "tts_level_target_db",
     "stt_auto_language_supported",
     "stt_unsupported_language",
     "tts_auto_language_supported",
@@ -377,6 +378,9 @@ def _check_composition(
     bypass = stage_blocks["stt"]["backend"] == "none"
     if bypass and not capabilities.supports_audio_input:
         _error(document, ("pipelines", name, "stages", "llm"), "STT bypass requires an audio-input LLM backend.")
+    target = options.get("tts_level_target_db")
+    if target is not None and not _is_env(target) and not -50 <= target <= -1:
+        _error(document, (*path, "tts_level_target_db"), "Target must be between -50 and -1 dBFS.")
     model = options.get("diarization_model_name")
     diarization = options.get("diarization")
     active = (not _is_env(model) and bool(model)) or diarization is True

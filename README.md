@@ -311,6 +311,14 @@ response, while a smaller value starts sooner but is more sensitive to jitter.
 This setting only controls the packaged Python client's speakers; browser and
 other Realtime clients manage their own playback buffers.
 
+For uneven TTS volume, add `--tts_level_target_db -15` to `serve` or `local`
+(or set `tts_level_target_db: -15` in the pipeline's YAML `options`). This is
+off by default. It tracks speech RMS, not perceived loudness, and resets for
+each synthesized text chunk. Targets range from -50 to -1 dBFS. Gain changes
+smoothly between -2 and +9 dB, so very quiet audio may not reach the target.
+Blocks below -50 dBFS pass through unchanged. A soft limiter keeps sample
+peaks at or below -1 dBFS.
+
 By default, user speech interrupts the assistant: the server cancels the
 response and the packaged client drops the audio it has queued. Pass
 `talk --no-interrupt-response` or `local --local_audio_interrupt_response false`

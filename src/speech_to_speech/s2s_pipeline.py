@@ -343,6 +343,9 @@ def apply_torch_num_threads(module_kwargs: ModuleArguments) -> None:
 
 def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSelection) -> None:
     validate_torch_num_threads(module_kwargs.torch_num_threads)
+    target = module_kwargs.tts_level_target_db
+    if target is not None and not -50 <= target <= -1:
+        raise ValueError("--tts_level_target_db must be between -50 and -1 dBFS.")
     for kind in ("stt", "tts"):
         declared = getattr(module_kwargs, f"{kind}_supported_languages")
         if declared is not None:
@@ -563,6 +566,8 @@ def _build_handlers(
         tts_backend,
         tts_context,
     )
+    if module_kwargs.tts_level_target_db is not None:
+        tts.tts_level_target_db = module_kwargs.tts_level_target_db
 
     if resource_ledger is not None:
         resource_ledger.append(tts)

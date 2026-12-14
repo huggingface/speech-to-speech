@@ -17,6 +17,9 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     stt_supported_languages: Optional[list[str]] = option(
         None, "Declare the active STT model's language coverage, overriding inferred metadata."
     )
+    tts_level_target_db: Optional[float] = option(
+        None, "Level synthesized speech toward this RMS target in dBFS (-50 to -1). Off by default."
+    )
     tts_supported_languages: Optional[list[str]] = option(
         None, "Declare the active TTS model's language coverage, overriding inferred metadata."
     )

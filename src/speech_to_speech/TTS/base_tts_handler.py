@@ -11,6 +11,7 @@ from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.turn_latency import TTSResponseTimer, TurnLatencyStore
+from speech_to_speech.TTS.leveler import SpeechLeveler
 from speech_to_speech.utils.mlx_lock import suspend_mlx_lock
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
     cancel_scope: CancelScope | None = None
     turn_latency_store: TurnLatencyStore | None = None
     speculative_turns: SpeculativeTurnTracker | None = None
+    tts_level_target_db: float | None = None
     _print_assistant_text: bool = True
     _active_tts_input: TTSInput | None = None
     _active_timer: TTSResponseTimer | None = None
@@ -51,6 +53,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         self._active_tts_input = tts_input
         self._active_timer = None
 
+        leveler = SpeechLeveler(self.tts_level_target_db) if self.tts_level_target_db is not None else None
         gen = self._synthesize_input(tts_input)
         try:
             first_audio = True
@@ -62,7 +65,7 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
                     timer = self._active_timer
                     e2e_s = timer.commit() if timer is not None else None
                     self._on_first_audio_committed(tts_input, timer, e2e_s)
-                yield output
+                yield leveler.process(output) if leveler is not None else output
         finally:
             close = getattr(gen, "close", None)
             if close is not None:
