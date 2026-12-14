@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import numpy as np
 import pytest
 from huggingface_hub.errors import HfHubHTTPError
@@ -33,7 +33,7 @@ def kokoro_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     monkeypatch.setitem(sys.modules, "kokoro", SimpleNamespace(KPipeline=FakePipeline))
     monkeypatch.setattr(kokoro_handler, "platform", "linux")
     monkeypatch.setattr(KokoroTTSHandler, "warmup", lambda self: None)
-    monkeypatch.setattr(kokoro_handler.console, "print", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("speech_to_speech.pipeline.console.console.print", lambda *_args, **_kwargs: None)
     return calls
 
 
@@ -93,7 +93,7 @@ def voice_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatc
         SimpleNamespace(load_model=lambda _: SimpleNamespace(_get_pipeline=get_pipeline)),
     )
     monkeypatch.setattr(KokoroTTSHandler, "warmup", lambda self: None)
-    monkeypatch.setattr(kokoro_handler.console, "print", lambda *args, **kwargs: None)
+    monkeypatch.setattr("speech_to_speech.pipeline.console.console.print", lambda *args, **kwargs: None)
     handler = KokoroTTSHandler.__new__(KokoroTTSHandler)
     handler.setup(Event(), device="mps" if request.param == "mlx" else "cpu", lang_code="a", voice="af_heart")
     calls["loaded"].clear()
@@ -201,7 +201,7 @@ def voice_audio_backend(voice_backend, monkeypatch):
         if voice.endswith(suffix):
             Path(voice).read_bytes()
         elif not all(part in available for part in voice.split(",")):
-            response = httpx.Response(404, request=httpx.Request("GET", "https://huggingface.co/missing"))
+            response = httpx2.Response(404, request=httpx2.Request("GET", "https://huggingface.co/missing"))
             raise HfHubHTTPError(f"Missing voice {voice}", response=response)
         load_voice(self, voice)
 

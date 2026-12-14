@@ -79,8 +79,8 @@ def rtc_configuration_from_env() -> Optional[RTCConfiguration]:
 class PcmResampler:
     """Stateful mono/s16 resampler around av.AudioResampler.
 
-    One instance per direction per session: the libswresample filter state
-    carries across calls, so 20 ms frames resample without the boundary
+    The libswresample filter state carries across calls within a stream,
+    so 20 ms frames resample without the boundary
     artifacts a stateless per-chunk resample would introduce. Also downmixes
     multi-channel input (browser Opus is typically stereo) to mono.
     """
@@ -89,7 +89,7 @@ class PcmResampler:
         self._resampler = av.AudioResampler(format="s16", layout="mono", rate=target_rate)
         self._pts = 0
 
-    def resample_frame(self, frame: av.AudioFrame) -> bytes:
+    def resample_frame(self, frame: av.AudioFrame | None) -> bytes:
         out = bytearray()
         for resampled in self._resampler.resample(frame):
             out += resampled.to_ndarray().tobytes()
@@ -208,8 +208,8 @@ def _configure_audio_sender(sender: RTCRtpSender, track: PipelineAudioTrack) -> 
 
     aiortc has no public hook for encoded timestamps or sender-report clocks.
     Keep the adaptation on this sender; retain its codec, RTP history, RTCP
-    scheduling and shutdown. These hooks exist in aiortc 1.9 through 1.15;
-    pyproject caps aiortc below 1.16 until a newer release is checked.
+    scheduling and shutdown. These hooks match aiortc 1.17; pyproject pins
+    aiortc below 1.18 until a newer release is checked.
     """
     next_encoded_frame = sender._next_encoded_frame
     send_rtcp = sender._send_rtcp
@@ -219,13 +219,13 @@ def _configure_audio_sender(sender: RTCRtpSender, track: PipelineAudioTrack) -> 
     report_counts = (0, 0)
     last_sr: tuple[int, float] | None = None
 
-    async def next_audio_frame(codec: RTCRtpCodecParameters) -> RTCEncodedFrame | None:
+    async def next_audio_frame(codec: RTCRtpCodecParameters, source: MediaStreamTrack) -> RTCEncodedFrame | None:
         nonlocal last_timestamp, timestamp_origin, clock_rate
         if timestamp_origin is None and last_timestamp is not None:
             # The previous packet has been sent before this read starts.
             timestamp_origin = (getattr(sender, "_RTCRtpSender__rtp_timestamp") - last_timestamp) & 0xFFFFFFFF
         clock_rate = codec.clockRate
-        encoded = await next_encoded_frame(codec)
+        encoded = await next_encoded_frame(codec, source)
         if encoded is not None:
             if track._frame_generation != track._generation:
                 # An interruption happened while the executor encoded this frame.
@@ -250,7 +250,8 @@ def _configure_audio_sender(sender: RTCRtpSender, track: PipelineAudioTrack) -> 
                 packet.sender_info.rtp_timestamp = (
                     timestamp_origin + int((time.monotonic() - track._start) * clock_rate)
                 ) & 0xFFFFFFFF
-                last_sr = ((packet.sender_info.ntp_timestamp >> 16) & 0xFFFFFFFF, time.time())
+                # aiortc measures round-trip time against time.monotonic().
+                last_sr = ((packet.sender_info.ntp_timestamp >> 16) & 0xFFFFFFFF, time.monotonic())
             report_counts = (report_counts[1], count)
             # aiortc updates these before calling _send_rtcp. Keep RTT replies
             # matched to the actual most recent SR, even when sending an RR.
@@ -258,7 +259,7 @@ def _configure_audio_sender(sender: RTCRtpSender, track: PipelineAudioTrack) -> 
             setattr(sender, "_RTCRtpSender__lsr_time", None if last_sr is None else last_sr[1])
         await send_rtcp(packets)
 
-    sender._next_encoded_frame = next_audio_frame  # type: ignore[method-assign]
+    sender._next_encoded_frame = next_audio_frame  # type: ignore[method-assign,assignment]
     sender._send_rtcp = send_audio_rtcp  # type: ignore[method-assign]
 
 
@@ -388,6 +389,13 @@ class WebRTCSession(SessionTransport):
     # ── SessionTransport interface ────────────────
 
     async def send_events(self, events: list[ServerEvent]) -> None:
+        for event in events:
+            if event.type == "response.done":
+                if event.response.status == "cancelled":
+                    self.discard_pending_audio()
+                else:
+                    self._track.write(self._out_resampler.resample_frame(None))
+                    self._out_resampler = PcmResampler(WEBRTC_SAMPLE_RATE)
         dc = self._dc
         if dc is None or dc.readyState != "open":
             return
@@ -410,13 +418,18 @@ class WebRTCSession(SessionTransport):
             session_id,
             response_key,
             len(pcm) // 2,
+            pcm,
         )
         if events:
             await self.send_events(events)
         self._track.write(self._out_resampler.resample_pcm(pcm, PIPELINE_SAMPLE_RATE))
 
+    def has_pending_audio(self) -> bool:
+        return not self._closed and self._track.readyState == "live" and self._track.buffered_bytes > 0
+
     def discard_pending_audio(self) -> float:
         unplayed_ms = self._track.buffered_bytes / 2 / WEBRTC_SAMPLE_RATE * 1000
+        self._out_resampler = PcmResampler(WEBRTC_SAMPLE_RATE)
         self._track.clear()
         if self._sender is not None:
             # Drop codec lookahead too, so interrupted speech cannot reappear

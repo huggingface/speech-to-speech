@@ -57,7 +57,7 @@ import { LocalVad } from "./ws/local-vad.js";
 import { normalizeReasoningEffort } from "./ui/reasoning.js";
 
 export const AUDIO_SAMPLE_RATE = 24_000;
-export const AUDIO_WORKLET_VERSION = "reasoning-language-20261110";
+export const AUDIO_WORKLET_VERSION = "language-fallback-20261208";
 export const DEFAULT_PLAYBACK_BUFFER_MS = 0;
 const MIC_CHUNK_MS = 40;
 // Retrieves the client sends to learn what an interrupted reply left in history.
@@ -124,6 +124,11 @@ export class S2sRealtimeClient extends EventTarget {
     super();
     this.options = options;
     this._tools = options.tools ?? [];
+    /** @type {({code: string}[] | null | undefined)[]} */
+    this._selectableLanguages = [];
+    /** @type {string | null} */
+    this._reportedLanguage = null;
+    this._sttDetectsLanguage = false;
     this._directUrl = options.directUrl ?? "";
     this._sessionUrl = options.sessionUrl
       ? options.sessionUrl
@@ -296,8 +301,8 @@ export class S2sRealtimeClient extends EventTarget {
       throw connectionError(error);
     }
     if (this.options.reasoningEffort !== initialEffort) this.setReasoningEffort(this.options.reasoningEffort);
-    // Send the choice explicitly as well as in the SDK's initial config. This
-    // guarantees it reaches the split pipeline before the first mic frames.
+    // Send the hint before the first mic frames, even if discovery could
+    // not confirm it for the SDK's initial config.
     this._sendLanguageUpdate(this.options.language || "auto");
     if (this.options.transport === "webrtc") this._attachRtcOutput();
     const greeting = this.options.startupGreeting?.trim();
@@ -321,6 +326,8 @@ export class S2sRealtimeClient extends EventTarget {
 
   async _loadLanguageCapabilities(connectUrl) {
     this._autoLanguageSupported = false;
+    this._sttDetectsLanguage = false;
+    this._selectableLanguages = [];
     try {
       const url = new URL(this.options.capabilitiesUrl || connectUrl, globalThis.location?.href);
       url.protocol = url.protocol === "wss:" ? "https:" : url.protocol === "ws:" ? "http:" : url.protocol;
@@ -330,10 +337,14 @@ export class S2sRealtimeClient extends EventTarget {
       const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
       if (!response.ok) return;
       const data = await response.json();
-      this._autoLanguageSupported = Array.isArray(data.pipelines) && data.pipelines.length > 0
-        && data.pipelines.every(pipeline => pipeline.conversation?.session_auto_supported === true);
+      if (!Array.isArray(data.pipelines) || data.pipelines.length === 0) return;
+      this._autoLanguageSupported = data.pipelines.every(pipeline => pipeline.conversation?.session_auto_supported === true);
+      this._selectableLanguages = data.pipelines.map(pipeline => pipeline.conversation?.selectable_languages);
+      // Accepting "auto" only resets a session to the backend's default. Whether the STT
+      // model then detects the language is a separate, declared capability.
+      this._sttDetectsLanguage = data.pipelines.every(pipeline => pipeline.stt?.supports_auto === true);
     } catch {
-      // Older servers and inaccessible discovery endpoints keep backend defaults.
+      // Older servers or cross-origin deployments may lack readable capabilities.
     } finally {
       this.dispatchEvent(new CustomEvent("language-capabilities", {
         detail: { autoSupported: this._autoLanguageSupported },
@@ -341,9 +352,23 @@ export class S2sRealtimeClient extends EventTarget {
     }
   }
 
+  _languageHint(language, allowUnknown = false) {
+    const auto = this._autoLanguageSupported ? "auto" : undefined;
+    if (language === "auto") return auto;
+    // The server can route the connection to any pipeline in the pool.
+    const pipelines = this._selectableLanguages;
+    const known = pipelines.length > 0 && pipelines.every(Array.isArray);
+    const accepts = pipelines.map(languages => Array.isArray(languages)
+      && languages.some(choice => choice?.code === language));
+    // A separate hint can fail harmlessly, so skip it only when every pipeline rejects it.
+    if (allowUnknown) return known && !accepts.some(Boolean) ? auto : language;
+    if (known && accepts.every(Boolean)) return language;
+    if (pipelines.some((languages, index) => Array.isArray(languages) && !accepts[index])) return auto;
+  }
+
   _languageConfig(language) {
-    return language !== "auto" || this._autoLanguageSupported
-      ? { language } : {};
+    const hint = this._languageHint(language);
+    return hint ? { language: hint } : {};
   }
 
   _sessionConfig() {
@@ -706,9 +731,13 @@ export class S2sRealtimeClient extends EventTarget {
           } }));
         }
         break;
-      case "session.updated":
+      case "session.updated": {
         this.dispatchEvent(new CustomEvent("reasoning-updated", { detail: { reasoning: event.session?.reasoning } }));
+        // The server may have replaced a language its STT model does not cover with "auto".
+        const effective = event.session?.audio?.input?.transcription?.language;
+        if (typeof effective === "string") this._reportLanguage(this.options.language || "auto", effective);
         break;
+      }
       case "speech_to_speech.output_audio.visemes": {
         this.dispatchEvent(new CustomEvent("visemes", { detail: event }));
         break;
@@ -938,14 +967,38 @@ export class S2sRealtimeClient extends EventTarget {
     }
   }
 
+  /**
+   * Tell the page which language is in effect, once per change. `fallback` is true when a
+   * selected language runs as "auto", whether this client or the server chose that.
+   * `detection` is true only when every pipeline's STT declares that it detects the language.
+   * @param {string} requested
+   * @param {string} effective
+   */
+  _reportLanguage(requested, effective) {
+    const key = `${requested}>${effective}`;
+    if (key === this._reportedLanguage) return;
+    this._reportedLanguage = key;
+    this.dispatchEvent(new CustomEvent("language-effective", {
+      detail: {
+        requested,
+        effective,
+        fallback: requested !== "auto" && effective === "auto",
+        detection: this._sttDetectsLanguage,
+      },
+    }));
+  }
+
   /** @param {string} language */
   _sendLanguageUpdate(language) {
-    if (language === "auto" && !this._autoLanguageSupported) return;
+    const hint = this._languageHint(language, true);
+    if (!hint) return;
+    this._reportLanguage(language, hint);
+    // An unverified hint can fail without rejecting the audio or agent config.
     this._transport?.sendEvent({
       type: "session.update",
       session: {
         type: "realtime",
-        audio: { input: { transcription: { language } } },
+        audio: { input: { transcription: { language: hint } } },
       },
     });
   }

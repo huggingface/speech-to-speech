@@ -295,7 +295,8 @@ def test_connection_cancellation_survives_blocked_upload_and_session_reuse(
 
 
 class ControlledOperation:
-    def __init__(self, text="final", *, ignore_cancel=False, error=None):
+    def __init__(self, text="final", *, ignore_cancel=False, error=None, language=None):
+        self.language = language
         self.text = text
         self.ignore_cancel = ignore_cancel
         self.error = error
@@ -321,7 +322,7 @@ class ControlledOperation:
                 raise stt_module.TranscriptionRequestCancelled(self.cancel_reason)
             if self.error is not None:
                 raise self.error
-            return stt_module.HttpTranscriptionResult(text=self.text)
+            return stt_module.HttpTranscriptionResult(text=self.text, language=self.language)
         finally:
             self.finished.set()
 
@@ -553,33 +554,30 @@ def test_new_revision_cancels_active_final_before_another_request_arrives(handle
 
 def test_final_cancels_progressive_without_waiting_for_its_result(handler_factory):
     progressive = ControlledOperation("partial", ignore_cancel=True)
-    final = ControlledOperation("final")
+    final = ControlledOperation("final", language="en")
     final.release.set()
     handler = handler_factory(progressive, final)
-    assert list(handler.process(audio("progressive"))) == []
-    assert progressive.started.wait(1)
-    assert list(handler.process(audio())) == []
-    assert progressive.cancelled.wait(1)
-    output = handler.queue_out.get(timeout=1)
-    assert isinstance(output, Transcription)
-    assert output.text == "final"
-    assert not progressive.finished.is_set()
-    progressive.release.set()
-    handler._progressive_thread.join(timeout=1)
-    assert handler.queue_out.empty()
-
-
-def test_final_requests_for_distinct_turns_keep_their_order(handler_factory):
-    first, second = ControlledOperation("first"), ControlledOperation("second")
-    second.release.set()
-    handler = handler_factory(first, second)
-    assert list(handler.process(audio(turn="first"))) == []
-    assert first.started.wait(1)
-    assert list(handler.process(audio(turn="second"))) == []
-    assert not second.started.is_set()
-    first.release.set()
-    outputs = [handler.queue_out.get(timeout=1), handler.queue_out.get(timeout=1)]
-    assert [output.text for output in outputs] == ["first", "second"]
+    worker = Thread(target=handler.run, daemon=True)
+    worker.start()
+    try:
+        handler.queue_in.put(audio("progressive"))
+        assert progressive.started.wait(1)
+        handler.queue_in.put(audio())
+        assert progressive.cancelled.wait(1)
+        output = handler.queue_out.get(timeout=1)
+        assert isinstance(output, Transcription)
+        assert (output.text, output.language_code, output.turn_id, output.turn_revision) == ("final", "en", "turn_1", 0)
+        assert not progressive.finished.is_set()
+        progressive.release.set()
+        handler._progressive_thread.join(timeout=1)
+        assert not handler._progressive_thread.is_alive()
+        assert handler.queue_out.empty()
+    finally:
+        progressive.release.set()
+        handler.stop_event.set()
+        handler.queue_in.put(PIPELINE_END)
+        worker.join(timeout=1)
+    assert not worker.is_alive()
 
 
 def test_pending_final_limit_rejects_overflow_and_preserves_accepted_order(handler_factory):

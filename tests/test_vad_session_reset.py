@@ -54,36 +54,19 @@ def _override_and_end_session(handler: VADHandler) -> None:
     handler.on_session_end()
 
 
-def test_next_session_without_turn_detection_fields_uses_configured_defaults(handler: VADHandler) -> None:
+@pytest.mark.parametrize(
+    "turn_detection,expected",
+    [
+        (_server_vad(), DEFAULTS),
+        (None, DEFAULTS),
+        (_server_vad(silence_duration_ms=800, threshold=0.7), (0.7, SAMPLE_RATE * 800 / 1000)),
+        (_server_vad(silence_duration_ms=300), (0.6, SAMPLE_RATE * 300 / 1000)),
+    ],
+)
+def test_new_session_applies_only_current_overrides(handler, turn_detection, expected):
     _override_and_end_session(handler)
-
-    handler._apply_runtime_turn_detection(_session(_server_vad()))
-
-    assert _settings(handler) == DEFAULTS
-
-
-def test_next_session_without_turn_detection_uses_configured_defaults(handler: VADHandler) -> None:
-    _override_and_end_session(handler)
-
-    handler._apply_runtime_turn_detection(_session())
-
-    assert _settings(handler) == DEFAULTS
-
-
-def test_next_session_repeating_previous_overrides_applies_them(handler: VADHandler) -> None:
-    _override_and_end_session(handler)
-
-    handler._apply_runtime_turn_detection(_session(_server_vad(silence_duration_ms=800, threshold=0.7)))
-
-    assert _settings(handler) == (0.7, SAMPLE_RATE * 800 / 1000)
-
-
-def test_next_session_overriding_one_field_keeps_the_other_default(handler: VADHandler) -> None:
-    _override_and_end_session(handler)
-
-    handler._apply_runtime_turn_detection(_session(_server_vad(silence_duration_ms=300)))
-
-    assert _settings(handler) == (0.6, SAMPLE_RATE * 300 / 1000)
+    handler._apply_runtime_turn_detection(_session(turn_detection))
+    assert _settings(handler) == expected
 
 
 def test_partial_update_within_session_keeps_earlier_overrides(handler: VADHandler) -> None:

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections import deque
 from typing import Protocol
 
 import numpy as np
 import torch
+
+from speech_to_speech.VAD.speech_buffer import SpeechBuffer
 
 _FIRERED_WINDOW_SAMPLES = 400
 _FIRERED_HOP_SAMPLES = 160
@@ -25,7 +26,7 @@ class FireRedStreamer(Protocol):
     def detect_chunk(self, audio_chunk: np.ndarray) -> list[FireRedFrameResult]: ...
 
 
-class FireRedVadIterator:
+class FireRedVadIterator(SpeechBuffer):
     """PCM buffer and prefix pad for VADHandler, driven by FireRed start/end events."""
 
     def __init__(
@@ -42,14 +43,6 @@ class FireRedVadIterator:
 
         self.streamer = streamer
         self.sampling_rate = sampling_rate
-        self.buffer: list[torch.Tensor] = []
-        self.prefix_buffer: list[torch.Tensor] = []
-        self.active_speech_samples = 0
-        self.last_utterance_active_speech_samples = 0
-        self._candidate_speech_samples = 0
-        self._pre_speech_buffer: deque[torch.Tensor] = deque()
-        self._pre_speech_samples = 0
-        self._tail = np.zeros(0, dtype=np.float32)
         self.speech_pad_samples = int(sampling_rate * speech_pad_ms / 1000)
         self._threshold = threshold
         self._min_silence_samples = sampling_rate * min_silence_duration_ms / 1000
@@ -98,41 +91,9 @@ class FireRedVadIterator:
         self._last_speech_frame_end_sample: int | None = None
         self.last_speech_end_sample: int | None = None
         self._tail = np.zeros(0, dtype=np.float32)
-        self.triggered = False
-        self.buffer = []
-        self.prefix_buffer = []
-        self.active_speech_samples = 0
-        self.last_utterance_active_speech_samples = 0
+        self._reset_buffer()
         self._candidate_speech_samples = 0
-        self._pre_speech_buffer.clear()
-        self._pre_speech_samples = 0
         self.streamer.reset()
-
-    def _num_samples(self, chunk: torch.Tensor) -> int:
-        return len(chunk[0]) if chunk.dim() == 2 else len(chunk)
-
-    def _trim_pre_speech_buffer(self, keep_samples: int) -> None:
-        while self._pre_speech_buffer and self._pre_speech_samples > keep_samples:
-            first = self._pre_speech_buffer[0]
-            first_samples = self._num_samples(first)
-            excess = self._pre_speech_samples - keep_samples
-
-            if excess >= first_samples:
-                self._pre_speech_buffer.popleft()
-                self._pre_speech_samples -= first_samples
-                continue
-
-            if first.dim() == 2:
-                self._pre_speech_buffer[0] = first[:, excess:]
-            else:
-                self._pre_speech_buffer[0] = first[excess:]
-            self._pre_speech_samples -= excess
-
-    def _remember_pre_speech(self, chunk: torch.Tensor) -> None:
-        self._pre_speech_buffer.append(chunk)
-        self._pre_speech_samples += self._num_samples(chunk)
-        # Keep unconfirmed speech and the analysis tail even when padding is disabled.
-        self._trim_pre_speech_buffer(max(self.speech_pad_samples, self._candidate_speech_samples + len(self._tail)))
 
     @property
     def pre_speech_samples(self) -> int:
@@ -140,11 +101,6 @@ class FireRedVadIterator:
         if self.triggered:
             return sum(self._num_samples(chunk) for chunk in self.prefix_buffer)
         return self._pre_speech_samples
-
-    def speech_buffer(self) -> list[torch.Tensor]:
-        if not self.prefix_buffer:
-            return list(self.buffer)
-        return [*self.prefix_buffer, *self.buffer]
 
     def _detect_frames(self, x: torch.Tensor) -> list[FireRedFrameResult]:
         samples = x.detach().cpu().contiguous().view(-1).numpy().astype(np.float32, copy=False)
@@ -175,15 +131,6 @@ class FireRedVadIterator:
             return bool(is_speech)
         return frame.smoothed_prob >= self.threshold
 
-    def _end_utterance(self) -> list[torch.Tensor]:
-        self.triggered = False
-        spoken_utterance = self.speech_buffer()
-        self.last_utterance_active_speech_samples = self.active_speech_samples
-        self.active_speech_samples = 0
-        self.buffer = []
-        self.prefix_buffer = []
-        return spoken_utterance
-
     @torch.no_grad()
     def __call__(self, x: torch.Tensor) -> list[torch.Tensor] | None:
         if not torch.is_tensor(x):
@@ -203,7 +150,6 @@ class FireRedVadIterator:
                 else:
                     self._candidate_speech_samples = 0
             if frame.is_speech_start and not self.triggered:
-                self.triggered = True
                 self._last_speech_frame_end_sample = self._frame_end_samples[frame_index]
                 # Locate the first candidate hop relative to this input chunk. The
                 # remaining hops and analysis tail have already consumed audio too.
@@ -214,12 +160,8 @@ class FireRedVadIterator:
                     - self._num_samples(x)
                 )
                 self._trim_pre_speech_buffer(max(self.speech_pad_samples, candidate_prefix_samples))
-                self.prefix_buffer = list(self._pre_speech_buffer)
-                self._pre_speech_buffer.clear()
-                self._pre_speech_samples = 0
-                self.buffer.append(x)
+                self._begin_utterance(x, self._candidate_speech_samples)
                 chunk_in_buffer = True
-                self.active_speech_samples = self._candidate_speech_samples
                 self._candidate_speech_samples = 0
             elif self.triggered and self._frame_is_speech(frame):
                 self.active_speech_samples += _FIRERED_HOP_SAMPLES
@@ -240,7 +182,8 @@ class FireRedVadIterator:
                 self._append_chunk(x)
             return None
 
-        self._remember_pre_speech(x)
+        # Retain unconfirmed speech and the analysis tail even when padding is disabled.
+        self._remember_pre_speech(x, max(self.speech_pad_samples, self._candidate_speech_samples + len(self._tail)))
         return None
 
 

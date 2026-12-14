@@ -6,6 +6,7 @@ from openai.types.realtime.realtime_audio_config_input import RealtimeAudioConfi
 from openai.types.realtime.realtime_audio_config_output import RealtimeAudioConfigOutput
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
+from speech_to_speech.api.openai_realtime.reasoning import SessionRequest
 from speech_to_speech.LLM.chat import Chat
 from speech_to_speech.utils.request_tracing import safe_identifier
 
@@ -17,8 +18,8 @@ REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 def reasoning_effort_of(params: Any) -> str | None:
     """Read ``reasoning.effort`` from a Realtime session or response config.
 
-    The pinned OpenAI SDK has no typed ``reasoning`` field yet, so it arrives as
-    a pydantic extra (a plain dict); newer SDKs expose a model. Handle both.
+    Events parsed by the service carry it as a plain dict (see ``reasoning.py``);
+    a config built from the SDK's own classes carries a model. Handle both.
     """
     reasoning = getattr(params, "reasoning", None) if params is not None else None
     if reasoning is None:
@@ -40,6 +41,34 @@ def validate_reasoning(params: Any) -> str | None:
         return "reasoning must be an object."
     if effort is not None and effort not in REASONING_EFFORTS:
         return f"Invalid reasoning.effort {effort!r}; expected one of: {', '.join(REASONING_EFFORTS)}."
+    return None
+
+
+def _turn_detection_of(params: Any) -> Any:
+    audio = getattr(params, "audio", None) if params is not None else None
+    input_audio = getattr(audio, "input", None) if audio is not None else None
+    return getattr(input_audio, "turn_detection", None) if input_audio is not None else None
+
+
+def _turn_detection_value(td: Any, name: str) -> Any:
+    if td is None:
+        return None
+    return td.get(name) if isinstance(td, dict) else getattr(td, name, None)
+
+
+def validate_false_interruption(params: Any, *, transcribes_speech: bool = True) -> str | None:
+    """Return an error message when per-session false-interruption options are invalid."""
+    td = _turn_detection_of(params)
+    if td is None:
+        return None
+    min_words = _turn_detection_value(td, "min_interruption_words")
+    if min_words is not None and (isinstance(min_words, bool) or not isinstance(min_words, int) or min_words < 0):
+        return "turn_detection.min_interruption_words must be a non-negative integer."
+    if min_words and not transcribes_speech:
+        return "turn_detection.min_interruption_words requires a server with speech-to-text."
+    timeout_ms = _turn_detection_value(td, "false_interruption_timeout_ms")
+    if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
+        return "turn_detection.false_interruption_timeout_ms must be a positive integer."
     return None
 
 
@@ -83,8 +112,8 @@ class RuntimeConfig(BaseModel):
     model_config = ConfigDict(validate_assignment=True, arbitrary_types_allowed=True)
 
     chat: Chat = Field(default_factory=lambda: Chat(10))
-    session: RealtimeSessionCreateRequest = Field(
-        default_factory=lambda: RealtimeSessionCreateRequest(type="realtime"),
+    session: SessionRequest = Field(
+        default_factory=lambda: SessionRequest(type="realtime"),
         validate_default=True,
     )
     last_assistant_language: str | None = Field(default=None, exclude=True)
@@ -101,9 +130,14 @@ class RuntimeConfig(BaseModel):
             raise ValueError("invalid server trace session ID")
         self._trace_session_id = session_id
 
+    @field_validator("session", mode="before")
+    @classmethod
+    def _accept_sdk_session(cls, v: Any) -> Any:
+        return SessionRequest.of(v) if isinstance(v, RealtimeSessionCreateRequest) else v
+
     @field_validator("session", mode="after")
     @classmethod
-    def _ensure_audio_structure(cls, v: RealtimeSessionCreateRequest) -> RealtimeSessionCreateRequest:
+    def _ensure_audio_structure(cls, v: SessionRequest) -> SessionRequest:
         """Guarantee 'audio.input' and 'audio.output' are never None."""
         if v.audio is None:
             v.audio = RealtimeAudioConfig()
@@ -145,6 +179,18 @@ class RuntimeConfig(BaseModel):
         return val if val is not None else True
 
     @property
+    def min_interruption_words(self) -> int | None:
+        """Per-session override for false-interruption word threshold, or ``None`` for server default."""
+        val = _turn_detection_value(_turn_detection_of(self.session), "min_interruption_words")
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+    @property
+    def false_interruption_timeout_ms(self) -> int | None:
+        """Per-session override for false-interruption grace timeout (ms), or ``None`` for server default."""
+        val = _turn_detection_value(_turn_detection_of(self.session), "false_interruption_timeout_ms")
+        return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+    @property
     def input_audio_transcription_snapshots_enabled(self) -> bool:
         """Whether the client has opted in to replaceable speculative transcript snapshots.
 
@@ -165,9 +211,9 @@ class RuntimeConfig(BaseModel):
     def apply_session_update(self, update: RealtimeSessionCreateRequest) -> None:
         """Merge non-None, explicitly-set fields from 'update' into the
         current 'session', preserving any fields not present in the update."""
-        # The pinned SDK keeps ``reasoning`` as a plain dict extra, which
-        # _apply_update would replace wholesale; merge its keys so a partial
-        # object (e.g. ``{}``) keeps the current effort. ``null`` still resets.
+        # ``reasoning`` arrives as a plain dict, which _apply_update would
+        # replace wholesale; merge its keys so a partial object (e.g. ``{}``)
+        # keeps the current effort. ``null`` still resets.
         old_reasoning = getattr(self.session, "reasoning", None)
         new_reasoning = getattr(update, "reasoning", None)
         if (

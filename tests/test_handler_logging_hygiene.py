@@ -32,86 +32,26 @@ _HANDLERS_WITH_FORMER_PRINT = [
 ]
 
 
-def _module_source(relative_path: str) -> str:
-    return (_SRC_ROOT / relative_path).read_text(encoding="utf-8")
-
-
-def _calls_named(tree: ast.AST, qualname: tuple[str, ...]) -> list[ast.Call]:
-    """Return Call nodes whose function is exactly ``a.b.c`` matching *qualname*."""
-    found: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        parts: list[str] = []
-        func = node.func
-        while isinstance(func, ast.Attribute):
-            parts.append(func.attr)
-            func = func.value
-        if isinstance(func, ast.Name):
-            parts.append(func.id)
-            if tuple(reversed(parts)) == qualname:
-                found.append(node)
-    return found
-
-
-def _top_level_print_calls(tree: ast.AST) -> list[ast.Call]:
-    """``print(...)`` calls anywhere in the module (setup/cleanup included)."""
-    found: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
-            found.append(node)
-    return found
+@pytest.mark.parametrize(
+    "relative_path, forbidden",
+    [(path, "logging.basicConfig") for path in _HANDLERS_WITH_FORMER_BASIC_CONFIG]
+    + [(path, "print") for path in _HANDLERS_WITH_FORMER_PRINT],
+)
+def test_handler_avoids_global_logging_and_print(relative_path, forbidden):
+    tree = ast.parse((_SRC_ROOT / relative_path).read_text(encoding="utf-8"))
+    calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    assert forbidden not in calls
 
 
 @pytest.mark.parametrize("relative_path", _HANDLERS_WITH_FORMER_BASIC_CONFIG)
-def test_handler_source_has_no_logging_basic_config(relative_path: str) -> None:
-    tree = ast.parse(_module_source(relative_path))
-    assert _calls_named(tree, ("logging", "basicConfig")) == [], (
-        f"{relative_path} must not call logging.basicConfig; library imports must not "
-        f"reconfigure the host application's root logger"
-    )
-
-
-@pytest.mark.parametrize("relative_path", _HANDLERS_WITH_FORMER_PRINT)
-def test_handler_source_has_no_print_calls(relative_path: str) -> None:
-    tree = ast.parse(_module_source(relative_path))
-    assert _top_level_print_calls(tree) == [], (
-        f"{relative_path} must use the module logger instead of print() for setup/cleanup"
-    )
-
-
-def test_paraformer_import_does_not_call_basic_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Importing Paraformer must not touch the root logger configuration."""
+def test_handler_import_does_not_configure_root_logging(relative_path, monkeypatch):
     sentinel = MagicMock()
     monkeypatch.setattr(logging, "basicConfig", sentinel)
-
-    module_name = "speech_to_speech.STT.paraformer_handler"
-    sys.modules.pop(module_name, None)
+    if relative_path.endswith("chatTTS_handler.py"):
+        monkeypatch.setitem(sys.modules, "ChatTTS", MagicMock())
+    module_name = relative_path.removesuffix(".py").replace("/", ".")
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
     importlib.import_module(module_name)
-
-    sentinel.assert_not_called()
-
-
-def test_facebookmms_import_does_not_call_basic_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    sentinel = MagicMock()
-    monkeypatch.setattr(logging, "basicConfig", sentinel)
-
-    module_name = "speech_to_speech.TTS.facebookmms_handler"
-    sys.modules.pop(module_name, None)
-    importlib.import_module(module_name)
-
-    sentinel.assert_not_called()
-
-
-def test_chattts_import_does_not_call_basic_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    sentinel = MagicMock()
-    monkeypatch.setattr(logging, "basicConfig", sentinel)
-    monkeypatch.setitem(sys.modules, "ChatTTS", MagicMock())
-
-    module_name = "speech_to_speech.TTS.chatTTS_handler"
-    sys.modules.pop(module_name, None)
-    importlib.import_module(module_name)
-
     sentinel.assert_not_called()
 
 

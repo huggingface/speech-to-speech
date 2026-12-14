@@ -9,7 +9,7 @@ import wave
 from queue import Queue
 from threading import Event
 
-import httpx
+import httpx2
 import numpy as np
 import pytest
 from openai.types.realtime import RealtimeSessionCreateRequest
@@ -30,7 +30,7 @@ from speech_to_speech.TTS.nvidia_nim_tts_handler import (
 )
 
 
-class _Chunks(httpx.AsyncByteStream):
+class _Chunks(httpx2.AsyncByteStream):
     def __init__(self, chunks):
         self.chunks = chunks
 
@@ -58,7 +58,7 @@ def _wav_body(samples, sample_rate=16000):
 
 def _transport(monkeypatch, respond):
     requests = []
-    original = httpx.AsyncClient
+    original = httpx2.AsyncClient
 
     def handle(request):
         request.read()
@@ -66,7 +66,7 @@ def _transport(monkeypatch, respond):
         return respond(request)
 
     monkeypatch.setattr(
-        httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs)
+        httpx2, "AsyncClient", lambda **kwargs: original(transport=httpx2.MockTransport(handle), **kwargs)
     )
     return requests
 
@@ -75,9 +75,9 @@ def _audio_transport(monkeypatch, body_for=lambda request: _pcm_body(np.zeros(51
     def respond(request):
         body = body_for(request)
         headers = {"Content-Type": content_type} if content_type else {}
-        if isinstance(body, httpx.AsyncByteStream):
-            return httpx.Response(200, headers=headers, stream=body, request=request)
-        return httpx.Response(200, headers=headers, content=body, request=request)
+        if isinstance(body, httpx2.AsyncByteStream):
+            return httpx2.Response(200, headers=headers, stream=body, request=request)
+        return httpx2.Response(200, headers=headers, content=body, request=request)
 
     return _transport(monkeypatch, respond)
 
@@ -372,8 +372,8 @@ def test_http_400_body_is_surfaced(monkeypatch):
     def respond(request):
         calls.append(request)
         if len(calls) == 1:
-            return httpx.Response(200, content=_pcm_body(np.zeros(512)), request=request)
-        return httpx.Response(
+            return httpx2.Response(200, content=_pcm_body(np.zeros(512)), request=request)
+        return httpx2.Response(
             400,
             headers={"Content-Type": "application/json"},
             json={"error": "Voice Magpie-Multilingual.EN-US.Nobody not found"},
@@ -391,7 +391,7 @@ def test_http_400_body_is_surfaced(monkeypatch):
 
 
 def test_warmup_failure_surfaces_body(monkeypatch):
-    _transport(monkeypatch, lambda request: httpx.Response(503, text="model not ready", request=request))
+    _transport(monkeypatch, lambda request: httpx2.Response(503, text="model not ready", request=request))
     with pytest.raises(SpeechRequestError, match="HTTP 503: model not ready"):
         _handler()
 

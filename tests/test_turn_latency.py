@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sys
-from threading import Lock, RLock
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import speech_to_speech.pipeline.speculative_turns as speculative_module
@@ -67,18 +67,22 @@ def test_turn_latency_tracker_record() -> None:
     assert TurnLatencyTracker().format_log_line() is None
 
 
-def test_timed_out_mlx_lock_acquisition_records_wait(monkeypatch) -> None:
-    lock = Lock()
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", lock)
+def test_timed_out_mlx_lock_acquisition_records_wait() -> None:
     tracker = TurnLatencyTracker(turn_id="turn_1", turn_revision=0)
-    with lock, bind_active_turn_latency_tracker(tracker):
-        with mlx_lock.MLXLockContext(handler_name="test-timeout", timeout=0.01) as acquired:
-            assert not acquired
+
+    def try_lock():
+        with (
+            bind_active_turn_latency_tracker(tracker),
+            mlx_lock.MLXLockContext(handler_name="test-timeout", timeout=0.01) as acquired,
+        ):
+            return acquired
+
+    with ThreadPoolExecutor(1) as worker, mlx_lock.MLXLockContext():
+        assert not worker.submit(try_lock).result(1)
 
     assert tracker.mlx_lock_wait_s >= 0.01
     assert tracker.mlx_lock_waits["test-timeout"].total_s == tracker.mlx_lock_wait_s
     assert tracker.mlx_lock_waits["test-timeout"].count == 1
-    assert not lock.locked()
 
 
 def test_turn_latency_tracker_first_write_wins_for_ttfa_and_e2e() -> None:
@@ -295,8 +299,7 @@ def test_pending_turn_merges_vad_settle_and_named_lock() -> None:
     assert store.pending_for_turn("turn_3", 1) is None
 
 
-def test_lock_hold_recorded_once_on_outer_release(monkeypatch) -> None:
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", RLock())
+def test_lock_hold_recorded_once_on_outer_release() -> None:
     tracker = TurnLatencyTracker(turn_id="turn_1", turn_revision=0)
     with bind_active_turn_latency_tracker(tracker):
         assert mlx_lock.acquire_mlx_lock(handler_name="Qwen3TTS")
@@ -361,6 +364,21 @@ def test_tts_response_timer_cancelled_output_records_nothing_and_stays_armed() -
     assert timer.first_yield() is None
     assert tracker.tts_ttfa_s is None
     assert tracker.e2e_s is None
+
+
+def test_tts_response_timer_defers_until_commit(monkeypatch) -> None:
+    store = TurnLatencyStore()
+    tracker = store.get_or_create_response("resp_d", turn_id="turn_d", turn_revision=0)
+    clock = iter([10.0, 10.5, 11.5])
+    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: next(clock))
+
+    timer = TTSResponseTimer(store, "resp_d", speech_stopped_at_s=9.0, defer_until_commit=True)
+    assert timer.first_provider_audio() is True
+    assert timer.first_yield() is None
+    assert tracker.tts_ttfa_s is None and tracker.e2e_s is None
+    assert timer.commit() == 2.5
+    assert tracker.tts_ttfa_s == 0.5
+    assert tracker.e2e_s == 2.5
 
 
 def test_llm_chain_tracks_only_explicit_same_session_and_revision_parents():

@@ -60,7 +60,6 @@ def _context() -> HandlerContext:
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
 
 
@@ -113,85 +112,34 @@ def test_progressive_transcription_is_partial(result: Any) -> None:
     assert not hasattr(events[0], "language_code")
 
 
-def test_setup_calls_from_pretrained_with_model_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    class FakeASRModel:
-        loaded: list[Any] = []
+@pytest.mark.parametrize(
+    "language,expected,warning",
+    [
+        ("en", "en", None),
+        ("auto", "en", "not a code"),
+        ("xx", "xx", "Unknown language code"),
+    ],
+)
+def test_setup_loads_checkpoint_and_reports_language(monkeypatch, caplog, language, expected, warning):
+    from unittest.mock import Mock
 
-        def __init__(self) -> None:
-            self.transcribe_calls: list[Any] = []
-
-        @classmethod
-        def from_pretrained(cls, *args: Any, **kwargs: Any) -> FakeASRModel:
-            model_name = kwargs.get("model_name", args[0] if args else None)
-            cls.loaded.append(model_name)
-            return cls()
-
-        def to(self, device: str) -> FakeASRModel:
-            return self
-
-        def transcribe(self, audio: Any) -> list[str]:
-            self.transcribe_calls.append(audio)
-            return ["warmup"]
-
-    _install_fake_nemo(monkeypatch, FakeASRModel)
+    model_name = "nvidia/parakeet-unified-en-0.6b"
+    model = _FakeTranscribeModel("hello")
+    model.to = lambda device: model
+    loader = Mock(return_value=model)
+    _install_fake_nemo(monkeypatch, SimpleNamespace(from_pretrained=loader))
     handler = object.__new__(NemoASRSTTHandler)
-    handler.setup(model_name="nvidia/parakeet-unified-en-0.6b", device="cpu", language="en")
+    with caplog.at_level("WARNING"):
+        handler.setup(model_name=model_name, device="cpu", language=language)
 
-    assert "nvidia/parakeet-unified-en-0.6b" in FakeASRModel.loaded
-    assert handler.start_language == "en"
-    assert handler.language == "en"
-    assert handler.last_language == "en"
+    loader.assert_called_once_with(model_name=model_name)
+    assert handler.model_name == model_name
     assert handler.device == "cpu"
-    assert handler.model_name == "nvidia/parakeet-unified-en-0.6b"
-
-
-def test_auto_is_reported_as_english(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    class FakeASRModel:
-        @classmethod
-        def from_pretrained(cls, *args: Any, **kwargs: Any) -> FakeASRModel:
-            return cls()
-
-        def to(self, device: str) -> FakeASRModel:
-            return self
-
-        def transcribe(self, audio: Any) -> list[str]:
-            return ["warmup"]
-
-    _install_fake_nemo(monkeypatch, FakeASRModel)
-    handler = object.__new__(NemoASRSTTHandler)
-    with caplog.at_level("WARNING"):
-        handler.setup(model_name="nvidia/parakeet-unified-en-0.6b", device="cpu", language="auto")
-
-    assert handler.start_language == "auto"
-    assert handler.language == "en"
-    assert handler.last_language == "en"
-    assert "not a code" in caplog.text
-
-    events = list(handler.process(_vad_audio("final")))
-    assert events[0].language_code == "en"
-
-
-def test_unknown_language_code_warns_but_is_reported(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    class FakeASRModel:
-        @classmethod
-        def from_pretrained(cls, *args: Any, **kwargs: Any) -> FakeASRModel:
-            return cls()
-
-        def to(self, device: str) -> FakeASRModel:
-            return self
-
-        def transcribe(self, audio: Any) -> list[str]:
-            return ["warmup"]
-
-    _install_fake_nemo(monkeypatch, FakeASRModel)
-    handler = object.__new__(NemoASRSTTHandler)
-    with caplog.at_level("WARNING"):
-        handler.setup(model_name="nvidia/parakeet-unified-en-0.6b", device="cpu", language="xx")
-
-    assert handler.language == "xx"
-    assert "Unknown language code" in caplog.text
+    assert handler.start_language == language
+    assert handler.language == handler.last_language == expected
+    assert next(handler.process(_vad_audio("final"))).language_code == expected
+    if warning:
+        assert warning in caplog.text
 
 
 def test_missing_nemo_names_the_nemo_extra(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -80,13 +80,51 @@ spellings only when supported by the audio. This is recognition biasing, not
 keyword spotting or a guarantee against hallucinations. It does not identify
 the main speaker or whether speech addresses the assistant.
 
-The profile asks for verbatim speech with Nemotron's non-speech and style
-annotations. Only its known event, style, and speaker tokens are removed before
-text reaches captions, conversation history, or the LLM. An event-only final
-still closes the transcription item with empty text and creates no LLM work.
-Mixed output such as `<ev:gesture_noise> Uh-huh.` retains `Uh-huh.`. Real
-interjections are never blacklisted, so a word hallucination without an event
-token can still pass through. Keep VAD enabled.
+The profile defaults to plain verbatim transcription, including fillers and
+repetitions, with punctuation and capitalization:
+
+```text
+Audio transcription. Language: as spoken. Wording: verbatim, including fillers and repetitions. Formatting: punctuation and capitalization. Output: transcript only.
+```
+
+`--openai_stt_instruction` replaces only this opening instruction; recognition
+context, vocabulary and the language hint are still appended in the same order.
+A blank instruction uses the default.
+
+### Earlier rich-transcription experiment
+
+We previously used an instruction requesting non-speech and style annotations.
+It helped suppress hallucinated words on tested non-speech clips, but reduced
+speech transcription accuracy in our evaluation. We now use the plain prompt
+and address false turn openings at the VAD layer. [PR #839](https://github.com/huggingface/speech-to-speech/pull/839)
+proposes opt-in confidence-based turn admission and stricter rules after idle
+time; it is separate from this prompt change and leaves VAD defaults unchanged.
+These controls reduce false triggers in the evaluated recordings, but do not
+eliminate all voice-like noise or speech addressed to someone else.
+
+The earlier instruction remains available as an explicit override:
+
+```bash
+  --openai_stt_instruction "Transcribe this audio with punctuation and capitalization. Include all spoken words and verbal fillers. Write numbers in their standard written form. Use <ev:*> and <sty:*> special tokens to recognize all non-speech verbatims and speaking style."
+```
+
+Known event, style, and speaker tokens are still removed if the model emits
+them. An event-only final closes the transcription item with empty text and
+creates no LLM work. Mixed output such as `<ev:gesture_noise> Uh-huh.` retains
+`Uh-huh.`. Real interjections are not blacklisted unless
+`--openai_stt_drop_filler_only` is set. Keep VAD enabled and measure speech
+accuracy and non-speech handling on your own audio; prompt selection alone does
+not prevent hallucinated words.
+
+`--openai_stt_drop_filler_only` treats a transcript that is nothing but a short
+interjection of the letters u, o and h ("Uh-huh.", "Uh-oh.", "Oh.", "Huh?") or one or
+two sound labels ("Cough.", "Laughter.") as empty, with the same effect as an
+event-only result. It is off by default because it also drops those words when a
+person really says them. With the default plain instruction the model has no
+annotation to write for non-speech, so a sound that reaches it tends to come back
+as exactly these words. It only matches Latin-script fillers; with a language
+hint the model may write the same sound as "Sí." or "はい。", which no text
+rule can tell from a reply.
 
 The session's `audio.input.transcription.language` selects a language hint,
 for example `fr` adds `Language: French. Do not translate.`. Explicit `auto`
@@ -144,9 +182,41 @@ The client accepts JSON and text responses. Use
 errors are sanitized before they are surfaced to realtime clients, and failed
 final requests do not create LLM work.
 
+A transcript longer than speech of that length could produce also fails the
+request: more than 40 characters per second of audio, and more than 200
+characters. Some models fall into a repetition loop until their token limit.
+Repetition at a plausible rate is kept.
+
 During setup, the handler transcribes one second of synthetic silence through
 the configured endpoint. Endpoint, authentication, model, or response-format
 failures therefore prevent the realtime server from accepting sessions.
+
+### Word boosting
+
+Servers such as NVIDIA NeMo-Speech accept a `speech_contexts` form field on
+`/v1/audio/transcriptions` to boost domain vocabulary. Pass it as a JSON array;
+each entry needs a nonempty `phrases` list and may set a numeric `boost`:
+
+```bash
+speech-to-speech local \
+  --stt openai \
+  --openai_stt_base_url http://localhost:8000/v1 \
+  --openai_stt_model nemotron-3.5-asr-streaming-0.6b.q8_0 \
+  --openai_stt_speech_contexts '[{"phrases":["Acme","Widget"],"boost":3.0}]'
+```
+
+Set `--openai_stt_model` to the model the server actually serves (see its
+`GET /v1/models`). Leaving it unset sends the default
+`nvidia/parakeet-tdt-0.6b-v3`, which may not match the served model. Boosting
+only takes effect on models that support it; NeMo-Speech documents
+cache-aware RNNT models such as Nemotron 3.5 ASR Streaming, with a GGUF that
+embeds the tokenizer.
+
+The boost scale is server-specific; for NeMo-Speech cache-aware RNNT models,
+values of 2–3 are typical. `--openai_stt_prompt` sends OpenAI's single
+`prompt` vocabulary hint instead or in addition. Malformed `speech_contexts`
+fail at setup. Both fields apply only to the `transcription` profile and are
+not sent when unset; servers that do not support a field may ignore or reject it.
 
 ## Turn and session lifecycle
 

@@ -13,7 +13,7 @@ from openai.types.realtime import (
 )
 from starlette.testclient import TestClient
 
-from speech_to_speech.LLM.chat import Chat, make_assistant_message, make_user_message
+from speech_to_speech.LLM.chat import Chat, make_assistant_message, make_system_message, make_user_message
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
     SpeechStartedEvent,
@@ -76,6 +76,28 @@ def test_retrieve_created_item(service, conn_id, kind):
     assert retrieved.object == "realtime.item"
     assert retrieved.status == "completed"
     assert retrieved.model_dump(exclude={"object", "status"}) == item.model_dump(exclude={"object", "status"})
+
+
+def test_empty_system_item_after_user_turn_can_be_retrieved_and_deleted(service, conn_id):
+    item = make_system_message("")
+    item.id = "empty-context"
+    for message in (make_user_message("start"), item):
+        created = service.handle_conversation_item_create(
+            conn_id, ConversationItemCreateEvent(type="conversation.item.create", item=message)
+        )
+        assert created[0].type == "conversation.item.created"
+
+    retrieved = _retrieve(service, conn_id, item.id)[0]
+    assert retrieved.type == "conversation.item.retrieved"
+    assert retrieved.item.content[0].text == ""
+    chat = service._state(conn_id).runtime_config.chat
+    assert [msg["role"] for msg in chat.to_transformers_chat()] == ["user"]
+    assert [msg["role"] for msg in chat.to_responses_api_chat()] == ["user"]
+    deleted = service.handle_conversation_item_delete(
+        conn_id, ConversationItemDeleteEvent(type="conversation.item.delete", item_id=item.id)
+    )
+    assert deleted[0].type == "conversation.item.deleted"
+    assert deleted[0].item_id == item.id
 
 
 def test_retrieve_transcribed_speech_returns_audio_item_with_transcript(service, conn_id):

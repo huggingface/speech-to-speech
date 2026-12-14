@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from itertools import chain
 from threading import Event
 from time import perf_counter
 from typing import Any, Callable, Iterator, cast
@@ -9,13 +10,13 @@ from typing import Any, Callable, Iterator, cast
 import numpy as np
 
 from speech_to_speech.pipeline.cancel_scope import CancelScope
-from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.events import ResponseFailedEvent
 from speech_to_speech.pipeline.handler_types import TTSIn, TTSOut
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfResponse, TTSInput
+from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.pcm_blocks import PCMBlockBuffer
 from speech_to_speech.TTS.persian_normalization import normalize
 from speech_to_speech.TTS.pocket_tts_farsi import PersianPhonemizer
 from speech_to_speech.utils.utils import TORCH_DEVICES, resolve_device
@@ -287,28 +288,11 @@ class PocketTTSHandler(BaseTTSHandler):
         """
         return 0.1  # 100ms threshold
 
-    def process(self, tts_input: TTSIn) -> Iterator[TTSOut]:
-        speculative_turns = getattr(self, "speculative_turns", None)
-        if isinstance(tts_input, EndOfResponse):
-            self._failed_responses.discard(self._response_identity(tts_input))
-            if speculative_turns and not speculative_turns.wait_for_gate(
-                tts_input.turn_id,
-                tts_input.turn_revision,
-            ):
-                if tts_input.response_key is None:
-                    return
-                tts_input.cleanup_only = True
-            yield AUDIO_RESPONSE_DONE
-            return
+    def _on_end_of_response(self, end: EndOfResponse) -> None:
+        self._failed_responses.discard(self._response_identity(end))
 
+    def _synthesize_input(self, tts_input: TTSInput) -> Iterator[TTSOut]:
         if self._response_identity(tts_input) in self._failed_responses:
-            return
-        if speculative_turns and not speculative_turns.wait_for_gate(
-            tts_input.turn_id,
-            tts_input.turn_revision,
-            commit=True,
-        ):
-            logger.debug("Dropping stale TTS input for turn=%s rev=%s", tts_input.turn_id, tts_input.turn_revision)
             return
 
         gen = tts_input.cancel_generation
@@ -317,8 +301,6 @@ class PocketTTSHandler(BaseTTSHandler):
         language_code = tts_input.tts_language_code
         text = tts_input.text
         logger.debug(f"Received language code: {language_code}")
-
-        console.print(f"[green]ASSISTANT: {text}")
 
         # Generate audio stream
         logger.debug("Generating audio: %s", transcript_for_log(text))
@@ -359,15 +341,11 @@ class PocketTTSHandler(BaseTTSHandler):
         from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
 
         resampler = StreamingPcm16Resampler(self.model.sample_rate, self.sample_rate)
-        pending = np.empty(0, dtype="<i2")
+        blocks = PCMBlockBuffer(self.blocksize)
 
         def record_first_provider_audio(first_audio_at_s: float) -> None:
             if timer.first_provider_audio(first_audio_at_s):
                 logger.debug("Time to first audio: %.3fs", first_audio_at_s - timer.started_at_s)
-
-        def emit(block: np.ndarray) -> Iterator[TTSOut]:
-            timer.first_yield()
-            yield block
 
         for audio_chunk in self._generate_audio(text, gen, record_first_provider_audio):
             if self._is_stale(gen):
@@ -379,21 +357,15 @@ class PocketTTSHandler(BaseTTSHandler):
             # Keep filter history across chunks instead of restarting at every
             # playback block, which introduces periodic boundary artifacts.
             converted = np.frombuffer(resampler.push(pcm.tobytes()), dtype="<i2")
-            pending = np.concatenate((pending, converted))
-            while len(pending) >= self.blocksize:
+            for block in blocks.push(converted):
                 if self._is_stale(gen):
                     return
-                yield from emit(pending[: self.blocksize].copy())
-                pending = pending[self.blocksize :]
+                yield block
 
         if self._is_stale(gen):
             return
         tail = np.frombuffer(resampler.flush(), dtype="<i2")
-        pending = np.concatenate((pending, tail))
-        for index in range(0, len(pending), self.blocksize):
+        for block in chain(blocks.push(tail), blocks.flush()):
             if self._is_stale(gen):
                 return
-            block = pending[index : index + self.blocksize]
-            if len(block) < self.blocksize:
-                block = np.pad(block, (0, self.blocksize - len(block)))
-            yield from emit(block.copy())
+            yield block

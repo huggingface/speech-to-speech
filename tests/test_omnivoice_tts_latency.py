@@ -8,7 +8,6 @@ import pytest
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import TTSInput
 from speech_to_speech.pipeline.turn_latency import TurnLatencyStore
-from speech_to_speech.TTS import omnivoice_handler as omnivoice_module
 from speech_to_speech.TTS.omnivoice_handler import OmniVoiceTTSHandler
 
 
@@ -36,7 +35,9 @@ def _handler(*, samples: int = 768, cancel_scope: CancelScope | None = None) -> 
 
 @pytest.fixture(autouse=True)
 def _quiet_console(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(omnivoice_module.console, "print", lambda *_a, **_k: None)
+    from speech_to_speech.pipeline.console import console
+
+    monkeypatch.setattr(console, "print", lambda *_a, **_k: None)
 
 
 def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -47,7 +48,7 @@ def test_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch: pytest
         clock[0] = 100.40
         return np.asarray(chunk, dtype=np.float32)
 
-    monkeypatch.setattr(omnivoice_module.scipy.signal, "resample_poly", slow_resample)
+    monkeypatch.setattr("scipy.signal.resample_poly", slow_resample)
 
     handler = _handler()
     handler.model.sampling_rate = 24000

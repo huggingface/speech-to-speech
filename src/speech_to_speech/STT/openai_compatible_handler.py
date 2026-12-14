@@ -17,7 +17,7 @@ from time import perf_counter
 from typing import Any, Iterator, Literal
 
 import anyio
-import httpx
+import httpx2
 import numpy as np
 
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
@@ -36,6 +36,15 @@ logger = logging.getLogger(__name__)
 
 PIPELINE_SAMPLE_RATE = 16000
 OPENAI_BASE_URL = "https://api.openai.com/v1"
+# A model caught in a repetition loop writes one word until its token limit. Fast speech is
+# about 25 characters per second, so only such output is this long for its audio.
+RUNAWAY_CHARS_PER_SECOND = 40
+RUNAWAY_MIN_CHARS = 200
+
+
+def is_runaway_transcript(text: str, audio_s: float) -> bool:
+    """True for more text than speech of this length could produce."""
+    return len(text) > max(RUNAWAY_MIN_CHARS, RUNAWAY_CHARS_PER_SECOND * audio_s)
 
 
 class TranscriptionRequestError(RuntimeError):
@@ -68,6 +77,8 @@ class HttpTranscriptionOperation:
     timeout_s: float
     extra_fields: dict[str, Any] | None = None
     trace: HttpRequestTrace | None = field(default=None, repr=False)
+    speech_contexts: str | None = None
+    prompt: str | None = None
     _cancelled: Event = field(default_factory=Event, init=False, repr=False)
     _transport_lock: Any = field(default_factory=Lock, init=False, repr=False)
     _cancel_reason: str = field(default="superseded", init=False, repr=False)
@@ -156,7 +167,7 @@ class HttpTranscriptionOperation:
             headers["Authorization"] = f"Bearer {self.api_key}"
         if trace is not None:
             headers.update(trace.headers())
-        client = httpx.AsyncClient(timeout=self.timeout_s)
+        client = httpx2.AsyncClient(timeout=self.timeout_s)
         try:
             if trace is not None:
                 trace.dispatch()
@@ -164,11 +175,11 @@ class HttpTranscriptionOperation:
             response.raise_for_status()
             result = self._parse_response(response.content, response.headers.get("content-type", ""))
             return replace(result, request_ids=(trace.request_id,)) if trace is not None else result
-        except httpx.HTTPStatusError as exc:
+        except httpx2.HTTPStatusError as exc:
             raise TranscriptionRequestError(self._rejection_message(exc.response)) from exc
-        except httpx.TimeoutException as exc:
+        except httpx2.TimeoutException as exc:
             raise TranscriptionRequestError("transcription request timed out") from exc
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             raise TranscriptionRequestError(f"transcription transport failed: {type(exc).__name__}") from exc
         finally:
             # Repeated cancellation must not interrupt release of the HTTP transport.
@@ -187,11 +198,15 @@ class HttpTranscriptionOperation:
                 data["languages[]"] = self.language
             else:
                 data["language"] = self.language
+        if self.speech_contexts:
+            data["speech_contexts"] = self.speech_contexts
+        if self.prompt:
+            data["prompt"] = self.prompt
 
         return {"data": data, "files": {"file": ("audio.wav", self.wav_bytes, "audio/wav")}}
 
     @staticmethod
-    def _rejection_message(response: httpx.Response) -> str:
+    def _rejection_message(response: httpx2.Response) -> str:
         message = f"transcription server returned HTTP {response.status_code}"
         if response.status_code == 413:
             return (
@@ -247,6 +262,38 @@ class HttpTranscriptionOperation:
         )
 
 
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"unsupported JSON constant {constant}")
+
+
+def _validate_speech_contexts(speech_contexts: str) -> None:
+    message = 'STT speech_contexts must be a JSON array like [{"phrases": ["word"], "boost": 3.0}]'
+    try:
+        contexts = json.loads(speech_contexts, parse_constant=_reject_json_constant)
+    except ValueError as exc:
+        raise ValueError(f"{message}: invalid JSON") from exc
+    if not isinstance(contexts, list) or not contexts:
+        raise ValueError(message)
+    for context in contexts:
+        if not isinstance(context, dict):
+            raise ValueError(message)
+        phrases = context.get("phrases")
+        if (
+            not isinstance(phrases, list)
+            or not phrases
+            or not all(isinstance(phrase, str) and phrase.strip() for phrase in phrases)
+        ):
+            raise ValueError(f"{message}: each entry needs a nonempty 'phrases' list of strings")
+        if "boost" in context:
+            boost = context["boost"]
+            try:
+                valid_boost = not isinstance(boost, bool) and isinstance(boost, (int, float)) and math.isfinite(boost)
+            except OverflowError:
+                valid_boost = False
+            if not valid_boost:
+                raise ValueError(f"{message}: 'boost' must be a number")
+
+
 @dataclass(eq=False)
 class _TranscriptionRequest:
     source: VADAudio
@@ -289,11 +336,21 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
         recognition_context: str = "",
         context_terms: list[str] | None = None,
         max_output_tokens: int = 384,
+        instruction: str = "",
+        drop_filler_only: bool = False,
+        speech_contexts: str | None = None,
+        prompt: str | None = None,
     ) -> None:
         if profile not in {"transcription", "nemotron"}:
             raise ValueError("OpenAI-compatible STT profile must be 'transcription' or 'nemotron'")
-        if profile == "transcription" and (recognition_context or context_terms):
-            raise ValueError("STT recognition context requires the nemotron profile")
+        if profile == "transcription" and (recognition_context or context_terms or instruction.strip()):
+            raise ValueError("STT instruction and recognition context require the nemotron profile")
+        if profile == "transcription" and drop_filler_only:
+            raise ValueError("STT drop_filler_only requires the nemotron profile")
+        if profile == "nemotron" and (speech_contexts is not None or prompt is not None):
+            raise ValueError("STT speech_contexts and prompt require the transcription profile")
+        if speech_contexts is not None:
+            _validate_speech_contexts(speech_contexts)
         if context_terms is not None and not isinstance(context_terms, (list, tuple)):
             raise ValueError("STT context_terms must be a list of nonempty strings")
         if profile == "nemotron" and (response_format != "json" or not model or gen_kwargs):
@@ -319,10 +376,14 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
         self.recognition_context = recognition_context.strip()
         self.context_terms = tuple(context_terms or ())
         self.max_output_tokens = max_output_tokens
+        self.instruction = instruction.strip()
+        self.drop_filler_only = drop_filler_only
+        self.speech_contexts = speech_contexts or None
+        self.prompt = prompt or None
         if profile == "nemotron":
             from speech_to_speech.STT.nemotron_transcribe import build_prompt
 
-            build_prompt(self.recognition_context, self.context_terms, language)
+            build_prompt(self.recognition_context, self.context_terms, language, self.instruction)
             self.endpoint_url = f"{self.base_url}/chat/completions"
         self.api_key = api_key
         if self.api_key is None and self.base_url == OPENAI_BASE_URL:
@@ -476,23 +537,24 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
             self._publish_failure(request, message)
             return
 
+        if self.profile == "nemotron" and self.drop_filler_only:
+            from speech_to_speech.STT.nemotron_transcribe import is_filler_only
+
+            # Filter the assembled transcript without changing cached window text.
+            if is_filler_only(result.text):
+                result = replace(result, text="")
+
         output: STTOut
         if source.mode == "progressive":
-            output = PartialTranscription(text=result.text, turn_id=source.turn_id, turn_revision=source.turn_revision)
+            output = PartialTranscription.from_audio(source, result.text)
         else:
-            output = Transcription(
-                text=result.text,
-                language_code=result.language,
-                turn_id=source.turn_id,
-                turn_revision=source.turn_revision,
-                speech_stopped_at_s=source.speech_end_at_s,
-            )
+            output = Transcription.from_audio(source, result.text, result.language)
         elapsed = perf_counter() - started_at_s
         request.elapsed_s = elapsed
         if self._publish_output(request, output):
             if request.trace_context is not None:
                 request.trace_context.accepted_stt_result(result.request_ids)
-            self._times.append(elapsed)
+            self._last_time = elapsed
             logger.info(
                 "OpenAI-compatible STT request completed turn=%s rev=%s mode=%s in %.3fs",
                 source.turn_id,
@@ -518,7 +580,12 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
             if not self._request_is_current(request):
                 operation.cancel("superseded")
                 raise TranscriptionRequestCancelled("superseded")
-        return operation.run(cancel_check=lambda: not self._request_is_current(request))
+        result = operation.run(cancel_check=lambda: not self._request_is_current(request))
+        # audio.size is what the WAV encoder writes; a mono row of shape (1, n) has len 1.
+        if is_runaway_transcript(result.text, audio.size / PIPELINE_SAMPLE_RATE):
+            # Fail the turn like any other bad response instead of sending the loop to the LLM.
+            raise TranscriptionRequestError("transcription response is a runaway repetition")
+        return result
 
     @staticmethod
     def _trace_context(source: VADAudio) -> HttpRequestContext:
@@ -722,7 +789,7 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
                 language=selected_language,
                 response_format="json",
                 timeout_s=self.timeout,
-                prompt=build_prompt(self.recognition_context, self.context_terms, selected_language),
+                prompt=build_prompt(self.recognition_context, self.context_terms, selected_language, self.instruction),
                 max_output_tokens=self.max_output_tokens,
             )
         extra_fields = self.gen_kwargs.copy()
@@ -738,6 +805,8 @@ class OpenAICompatibleSTTHandler(BaseSTTHandler):
             response_format=self.response_format,
             timeout_s=self.timeout,
             extra_fields=extra_fields,
+            speech_contexts=self.speech_contexts,
+            prompt=self.prompt,
         )
 
     @staticmethod

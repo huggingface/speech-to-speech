@@ -71,6 +71,7 @@ class Qwen3ASRSTTHandler(BaseSTTHandler):
         language: Optional[str] = "auto",
         prompt: Optional[str] = None,
         gen_kwargs: Optional[dict[str, Any]] = None,
+        revision: Optional[str] = None,
     ) -> None:
         logger.info("Loading Qwen3-ASR STT model: %s", model_name)
         self.device = resolve_device(device, TORCH_DEVICES, "Qwen3-ASR")
@@ -79,11 +80,13 @@ class Qwen3ASRSTTHandler(BaseSTTHandler):
         self.gen_kwargs = dict(gen_kwargs or {})
         self.configure_language(language)
 
-        self.processor = transformers.AutoProcessor.from_pretrained(model_name)
+        self.processor = transformers.AutoProcessor.from_pretrained(model_name, revision=revision)
         if self.prompt and not _accepts_prompt(self.processor):
             logger.warning("Ignoring the Qwen3-ASR prompt: passing context needs transformers>=5.15.1.")
             self.prompt = None
-        model = transformers.AutoModelForMultimodalLM.from_pretrained(model_name, dtype=self.torch_dtype)
+        model = transformers.AutoModelForMultimodalLM.from_pretrained(
+            model_name, revision=revision, dtype=self.torch_dtype
+        )
         self.model = model.to(self.device).eval()
         self.warmup()
 
@@ -160,21 +163,11 @@ class Qwen3ASRSTTHandler(BaseSTTHandler):
         )
 
         if progressive:
-            yield PartialTranscription(
-                text=text,
-                turn_id=vad_audio.turn_id,
-                turn_revision=vad_audio.turn_revision,
-            )
+            yield PartialTranscription.from_audio(vad_audio, text)
             return
 
         language_code = self._final_language_code(detected, request_language, explicit_auto=selected == "auto")
         console.print(f"[yellow]USER: {text}")
         logger.debug("Language Code Qwen3-ASR: %s", language_code)
         self._record_final_stt(vad_audio, perf_counter() - start)
-        yield Transcription(
-            text=text,
-            language_code=language_code,
-            turn_id=vad_audio.turn_id,
-            turn_revision=vad_audio.turn_revision,
-            speech_stopped_at_s=vad_audio.speech_end_at_s,
-        )
+        yield Transcription.from_audio(vad_audio, text, language_code)

@@ -24,14 +24,15 @@ def _tone(samples: int = 24000) -> np.ndarray:
 @pytest.fixture
 def chattts_modules(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setitem(sys.modules, "ChatTTS", SimpleNamespace(Chat=_FakeChat))
+    from speech_to_speech.pipeline.console import console
     from speech_to_speech.TTS import chatTTS_handler
     from speech_to_speech.TTS.chatTTS_handler import ChatTTSHandler
 
-    monkeypatch.setattr(chatTTS_handler.console, "print", lambda *_a, **_k: None)
+    monkeypatch.setattr(console, "print", lambda *_a, **_k: None)
     return chatTTS_handler, ChatTTSHandler
 
 
-def _handler(ChatTTSHandler, *, stream: bool, chunks: list[Any]):
+def _handler(ChatTTSHandler, *, stream: bool, infer):
     handler = object.__new__(ChatTTSHandler)
     handler.stream = stream
     handler.chunk_size = 512
@@ -39,142 +40,53 @@ def _handler(ChatTTSHandler, *, stream: bool, chunks: list[Any]):
     handler.cancel_scope = None
     handler.speculative_turns = None
     handler.params_infer_code = None
-    if stream:
-        handler.model = SimpleNamespace(infer=lambda *_a, **_k: iter([[chunk] for chunk in chunks]))
-    else:
-        handler.model = SimpleNamespace(infer=lambda *_a, **_k: [chunks[0]])
+    handler.model = SimpleNamespace(infer=infer)
     return handler
 
 
-def test_stream_records_ttfa_before_resample_and_e2e_on_first_yield(monkeypatch, chattts_modules):
-    chatTTS_handler, ChatTTSHandler = chattts_modules
-    clock = [100.0]
-    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
+@pytest.mark.parametrize("stream", [False, True])
+def test_latency_starts_at_provider_audio_and_survives_later_segments(monkeypatch, chattts_modules, stream):
+    module, handler_type = chattts_modules
+    now = 100.0
+    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: now)
 
-    original_push = chatTTS_handler.soxr.ResampleStream.resample_chunk
+    original_push = module.soxr.ResampleStream.resample_chunk
 
     def slow_push(self, pcm, **kwargs):
-        clock[0] = 100.40
+        nonlocal now
+        now += 0.35
         return original_push(self, pcm, **kwargs)
 
-    monkeypatch.setattr(chatTTS_handler.soxr.ResampleStream, "resample_chunk", slow_push)
+    def slow_resample(chunk, *, orig_sr, target_sr):
+        nonlocal now
+        now += 0.35
+        return chunk[: int(len(chunk) * target_sr / orig_sr)]
 
-    def infer(*_a, **_k):
-        clock[0] = 100.05
+    def streaming_chunks():
+        nonlocal now
+        now += provider_delay
         yield [_tone()]
-
-    handler = _handler(ChatTTSHandler, stream=True, chunks=[_tone()])
-    handler.model = SimpleNamespace(infer=infer)
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)
-
-    outputs = list(
-        handler.process(
-            TTSInput(
-                text="hello",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=99.0,
-            )
-        )
-    )
-
-    assert outputs
-    assert tracker.tts_ttfa_s == pytest.approx(0.05)
-    # First pipeline yield happens after resample advances the clock.
-    assert tracker.e2e_s == pytest.approx(1.40)
-
-
-def test_stream_preserves_first_audio_across_later_segments(monkeypatch, chattts_modules):
-    chatTTS_handler, ChatTTSHandler = chattts_modules
-    clock = [50.0]
-    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
-
-    def first_infer(*_a, **_k):
-        clock[0] = 50.08
-        yield [_tone()]
-        clock[0] = 50.90
+        now += 0.85
         yield [_tone(12000)]
 
-    handler = _handler(ChatTTSHandler, stream=True, chunks=[_tone()])
-    handler.model = SimpleNamespace(infer=first_infer)
-    store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)
-
-    list(
-        handler.process(
-            TTSInput(
-                text="one",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=49.5,
-            )
-        )
-    )
-    assert tracker.tts_ttfa_s == pytest.approx(0.08)
-    first_e2e = tracker.e2e_s
-    assert first_e2e is not None
-
-    clock[0] = 80.0
-
-    def later_infer(*_a, **_k):
-        clock[0] = 80.50
-        yield [_tone()]
-
-    handler.model = SimpleNamespace(infer=later_infer)
-    list(
-        handler.process(
-            TTSInput(
-                text="two",
-                response_key="resp-1",
-                turn_id="turn_1",
-                turn_revision=0,
-                speech_stopped_at_s=49.5,
-            )
-        )
-    )
-
-    assert tracker.tts_ttfa_s == pytest.approx(0.08)
-    assert tracker.e2e_s == pytest.approx(first_e2e)
-
-
-def test_non_stream_records_ttfa_before_resample(monkeypatch, chattts_modules):
-    chatTTS_handler, ChatTTSHandler = chattts_modules
-    clock = [10.0]
-    monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
-
-    def slow_resample(chunk, *, orig_sr, target_sr):
-        clock[0] = 10.30
-        return chunk[: int(len(chunk) * target_sr / orig_sr)].astype(np.float32)
-
-    monkeypatch.setattr(chatTTS_handler, "librosa", SimpleNamespace(resample=slow_resample))
-
-    def infer(*_a, **_k):
-        clock[0] = 10.04
+    def infer(*args, **kwargs):
+        nonlocal now
+        if stream:
+            return streaming_chunks()
+        now += provider_delay
         return [_tone()]
 
-    handler = _handler(ChatTTSHandler, stream=False, chunks=[_tone()])
-    handler.model = SimpleNamespace(infer=infer)
+    monkeypatch.setattr(module.soxr.ResampleStream, "resample_chunk", slow_push)
+    monkeypatch.setattr(module, "librosa", SimpleNamespace(resample=slow_resample))
+    handler = _handler(handler_type, stream=stream, infer=infer)
     store = handler.turn_latency_store = TurnLatencyStore()
-    tracker = store.get_or_create_response("resp-2", turn_id="turn_2", turn_revision=0)
-
-    outputs = list(
-        handler.process(
-            TTSInput(
-                text="hello",
-                response_key="resp-2",
-                turn_id="turn_2",
-                turn_revision=0,
-                speech_stopped_at_s=9.5,
-            )
-        )
-    )
-
-    assert outputs
-    assert tracker.tts_ttfa_s == pytest.approx(0.04)
-    assert tracker.e2e_s == pytest.approx(0.80)
+    tracker = store.get_or_create_response("resp-1", turn_id="turn_1", turn_revision=0)
+    for text, provider_delay in [("hello", 0.05), ("later", 0.50)]:
+        item = TTSInput(text=text, response_key="resp-1", turn_id="turn_1", turn_revision=0, speech_stopped_at_s=99)
+        assert list(handler.process(item))
+        assert tracker.tts_ttfa_s == pytest.approx(0.05)
+        assert tracker.e2e_s == pytest.approx(1.40)
+        now += 30
 
 
 def test_empty_provider_chunk_leaves_latency_unset(monkeypatch, chattts_modules):
@@ -182,7 +94,9 @@ def test_empty_provider_chunk_leaves_latency_unset(monkeypatch, chattts_modules)
     clock = [1.0]
     monkeypatch.setattr("speech_to_speech.pipeline.turn_latency.perf_counter", lambda: clock[0])
 
-    handler = _handler(ChatTTSHandler, stream=True, chunks=[np.empty(0, dtype=np.float32)])
+    handler = _handler(
+        ChatTTSHandler, stream=True, infer=lambda *args, **kwargs: iter([[np.empty(0, dtype=np.float32)]])
+    )
     store = handler.turn_latency_store = TurnLatencyStore()
     tracker = store.get_or_create_response("resp-3", turn_id="turn_3", turn_revision=0)
 

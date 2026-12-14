@@ -75,9 +75,6 @@ def _render_transcript(snapshot: list[Any]) -> str:
         item_type = item.get("type", "message")
         role: str = item.get("role", "")
 
-        if role == "system":
-            continue
-
         if item_type == "function_call":
             name = item.get("name", "")
             args = item.get("arguments", "")
@@ -89,7 +86,7 @@ def _render_transcript(snapshot: list[Any]) -> str:
             lines.append(f"[Tool result: {out}]")
             continue
 
-        # Regular user / assistant message
+        # Conversation messages, including system updates in the compacted turns.
         content = item.get("content", "")
         if isinstance(content, list):
             text = " ".join(
@@ -124,9 +121,11 @@ def _extract_json(text: str) -> dict[str, Any]:
         return json.loads(m.group(1))
 
     start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        return json.loads(text[start : end + 1])
+    if start != -1:
+        try:
+            return json.JSONDecoder().raw_decode(text[start:])[0]
+        except json.JSONDecodeError:
+            pass
 
     raise ValueError(f"No JSON object found in compaction response: {text!r}")
 

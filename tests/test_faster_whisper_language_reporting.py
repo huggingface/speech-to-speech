@@ -99,18 +99,9 @@ def run(handler):
 # --- the reported language must be the one actually used ----------------------------------
 
 
-def test_reports_the_transcribed_language_not_the_requested_one(handler_module):
-    """`tiny.en` overrides a requested non-English language to `en` and records it in info.
-
-    Reporting the request would tell the LLM and TTS to use German for English audio.
-    """
-    handler = make_handler(handler_module, language="de", info=FakeInfo(language="en"))
-
-    assert run(handler)[0].language_code == "en"
-
-
-def test_pinned_language_is_reported_when_the_model_honours_it(handler_module):
-    handler = make_handler(handler_module, language="de", info=FakeInfo(language="de"))
+@pytest.mark.parametrize("detected", ["de", "en", "fr"])
+def test_pinned_request_reports_actual_decoded_language(handler_module, detected):
+    handler = make_handler(handler_module, language="de", info=FakeInfo(language=detected))
 
     outputs = run(handler)
 
@@ -119,35 +110,27 @@ def test_pinned_language_is_reported_when_the_model_honours_it(handler_module):
     assert outputs[0].text == "Hello there."
     assert outputs[0].turn_id == "turn_1"
     assert outputs[0].turn_revision == 1
-    assert outputs[0].language_code == "de"
+    assert outputs[0].language_code == detected
     assert handler.model.calls[0]["language"] == "de"
 
 
-def test_session_selection_overrides_faster_whisper_setup(handler_module):
+@pytest.mark.parametrize("selected,reported", [("es", "es"), ("auto", "es-auto")])
+def test_session_selection_overrides_setup_language(handler_module, selected, reported):
     handler = make_handler(handler_module, language="en", info=FakeInfo(language="es"))
     audio = vad_audio()
     audio.runtime_config = RuntimeConfig(
-        session=RealtimeSessionCreateRequest(type="realtime", audio={"input": {"transcription": {"language": "es"}}})
+        session=RealtimeSessionCreateRequest(
+            type="realtime",
+            audio={"input": {"transcription": {"language": selected}}},
+        )
     )
-
-    output = list(handler.process(audio))[0]
-
-    assert handler.model.calls[0]["language"] == "es"
-    assert output.language_code == "es"
-    assert handler.start_language == "en"
-
-
-def test_session_auto_removes_faster_whisper_setup_language(handler_module):
-    handler = make_handler(handler_module, language="en", info=FakeInfo(language="es"))
-    audio = vad_audio()
-    audio.runtime_config = RuntimeConfig(
-        session=RealtimeSessionCreateRequest(type="realtime", audio={"input": {"transcription": {"language": "auto"}}})
-    )
-
-    output = list(handler.process(audio))[0]
-
-    assert "language" not in handler.model.calls[0]
-    assert output.language_code == "es-auto"
+    (output,) = handler.process(audio)
+    sent = handler.model.calls[0]
+    if selected == "auto":
+        assert "language" not in sent
+    else:
+        assert sent["language"] == selected
+    assert output.language_code == reported
     assert handler.start_language == "en"
 
 
@@ -159,16 +142,6 @@ def test_detected_language_is_reported_with_the_auto_suffix(handler_module):
     )
 
     assert run(handler)[0].language_code == "sv-auto"
-
-
-def test_auto_suffix_depends_on_the_request_not_the_detection(handler_module):
-    """A pinned request never gets `-auto`, even when the model picks a different language."""
-    handler = make_handler(handler_module, language="de", info=FakeInfo(language="fr"))
-
-    code = run(handler)[0].language_code
-
-    assert code == "fr"
-    assert not code.endswith("-auto")
 
 
 def test_reported_language_resolves_to_an_llm_language_name(handler_module):
@@ -192,53 +165,25 @@ def test_languages_outside_the_original_map_now_resolve(handler_module, code):
 # --- setup must not consume the caller's configuration ------------------------------------
 
 
-def test_setup_does_not_mutate_the_caller_gen_kwargs(handler_module):
-    """adapt_gen_kwargs() mutates what it is given, so setup() has to normalize a copy."""
-    caller_kwargs = {"return_timestamps": False, "language": "auto"}
-    original = dict(caller_kwargs)
-
+@pytest.mark.parametrize("language,timestamps", [("auto", False), ("de", True)])
+def test_setup_preserves_callers_generation_options(handler_module, language, timestamps):
+    kwargs = {"return_timestamps": timestamps, "language": language}
+    original = kwargs.copy()
     handler = object.__new__(handler_module.FasterWhisperSTTHandler)
-    handler.setup(model_name="tiny", gen_kwargs=caller_kwargs)
-
-    assert caller_kwargs == original
-
-
-def test_setup_does_not_mutate_the_caller_gen_kwargs_when_pinned(handler_module):
-    caller_kwargs = {"return_timestamps": True, "language": "de"}
-    original = dict(caller_kwargs)
-
-    handler = object.__new__(handler_module.FasterWhisperSTTHandler)
-    handler.setup(model_name="tiny", gen_kwargs=caller_kwargs)
-
-    assert caller_kwargs == original
+    handler.setup(model_name="tiny", gen_kwargs=kwargs)
+    assert kwargs == original
 
 
 # --- "auto" must not reach transcribe() ---------------------------------------------------
 
 
-@pytest.mark.parametrize("value", ["auto", "AUTO", " auto "])
-def test_auto_is_removed_from_gen_kwargs(handler_module, value):
-    """transcribe() rejects unrecognised language names, so auto means 'omit it'."""
-    handler = make_handler(handler_module, language=value)
-
+@pytest.mark.parametrize("value", ["auto", "AUTO", " auto ", ..., None])
+def test_auto_language_is_omitted_and_detection_reported(handler_module, value):
+    handler = make_handler(handler_module, language=value, info=FakeInfo(language="fr"))
     assert handler.start_language is None
     assert "language" not in handler.gen_kwargs
-    run(handler)
+    assert run(handler)[0].language_code == "fr-auto"
     assert "language" not in handler.model.calls[0]
-
-
-def test_absent_language_is_treated_as_auto_detect(handler_module):
-    handler = make_handler(handler_module, language=..., info=FakeInfo(language="fr"))
-
-    assert handler.start_language is None
-    assert run(handler)[0].language_code == "fr-auto"
-
-
-def test_explicit_none_is_treated_as_auto_detect(handler_module):
-    handler = make_handler(handler_module, language=None, info=FakeInfo(language="fr"))
-
-    assert handler.start_language is None
-    assert run(handler)[0].language_code == "fr-auto"
 
 
 def test_invalid_language_is_passed_through_rather_than_silently_auto(handler_module):
@@ -253,22 +198,17 @@ def test_invalid_language_is_passed_through_rather_than_silently_auto(handler_mo
 # --- degenerate detection output ----------------------------------------------------------
 
 
-def test_missing_language_on_info_falls_back_to_the_request(handler_module):
-    handler = make_handler(handler_module, language="de", info=FakeInfo())
-
-    assert run(handler)[0].language_code == "de"
-
-
-def test_missing_language_on_info_in_auto_mode_reports_none(handler_module):
-    handler = make_handler(handler_module, language="auto", info=FakeInfo())
-
-    assert run(handler)[0].language_code is None
-
-
-def test_empty_detected_language_falls_back_to_the_request(handler_module):
-    handler = make_handler(handler_module, language="de", info=FakeInfo(language=""))
-
-    assert run(handler)[0].language_code == "de"
+@pytest.mark.parametrize(
+    "requested,info,expected",
+    [
+        ("de", FakeInfo(), "de"),
+        ("auto", FakeInfo(), None),
+        ("de", FakeInfo(language=""), "de"),
+    ],
+)
+def test_missing_detection_falls_back_to_request(handler_module, requested, info, expected):
+    handler = make_handler(handler_module, language=requested, info=info)
+    assert run(handler)[0].language_code == expected
 
 
 @pytest.mark.parametrize("language", ["auto", "en"])
@@ -291,7 +231,7 @@ def test_segment_text_is_joined_and_stripped(handler_module):
 
 def test_timing_logs_only_final_transcriptions(handler_module):
     handler = make_handler(handler_module)
-    handler._times = [0.01]
+    handler._last_time = 0.01
 
     final = run(handler)
     audio = vad_audio()

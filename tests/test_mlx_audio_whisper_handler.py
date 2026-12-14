@@ -46,7 +46,7 @@ class FakeModel:
 
     def generate(self, audio, verbose=False, **gen_kwargs):
         self.calls.append(gen_kwargs)
-        # The global MLX lock is an RLock; a non-blocking acquire from another thread
+        # A non-blocking acquire from another thread
         # fails only if this thread's caller already holds it.
         self.lock_held_during_generate.append(_lock_held_by_other_thread())
         if isinstance(self.result, Exception):
@@ -59,10 +59,8 @@ def _lock_held_by_other_thread() -> bool:
     acquired_elsewhere: list[bool] = []
 
     def probe():
-        got = mlx_lock._mlx_lock.acquire(blocking=False)
-        acquired_elsewhere.append(got)
-        if got:
-            mlx_lock._mlx_lock.release()
+        with mlx_lock.MLXLockContext(timeout=0) as acquired:
+            acquired_elsewhere.append(acquired)
 
     thread = threading.Thread(target=probe)
     thread.start()

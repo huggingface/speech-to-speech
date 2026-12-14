@@ -334,6 +334,7 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
             llm_proxy_config=build_llm_proxy_config(args.module_kwargs, args.llm_backend)
             if args.module_kwargs.enable_llm_proxy
             else None,
+            warm_auto_language_detector=not local,
         )
         result._resources.append(result.server)
         result._handlers.append(result.server)

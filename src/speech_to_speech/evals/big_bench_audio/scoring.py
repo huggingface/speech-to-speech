@@ -70,8 +70,9 @@ _MARKER_RE = re.compile(
 _YES_RE = re.compile(r"\b(?:yes|yeah|yep|yup)\b", re.IGNORECASE)
 _NO_RE = re.compile(r"\b(?:no|nope|nah)\b", re.IGNORECASE)
 _VALID_RE = re.compile(r"\b(?:in\s*-?\s*valid|invalid|valid)\b", re.IGNORECASE)
-# Matches "not valid" and "not deductively valid", but not "not sure this is valid".
-_NEGATION_RE = re.compile(r"\b(?:not|isn't|aren't|never|n't)\b(?:\s+\w+ly)?\s*$", re.IGNORECASE)
+# Matches "not valid", "not deductively valid" and "wasn't valid", but not "not sure this is valid".
+# A contraction's "n't" sits inside its word, where a leading \b cannot match.
+_NEGATION_RE = re.compile(r"\b(?:not|never|\w*n['’]t)\b(?:\s+\w+ly)?\s*$", re.IGNORECASE)
 
 _NUMBER_WORDS: dict[str, int] = {
     "zero": 0,
@@ -135,8 +136,8 @@ def _extract_valid(text: str, *, first: bool) -> Optional[str]:
         return None
     match = matches[0] if first else matches[-1]
     label = "valid" if match.group(0).lower().replace("-", "").replace(" ", "") == "valid" else "invalid"
-    if label == "valid" and _negated(text, match.start()):
-        return "invalid"
+    if _negated(text, match.start()):
+        return "invalid" if label == "valid" else "valid"
     return label
 
 

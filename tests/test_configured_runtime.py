@@ -205,6 +205,7 @@ def test_local_uses_one_client_and_preserves_explicit_settings(config, builder, 
         config.sources[("runtime", "client", key)] = "file"
     result = runtime.build_configured_server(config, Event(), local=True)
     assert result.server.host == "127.0.0.1"
+    assert result.server.warm_auto_language_detector is False
     assert len(result.pools["primary"]) == 2
     assert result.client.config.url == "ws://127.0.0.1:12345/v1/realtime"
     assert result.client.config.playback_buffer_ms == 0
@@ -351,6 +352,7 @@ def test_cleanup_error_does_not_stop_reverse_cleanup(config, monkeypatch):
 def test_listener_failure_stops_workers_and_wait_reports_error(config, builder, monkeypatch):
     config.pipelines = {"primary": config.pipelines["primary"]}
     result = runtime.build_configured_server(config, Event())
+    assert result.server.warm_auto_language_detector is True
     handlers = [u.handlers[0] for u in result.pools["primary"]]
     monkeypatch.setattr(result.server, "run", lambda: (_ for _ in ()).throw(RuntimeError("SECRET_LISTENER")))
     try:

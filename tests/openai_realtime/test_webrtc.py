@@ -30,8 +30,8 @@ from scipy.signal import resample_poly
 aiortc = pytest.importorskip("aiortc")
 av = pytest.importorskip("av")
 
-import httpx  # noqa: E402  (ships with the openai dependency)
-from aioice.ice import Connection  # noqa: E402
+import httpx2  # noqa: E402  (ships with the openai dependency)
+from aioice.ice import Connection, StunProtocol  # noqa: E402
 from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, clock  # noqa: E402
 from aiortc.codecs.opus import OpusDecoder, OpusEncoder  # noqa: E402
 from aiortc.jitterbuffer import JitterFrame  # noqa: E402
@@ -919,6 +919,82 @@ class TestBargeInAfterResponseDone:
                 assert seen_at_speech_start == ["Sure, here are"]
         stop_event.set()
 
+    @pytest.mark.asyncio
+    async def test_barge_in_threshold_holds_until_webrtc_buffer_drains(self, monkeypatch):
+        """After response completion clears response_playing, buffered WebRTC audio still keeps barge_in_ms active."""
+        from queue import Queue
+
+        import torch
+
+        from speech_to_speech.api.openai_realtime.pipeline_unit import SessionState
+        from speech_to_speech.pipeline.messages import VADAudio
+        from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+        from speech_to_speech.VAD.vad_handler import VADHandler
+        from tests.test_vad_iterator import _FakeVADModel
+
+        unit = _make_unit()
+        session_id = unit.service.register()
+        pc = Mock(sctp=None)
+        pc.getTransceivers.return_value = []
+        pc.close = AsyncMock()
+        rtc = WebRTCSession(pc, on_client_event=AsyncMock(), on_audio=Mock(), on_open=AsyncMock(), on_closed=Mock())
+        unit.session = SessionState(transport=rtc, session_id=session_id)
+
+        # Write two 20 ms frames (40 ms at 16 kHz -> 1920 samples at 48 kHz) and finish the response,
+        # mirroring AUDIO_RESPONSE_DONE clearing unit.response_playing while WebRTC audio is still queued.
+        await rtc.send_audio_chunk(unit.service, session_id, bytes(640 * 2))
+        await rtc.send_events(unit.service.finish_response(session_id))
+        unit.response_playing.clear()
+        assert rtc.has_pending_audio()
+        assert unit.is_response_playing()
+
+        probs = [0.7] * 8 + [0.0] * 4 + [0.7] * 8 + [0.0] * 4
+        monkeypatch.setattr(torch.hub, "load", lambda *_args, **_kwargs: (_FakeVADModel(probs), None))
+        should_listen = ThreadingEvent()
+        should_listen.set()
+        vad = VADHandler(
+            ThreadingEvent(),
+            Queue(),
+            Queue(),
+            setup_kwargs={
+                "should_listen": should_listen,
+                "speculative_turns": SpeculativeTurnTracker(),
+                "thresh": 0.6,
+                "min_silence_ms": 64,
+                "min_speech_ms": 192,
+                "barge_in_ms": 384,
+                "speech_pad_ms": 0,
+                "smart_turn": False,
+                "response_playing": unit.response_playing,
+                "has_pending_playback": unit.has_pending_playback,
+            },
+        )
+        chunk = np.zeros(512, dtype=np.int16).tobytes()
+
+        # 256 ms (8 chunks) is rejected while WebRTC still holds unplayed audio.
+        before_drain = [out for _ in range(12) for out in vad.process(chunk) if isinstance(out, VADAudio)]
+        assert before_drain == []
+
+        # Drain the paced WebRTC track buffer; once empty, the same 256 ms candidate opens a turn.
+        while rtc._track.buffered_bytes > 0:
+            await rtc._track.recv()
+        assert not rtc.has_pending_audio()
+        assert not unit.is_response_playing()
+
+        after_drain = [out for _ in range(12) for out in vad.process(chunk) if isinstance(out, VADAudio)]
+        assert [(item.turn_id, item.turn_revision) for item in after_drain] == [("turn_1", 0)]
+
+        # Explicit discard and session close clear pending state immediately without waiting for track drain.
+        await rtc.send_audio_chunk(unit.service, session_id, bytes(640 * 2))
+        assert rtc.has_pending_audio()
+        rtc.discard_pending_audio()
+        assert not rtc.has_pending_audio()
+
+        await rtc.send_audio_chunk(unit.service, session_id, bytes(640 * 2))
+        assert rtc.has_pending_audio()
+        await rtc.close()
+        assert not rtc.has_pending_audio()
+
     def test_speech_start_cuts_completed_reply_to_played_audio(self):
         unit = _make_unit()
         stop_event = ThreadingEvent()
@@ -1064,8 +1140,19 @@ class TestWebRTCLoopback:
         first_close = None
         second_close = None
         release_sweep = asyncio.Event()
+        release_checks = asyncio.Event()
         closed_calls = []
         close_server_pc = server_pc.close
+        send_request = StunProtocol.request
+
+        # Both peers share one host, so a check normally finishes in a few
+        # milliseconds, before the polling below can see it pending. Hold each
+        # STUN request so close() always has an unfinished check to cancel and await.
+        async def _hold_request(self, *args, **kwargs):
+            await release_checks.wait()
+            return await send_request(self, *args, **kwargs)
+
+        monkeypatch.setattr(StunProtocol, "request", _hold_request)
 
         def _pending_ice_checks():
             return {
@@ -1152,6 +1239,7 @@ class TestWebRTCLoopback:
             assert len(closed_calls) == 1
         finally:
             release_sweep.set()
+            release_checks.set()
             close_tasks = [task for task in (first_close, second_close) if task is not None]
             if close_tasks:
                 await asyncio.gather(*close_tasks, return_exceptions=True)
@@ -1242,7 +1330,7 @@ class TestWebRTCLoopback:
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
 
-            async with httpx.AsyncClient() as client:
+            async with httpx2.AsyncClient() as client:
                 resp = await client.post(
                     f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
                     content=pc.localDescription.sdp,
@@ -1376,7 +1464,7 @@ class TestWebRTCLoopback:
             await pc.close()
 
     async def test_rejects_wrong_content_type(self, server_env):
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             resp = await client.post(
                 f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
                 json={"sdp": "nope"},
@@ -1384,7 +1472,7 @@ class TestWebRTCLoopback:
             )
         assert resp.status_code == 415
 
-    async def test_rejects_when_pool_full(self, server_env):
+    async def test_full_pool_rejects_calls_until_the_owner_hangs_up(self, server_env):
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         try:
             pc.createDataChannel("oai-events")
@@ -1392,60 +1480,24 @@ class TestWebRTCLoopback:
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
 
-            async with httpx.AsyncClient() as client:
-                first = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
+            async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{server_env.port}", timeout=10.0) as client:
+                offer_request = {"content": pc.localDescription.sdp, "headers": {"Content-Type": "application/sdp"}}
+                first = await client.post("/v1/realtime/calls", **offer_request)
                 assert first.status_code == 201
+                second = await client.post("/v1/realtime/calls", **offer_request)
+                assert second.status_code == 503
+                assert second.json()["error"]["type"] == "session_limit_reached"
 
-                second = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
-            assert second.status_code == 503
-            assert second.json()["error"]["type"] == "session_limit_reached"
-        finally:
-            await pc.close()
-
-    async def test_delete_location_hangs_up(self, server_env):
-        """DELETE on the Location URL advertised by the 201 releases the unit;
-        an unknown call id answers 404."""
-        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-        try:
-            pc.createDataChannel("oai-events")
-            pc.addTrack(AudioStreamTrack())
-            offer = await pc.createOffer()
-            await pc.setLocalDescription(offer)
-
-            async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
-                    content=pc.localDescription.sdp,
-                    headers={"Content-Type": "application/sdp"},
-                    timeout=10.0,
-                )
-                assert resp.status_code == 201
-                location = resp.headers["location"]
-
-                missing = await client.delete(
-                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls/no-such-call",
-                    timeout=10.0,
-                )
+                missing = await client.delete("/v1/realtime/calls/no-such-call")
                 assert missing.status_code == 404
-
-                hangup = await client.delete(f"http://127.0.0.1:{server_env.port}{location}", timeout=10.0)
+                hangup = await client.delete(first.headers["location"])
                 assert hangup.status_code == 200
         finally:
             await pc.close()
         await _wait_for_release(server_env)
 
     async def test_invalid_offer_releases_unit(self, server_env):
-        async with httpx.AsyncClient() as client:
+        async with httpx2.AsyncClient() as client:
             resp = await client.post(
                 f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
                 content="not an sdp",
@@ -1474,7 +1526,7 @@ class TestWebRTCLoopback:
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
 
-            async with httpx.AsyncClient() as client:
+            async with httpx2.AsyncClient() as client:
                 resp = await client.post(
                     f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
                     content=pc.localDescription.sdp,
@@ -1619,3 +1671,31 @@ async def test_conversation_delete_uses_shared_data_channel_dispatch():
         assert unit.service._state(conn_id).runtime_config.chat.init_chat_message is None
     finally:
         unit.service.unregister(conn_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "incomplete", "failed", "cancelled", "discard"])
+async def test_output_resampler_does_not_carry_speech_into_next_response(ending):
+    unit = _make_unit()
+    session_id = unit.service.register()
+    rtc = WebRTCSession(Mock(), on_client_event=AsyncMock(), on_audio=Mock(), on_open=AsyncMock(), on_closed=Mock())
+    samples = np.zeros(700, dtype=np.int16)
+    samples[-1] = 20000
+    await rtc.send_audio_chunk(unit.service, session_id, samples.tobytes())
+    if ending == "discard":
+        rtc.discard_pending_audio()
+    await rtc.send_events(
+        unit.service.finish_response(session_id, status="cancelled" if ending == "discard" else ending)
+    )
+    first = np.frombuffer(bytes(rtc._track._buffer), dtype=np.int16)
+    if ending not in ("cancelled", "discard"):
+        assert first.size == samples.size * 3
+        assert np.max(np.abs(first[-60:].astype(int))) >= 19000
+    else:
+        assert not np.any(first)
+    rtc._track.clear()
+    await rtc.send_audio_chunk(unit.service, session_id, bytes(1400))
+    await rtc.send_events(unit.service.finish_response(session_id))
+    second = np.frombuffer(bytes(rtc._track._buffer), dtype=np.int16)
+    assert second.size == 2100
+    assert not np.any(second)

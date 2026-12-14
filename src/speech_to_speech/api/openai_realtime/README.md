@@ -158,12 +158,20 @@ Build a session language selector from `conversation.selectable_languages`: choi
 the adapters can honor and session validation accepts. A `null` value means complete
 coverage is unknown. Some adapters accept hints they ignore; that does not establish
 selection support. Parakeet TDT v3 has multilingual coverage but no selectable
-session languages because its decoder accepts no hint.
+session languages because its decoder accepts no hint. A client can still send a
+covered input language as a preference. Parakeet keeps decoding automatically,
+and a compatible update applies all its other session settings as usual.
 
 Each handler's `supports_auto` describes automatic language selection; `null`
 means unknown. `conversation.session_auto_supported` says whether validation
 accepts `"auto"`. That value can be true for a fixed-language model: `"auto"` uses
 the adapter's configured behavior and does not turn a fixed model into a detector.
+
+In `serve` mode, if any pipeline accepts a session selection of `"auto"`, the
+server warms the shared assistant-language detector before accepting
+connections; `local` loopback mode skips this startup warmup. With
+`--detect_llm_output_language` off, only responses created with an explicit
+Auto selection classify assistant text for TTS.
 
 After pipeline construction, handlers expose native metadata as an immutable
 `SpeechLanguageCapabilities` value through `language_capabilities`; custom handlers
@@ -180,11 +188,25 @@ speech-to-speech serve --stt openai --tts openai \
   --stt_auto_language_supported true --tts_auto_language_supported false
 ```
 
-These declarations fill missing metadata and constrain named session choices;
-they cannot add a language control that the adapter lacks. A declaration that
-conflicts with known backend metadata raises a startup error. Omit a flag to
-retain discovered metadata or report unknown. Check the deployed model's
+The flags override discovered coverage and automatic-selection metadata. The
+server logs a warning when an explicit value differs. Decoder restrictions and
+fixed upstream hints still apply. For local or repackaged Parakeet checkpoints,
+discovery reads the language metadata in a local or cached Hub model card.
+Use the flags when checkpoint metadata is unavailable. Check the deployed model's
 configuration rather than inferring support from its served name.
+
+A `session.update` that selects a language outside the STT coverage is refused
+with an `invalid_request_error`, and none of that update applies. Pass
+`--stt_unsupported_language auto` to apply the update with automatic language
+detection instead. `session.updated` then reports `transcription.language` as
+`auto`, so a client that compares it with the language it asked for can tell its
+user. The bundled demo client does this and shows a notice next to the language
+picker.
+
+The fallback needs a backend that declares automatic detection: discovered, or
+`--stt_auto_language_supported true` for a remote model. Unknown detection
+support keeps the refusal. A language the TTS backend cannot speak is refused
+before any fallback, and the previous session settings stay in place.
 
 ### Terminal status details
 
@@ -389,6 +411,37 @@ Both handlers yield ordered `AssistantTextPart` and `AssistantToolCallPart` valu
 3. If the tool result needs to be spoken to the user, such as camera/search/data results, the client sends `response.create` to trigger follow-up generation.
 4. For fire-and-forget robot actions such as dance, emotion, head movement, stop, or idle tools, the client can stop after `conversation.item.created`; the assistant should already have spoken the natural lead-in before the tool call.
 
+### Long-running tools
+
+A tool that has not returned does not block the conversation: the user can keep talking, and `response.create` is accepted while calls are running. The model is shown each running call paired with a stand-in output saying the tool is still running, so every backend gets a valid request and the model can see it already made the call. While any call is running, the newest user message in the request also carries one line, marked as not said by the user, that lists the calls still running, including ones the client created itself or whose turn has been trimmed from history; with several in flight, models otherwise lose track and issue them again.
+
+The result is accepted whenever it arrives, in any order, and never starts a response by itself. Each call takes one result: a second `function_call_output` for the same `call_id` is rejected with `invalid_conversation_item` (`invalid_input_item` when it is sent as `response.create` input). If the model has replied in the meantime, to new input or to another `response.create`, the result is shown to it where it arrived, as a message marked as not said by the user, so the client's follow-up `response.create` announces it. When the user's next words follow it directly, a closing `[End of tool result]` line separates the two. Stored history and the wire protocol are unchanged; both renderings exist only in the model request.
+
+Two things follow from this. A call counts as running until an output arrives: a client that gives up on a tool should still send an output saying so, or delete the call item, because the model is otherwise told on every turn that the tool is still running. And a result that arrives late is shown to the model in the user role, marked but not isolated, so a tool that returns text from outside (a web page, a search result) deserves the same care as text pasted into a user message.
+
+One request is still rejected with `function_call_output_pending`: a `response.create` sent right after a tool result while other calls are running that the user has not spoken after, typically the rest of a parallel batch. A message with only an image does not count as the user speaking. Clients that request a follow-up after every result therefore get one reply for the whole batch.
+
+The packaged Python client (`talk`, `local`) follows the same rule. Results of one response are delivered in call order and get one follow-up. Responses do not wait for each other, so the result of a tool called in a later turn is delivered and announced while an earlier tool is still running. If the server holds the follow-up back, the result stays queued and is announced with the next one.
+
+A cancelled response (a barge-in or `response.cancel`) keeps every function call whose `response.function_call_arguments.done` it had sent, from any backend: the client has the full arguments and may already be running the tool. Kept calls are listed as `completed` in its `response.done`, stay in history, and their outputs are still expected. A client that abandons such a call should still send an output saying so; otherwise the model is told on every turn that the tool is still running. The packaged client lets these calls finish and delivers their results. A call listed as `incomplete` was not kept, and an output for it is rejected: this is the case for out-of-band responses, which never write to the conversation, and for failed or incomplete responses.
+
+#### Start-and-notify: the pattern to prefer for work that takes minutes
+
+When the client controls the tool, make it return at once and report the outcome later:
+
+1. The tool starts the work in the background and returns a handle straight away, for example `{"job_id": "a1", "state": "started"}`. The model's next reply ("I've started that") is then based on a real result.
+2. When the work finishes, fails or needs input, the client adds a user message marked as not coming from the user and asks for a response:
+
+```json
+{"type": "conversation.item.create", "item": {"type": "message", "role": "user", "content": [
+  {"type": "input_text", "text": "[background event, not said by the user] Job a1 finished: the site is in ~/sites/bakery"}]}}
+{"type": "response.create"}
+```
+
+3. The session instructions say what such messages are ("messages marked [background event] come from the system, not the user: tell the user briefly what happened") and when to call the tool ("call start_job at once; do not ask for details first"). A status tool lets the model answer "how is it going?".
+
+The client chooses the moment to deliver the event, typically once the user has stopped speaking and no reply is playing, and can drop one that is no longer relevant. With this pattern no call is ever left without a result, so the stand-in described above never appears; that behaviour remains the fallback for tools that cannot return early.
+
 ### Packaged Python client tools
 
 The microphone/speaker client used by `talk` and `local` only executes explicitly declared Python tools. An importable tool module provides flattened Realtime function definitions in `TOOLS` and an async `execute_tool(name, arguments)` callback:
@@ -456,7 +509,7 @@ export YDC_API_KEY="your-key"
 
 Return `ToolResult(output, create_response=False)` for a fire-and-forget action that should not produce another assistant turn. The client submits every pending tool output before sending one follow-up `response.create` if any result requests one. Plain return values use the module-wide `CREATE_RESPONSE` fallback, which defaults to `True`; set it to `False` when most tools in a module are fire-and-forget and opt individual result-bearing tools back in with `ToolResult`.
 
-Calls start as soon as their standard `response.function_call_arguments.done` events arrive, away from the receive loop. Completed outputs are submitted in protocol `output_index` order from `response.output_item.added`; the terminal `response.output` provides the same ordering authority for compatible servers that omit the added event. This lets tool work and hidden follow-up generation overlap acknowledgement speech without turning completion-event timing into conversation order. The client still waits for the origin `response.done(status="completed")` before sending one public follow-up `response.create`; cancelled or incomplete responses cancel any results that have not already been submitted. `execute_tool` may be an async function, an object with async `__call__`, or another callable that returns an awaitable. Unknown tools, malformed JSON, non-awaitable handlers, and handler failures are returned as `function_call_output` errors and always request a recovery response, even when the module default is fire-and-forget. Outstanding async handlers are cancelled on disconnect or shutdown.
+Calls start as soon as their standard `response.function_call_arguments.done` events arrive, away from the receive loop. Completed outputs are submitted in protocol `output_index` order from `response.output_item.added`; the terminal `response.output` provides the same ordering authority for compatible servers that omit the added event. This lets tool work and hidden follow-up generation overlap acknowledgement speech without turning completion-event timing into conversation order. The client still waits for the origin `response.done` before sending one public follow-up `response.create`. A cancelled response keeps the calls it lists as `completed`: they run to the end and their results are submitted and followed up as usual. Its other calls, and every call of an incomplete or failed response, are cancelled along with any result that has not already been submitted. `execute_tool` may be an async function, an object with async `__call__`, or another callable that returns an awaitable. Unknown tools, malformed JSON, non-awaitable handlers, and handler failures are returned as `function_call_output` errors and always request a recovery response, even when the module default is fire-and-forget. Outstanding async handlers are cancelled on disconnect or shutdown.
 
 If a tool finishes while the user is speaking, the client submits its output but holds the follow-up `response.create` until the user's item is committed, when the turn can no longer reopen. A completed answer suppresses a follow-up only when the server reports that its model input included the result. A result that arrives after generation starts still needs a follow-up. Failed, cancelled and empty answers do not suppress it.
 
@@ -554,6 +607,31 @@ A client sets the VAD threshold and turns off interruption for its session with 
 With `interrupt_response: false` the server still sends `input_audio_buffer.speech_started` and transcribes the user, but it keeps the active response. A client that clears its playback queue on `speech_started` will still cut the reply off, so clients should only do that when interruption is on. A cancelled `response.done` or an `output_audio_buffer.cleared` event should still clear playback. The packaged Python client follows these rules, and `talk --vad-threshold` / `--no-interrupt-response` (or `vad_threshold` / `interrupt_response` under YAML `runtime.client`) set the fields.
 
 This is not the same as `--block-mic-during-playback`. That option stops sending microphone audio while the assistant speaks, so nothing is heard or transcribed until playback ends.
+
+### False-interruption recovery (`--min_interruption_words`)
+
+A cough, a noise or a short "mm-hm" cuts a reply like any barge-in. When that "turn" then transcribes to nothing, no response is created and the assistant stays silent. With `--min_interruption_words N` the reply carries on instead. `1` recovers from turns with no words, such as a cough or a failed transcription. `2` or more also dismisses shorter utterances, in any language. `0` (default) turns it off. Set it as a server default, or per session in `session.update` under `audio.input.turn_detection` (`min_interruption_words`, `false_interruption_timeout_ms`). Clients need no changes.
+
+- Speech that starts during a reply stops playback at once, with the standard events: `response.done` with status `cancelled`, then `input_audio_buffer.speech_started`. Playback stops as fast as without the option.
+- The reply is suspended instead of cancelled: generation keeps running and its output is held back.
+- The interrupting turn's own transcript decides, and it is transcribed as soon as the speech ends, without Smart Turn's processing delay. With at least `min_interruption_words` words the interruption stands: generation is cancelled and the turn is answered as usual.
+- With fewer words, an empty or failed transcription, or a segment the VAD dropped, the turn is closed as an unanswered turn. Its input item is published as usual (`speech_stopped`, `committed`, `conversation.item.created`, then the transcription event with what was heard, an empty transcript for a segment the VAD dropped), but it stays out of the model's context. The client can retrieve and delete the item like any other; an item whose transcription failed cannot be retrieved, with or without this option. The rest of the reply follows as a new response with a new item: first the audio the client had not played, restarted up to 600 ms earlier at a quiet gap between words, then what the generation produced meanwhile, then its live output. All of it is sent like live output, so speech interrupts it as fast.
+- A turn is only dismissed while the reply has something to carry on with. If the client had played all of it, or its unplayed audio is no longer kept, the turn is answered like any other, whatever its word count. For a reply that had finished generating, what counts is audio the client had not played: that is enough even when all its words already count as heard, and transcript that never got audio is not.
+- `false_interruption_timeout_ms` (default 2000) is how long the transcript may take once the interrupting speech has stopped. After that the interruption stands and the reply is not resumed, so a slow transcript never arrives under a resumed reply. (LiveKit Agents' `false_interruption_timeout` works the other way and resumes when it expires.) It also stands after 30 s in any case, for speech that never ends (a microphone muted mid-noise).
+- The interruption also stands if the client acts before the turn is settled: `response.cancel`, `response.create`, `conversation.item.create` or `delete`, `output_audio_buffer.clear`, or turning the option or `interrupt_response` off. A client that sends `response.cancel` on every `speech_started` therefore gets no recovery. A reply the client stopped itself while no interruption was being settled, with `response.cancel`, `output_audio_buffer.clear` or `conversation.item.truncate`, is not sent again either.
+
+Where playback stopped comes from the client's `conversation.item.truncate`, or from the server's estimate when the client sends none. The estimate assumes playback starts when audio is sent, so it can take a reply for played while a buffering client is still playing it. The client's report for that speech still counts until the turn is settled: it has to arrive before the transcript does, within `false_interruption_timeout_ms` of the end of the speech, and before the client acts or turns the option off. Each item keeps the transcript heard of it, the cancelled item its heard part and the new item the rest, so `conversation.item.retrieve`, `truncate` and `delete` address them separately. The model is shown the two as one assistant message.
+
+Limits:
+
+- It needs a speech-to-text backend: with `--stt none` the option is rejected.
+- Speech recognition often hears a cough as a short word ("Oh.", "P"), so `1` only recovers from noise that transcribes to nothing. `2` also recovers from those, but then a one-word command such as "Stop!" is dismissed like a one-word backchannel.
+- A reply that already delivered a function call is interrupted as usual: the client is running the call, and its output carries the conversation on.
+- The suspended reply keeps generating until the interrupting turn's transcript arrives, so the answer to a real interruption can start slightly later than without the option.
+- A reply interrupted before any of it was delivered is cancelled as usual and generated again if the turn is dismissed.
+- The server keeps the delivered audio of the newest reply, up to ten minutes (19 MB) per session. A longer reply is recovered only if playback had reached its last ten minutes.
+- Viseme events are not sent again with replayed audio.
+- On WebSocket, a playback report that arrives after the interrupting turn's transcript comes too late: the turn is settled from the server's estimate. The resumed reply can then skip a little unheard audio, or, with `2` or more, a one-word answer to a reply the client had finished playing can be dismissed. Clients that send `conversation.item.truncate` on `speech_started` report well before any transcript.
 
 ### Changing reasoning effort from a client
 

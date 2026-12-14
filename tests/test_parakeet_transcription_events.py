@@ -1,7 +1,7 @@
 import io
 import logging
 import sys
-from contextlib import contextmanager
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -107,11 +107,7 @@ def test_process_yields_partial_tagged_tuple(monkeypatch):
     handler.enable_live_transcription = True
     handler.processing_final = False
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._show_progressive_transcription = lambda audio: "partial text"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 
@@ -122,23 +118,25 @@ def test_process_yields_partial_tagged_tuple(monkeypatch):
     assert result[0].text == "partial text"
 
 
-def test_progressive_update_skips_busy_mlx_lock_without_warning(monkeypatch, caplog):
-    from threading import Lock
+def test_progressive_update_skips_busy_mlx_lock_without_warning(caplog):
+    from concurrent.futures import ThreadPoolExecutor
 
     from speech_to_speech.utils import mlx_lock
 
-    lock = Lock()
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", lock)
     handler = object.__new__(ParakeetTDTSTTHandler)
     handler.enable_live_transcription = True
     handler.processing_final = False
     handler.backend = "mlx"
     handler._show_progressive_transcription = lambda audio: pytest.fail("progressive STT ran without the lock")
 
-    with lock, caplog.at_level(logging.DEBUG):
+    def transcribe():
         result = list(handler.process(VADAudio(audio=np.zeros(16000, dtype=np.float32), mode="progressive")))
         with mlx_lock.MLXLockContext(handler_name="ParakeetSTT-Final", timeout=0.01) as acquired:
             assert not acquired
+        return result
+
+    with ThreadPoolExecutor(1) as worker, mlx_lock.MLXLockContext(), caplog.at_level(logging.DEBUG):
+        result = worker.submit(transcribe).result(2)
 
     assert result == []
     assert "ParakeetSTT-Progressive: Failed to acquire MLX lock" in caplog.text
@@ -155,11 +153,7 @@ def test_process_yields_final_transcript(monkeypatch):
     handler.last_language = "en"
     handler.start_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "I am here."
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -184,11 +178,7 @@ def test_configured_language_does_not_relabel_decoded_text(monkeypatch, backend,
     handler.last_language = "es"
     handler._detect_language_from_text = lambda text: detected_language
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     text = "This is a complete English sentence."
     if backend == "nano_parakeet":
 
@@ -233,11 +223,7 @@ def test_mlx_live_final_detects_combined_text_without_using_configured_language(
     handler.streaming_handler = SimpleNamespace(fixed_sentences=["This is"], fixed_end_time=0.5, reset=lambda: None)
     handler._detect_language_from_text = lambda text: "en"
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
 
     def decode_chunk(audio, verbose=False):
         calls.append((len(audio), verbose))
@@ -271,11 +257,7 @@ def test_session_auto_reset_does_not_report_setup_language(
     handler.start_language = "fr"
     handler.last_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio: "This is a complete English sentence."
     handler._process_mlx_final = lambda audio: "This is a complete English sentence."
     handler._detect_language_from_text = lambda text: detected_language
@@ -306,11 +288,7 @@ def test_session_auto_reset_keeps_transcript_when_language_detection_fails(monke
     handler.start_language = "fr"
     handler.last_language = None
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio: "This is a complete English sentence."
 
     def failed_detection(text):
@@ -339,7 +317,7 @@ def test_session_auto_reset_keeps_transcript_when_language_detection_fails(monke
 
 def test_parakeet_timing_logs_only_final_transcriptions():
     handler = object.__new__(ParakeetTDTSTTHandler)
-    handler._times = [0.01]
+    handler._last_time = 0.01
 
     assert handler.timing_log_level == logging.INFO
     assert handler.should_log_timing(Transcription(text="I am here.", language_code="en"))
@@ -357,11 +335,7 @@ def test_final_transcription_resets_live_streaming_state(monkeypatch):
     reset_calls = []
     handler.streaming_handler = SimpleNamespace(reset=lambda: reset_calls.append(True))
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "I am here."
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -382,11 +356,7 @@ def test_turn_change_resets_live_streaming_state_before_progressive(monkeypatch)
     reset_calls = []
     handler.streaming_handler = SimpleNamespace(reset=lambda: reset_calls.append(True))
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._show_progressive_transcription = lambda audio: "new partial"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 
@@ -421,11 +391,7 @@ def test_mlx_final_ignores_fixed_text_that_exceeds_current_audio(monkeypatch):
         reset=lambda: None,
     )
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_mlx = lambda audio_input: "new short turn"
     handler._detect_language_from_text = lambda text: "en"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
@@ -467,11 +433,7 @@ def test_final_transcription_prevents_stale_fixed_window_on_next_progressive(mon
     handler.streaming_handler.fixed_end_time = 10.0
     handler.streaming_handler.last_transcribed_length = 20 * 16000
 
-    @contextmanager
-    def fake_lock(*args, **kwargs):
-        yield True
-
-    handler._compute_lock_context = fake_lock
+    handler._compute_lock_context = lambda *args, **kwargs: nullcontext(True)
     handler._process_nano_parakeet = lambda audio_input: "previous final"
     monkeypatch.setattr(parakeet_tdt_handler.console, "print", lambda *args, **kwargs: None)
 
@@ -504,8 +466,8 @@ def test_on_session_end_resets_streaming_state():
 
 @pytest.mark.parametrize("outcome", ["timeout", "empty", "partial", "error"])
 def test_superseded_progressive_attempt_cleans_recreated_latency(monkeypatch, outcome):
+    from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
-    from threading import Lock
 
     import speech_to_speech.utils.mlx_lock as mlx_lock
     from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -547,15 +509,11 @@ def test_superseded_progressive_attempt_cleans_recreated_latency(monkeypatch, ou
         return "old partial" if outcome == "partial" else ""
 
     monkeypatch.setattr(handler, "_show_progressive_transcription", transcribe)
-    lock = Lock()
-    monkeypatch.setattr(mlx_lock, "_mlx_lock", lock)
     if outcome == "timeout":
-        lock.acquire()
-    try:
+        with ThreadPoolExecutor(1) as worker, mlx_lock.MLXLockContext():
+            outputs = worker.submit(list, handler.process(old)).result(2)
+    else:
         outputs = list(handler.process(old))
-    finally:
-        if lock.locked():
-            lock.release()
 
     for output in outputs:
         assert not handler.should_emit_output(output)

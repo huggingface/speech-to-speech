@@ -25,7 +25,7 @@ from speech_to_speech.api.openai_realtime.input_state import (
     PendingInputTerminal,
 )
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
-from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent
 from speech_to_speech.pipeline.speculative_turns import TurnGateAction
 
 if TYPE_CHECKING:
@@ -230,6 +230,38 @@ class AudioHandler(RealtimeBaseHandler):
             return "publish"
         return "hold"
 
+    def dismiss_input_turn(self, conn_id: str, turn_id: str | None) -> list[ServerEvent] | None:
+        """Close a turn that only interrupted a reply and had too few words to answer.
+
+        Its input item is published like any unanswered turn's, but without
+        waiting out the reopen grace: the turn is committed at once, so it
+        cannot reopen under the reply that is about to carry on. Returns
+        ``None`` while resumed speech is still being checked for this turn, or
+        has already replaced this revision.
+        """
+        st = self._state(conn_id)
+        turns = self._service.speculative_turns
+        events: list[ServerEvent] = []
+        for item_id, pending in list(st.pending_input_terminals.items()):
+            if pending.turn_id != turn_id:
+                continue
+            if turns is not None and pending.turn_id is not None:
+                decision = turns.gate(pending.turn_id, pending.turn_revision, hold_for_grace=False, commit=True)
+                if decision.action is not TurnGateAction.ACCEPT:
+                    return None
+                turns.close(pending.turn_id, pending.turn_revision)
+            if pending.transcription is None:
+                # A segment the VAD dropped is never transcribed. Its item is
+                # closed like one whose transcript came back empty.
+                dropped = TranscriptionCompletedEvent(
+                    transcript="", turn_id=pending.turn_id, turn_revision=pending.turn_revision
+                )
+                completed = self._service.conversation.on_transcription_completed(conn_id, dropped)
+                pending.transcription = next((event for event in completed if event.item_id == item_id), None)
+            pending.input_closed = True
+            events.extend(self._publish_input_terminal(conn_id, item_id, pending))
+        return events
+
     def _publish_input_terminal(
         self,
         conn_id: str,
@@ -277,17 +309,19 @@ class AudioHandler(RealtimeBaseHandler):
         """Remember the transcript a client received, bounded by retained history."""
         st = self._state(conn_id)
         retained_ids = st.runtime_config.chat.item_ids()
+        dismissed = st.dismissed_input_item_ids
         transcripts = {
             known_id: text
             for known_id, text in st.published_input_transcripts.items()
-            if known_id != item_id and (known_id in retained_ids or not text)
+            if known_id != item_id and (known_id in retained_ids or not text or known_id in dismissed)
         }
         transcripts[item_id] = transcript
-        # Empty transcripts never enter the chat; keep only the most recent ones.
-        empty_ids = [known_id for known_id, text in transcripts.items() if not text]
-        for known_id in empty_ids[:-128]:
+        # Empty transcripts and dismissed turns never enter the chat; keep only the most recent ones.
+        outside_ids = [known_id for known_id, text in transcripts.items() if not text or known_id in dismissed]
+        for known_id in outside_ids[:-128]:
             del transcripts[known_id]
         st.published_input_transcripts = transcripts
+        st.dismissed_input_item_ids = dismissed & transcripts.keys()
 
     def handle_audio_append(self, conn_id: str, event: InputAudioBufferAppendEvent) -> list[bytes]:
         """Decode base64 audio, resample to pipeline rate, and split into 512-sample PCM16 chunks for the VAD."""
@@ -379,7 +413,15 @@ class AudioHandler(RealtimeBaseHandler):
         events: list[ServerEvent] = self.resolve_input_terminals(conn_id, started_turn_id=event.turn_id)
         interrupt_enabled = event.interrupt_response and st.runtime_config.interrupt_response_enabled
         if st.in_response and interrupt_enabled:
-            events.extend(response.finish_response(conn_id, status="cancelled", reason="turn_detected"))
+            events.extend(
+                response.finish_response(
+                    conn_id,
+                    status="cancelled",
+                    reason="turn_detected",
+                    # Speech that reopens an earlier turn continues real input.
+                    interrupting_turn_id=None if event.reopened else event.turn_id,
+                )
+            )
         if interrupt_enabled:
             response.discard_tool_followup_prefetch(conn_id)
             st.generation_done_tool_calls.clear()
@@ -505,10 +547,12 @@ class AudioHandler(RealtimeBaseHandler):
         conn_id: str,
         response_key: str | None = None,
         samples: int = 0,
+        pcm: bytes = b"",
     ) -> tuple[str, str, int, list[ServerEvent]]:
         """Ensure an audio response and reserve its assistant output identity.
 
-        *samples* counts the pipeline-rate audio the caller is delivering.
+        *samples* counts the pipeline-rate audio the caller is delivering, and
+        *pcm* is that audio.
         """
         resp_id, item_id, events = self.begin_audio_response(conn_id, response_key)
         st = self._state(conn_id)
@@ -517,6 +561,8 @@ class AudioHandler(RealtimeBaseHandler):
             item_id,
         )
         self._service.response.record_audio_samples(conn_id, assistant_item_id, samples)
+        if pcm:
+            self._service.response.retain_audio(conn_id, assistant_item_id, pcm)
         pending = next(item for item in st.pending_text_outputs if int(item["output_index"]) == output_index)
         events.extend(self._service.response._begin_message_output(conn_id, pending, wants_audio=True))
         st.audio_output_started = True
@@ -536,6 +582,7 @@ class AudioHandler(RealtimeBaseHandler):
             conn_id,
             response_key,
             len(audio) // 2,
+            audio,
         )
         rp = st.current_response_params
         client_out_rate = None

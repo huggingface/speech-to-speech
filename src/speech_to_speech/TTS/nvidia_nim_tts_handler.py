@@ -9,7 +9,7 @@ from math import isfinite
 from threading import Event
 from typing import Any
 
-import httpx
+import httpx2
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -116,7 +116,7 @@ class NvidiaNimSpeechOperation(HttpSpeechOperation):
         # The NIM expects multipart form fields, like `curl -F`.
         return {"files": {name: (None, str(value)) for name, value in self.payload.items()}}
 
-    async def _raise_for_status(self, response: httpx.Response) -> None:
+    async def _raise_for_status(self, response: httpx2.Response) -> None:
         if response.is_success:
             return
         body = " ".join((await response.aread()).decode("utf-8", errors="replace").split())
@@ -125,7 +125,7 @@ class NvidiaNimSpeechOperation(HttpSpeechOperation):
         message = f"NVIDIA NIM TTS returned HTTP {response.status_code}"
         raise SpeechRequestError(f"{message}: {body}" if body else message)
 
-    def _validate_content_type(self, response: httpx.Response) -> None:
+    def _validate_content_type(self, response: httpx2.Response) -> None:
         media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
         if media_type.startswith("text/") or media_type == "application/json" or media_type.endswith("+json"):
             raise SpeechRequestError("NVIDIA NIM TTS returned a non-audio response")
