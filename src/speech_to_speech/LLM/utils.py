@@ -276,8 +276,6 @@ def image_url_to_pil(image_url: str) -> Image.Image:
     if image_url.startswith("data:"):
         _, b64_data = image_url.split(",", 1)
         return Image.open(io.BytesIO(base64.b64decode(b64_data)))
-    resp = safehttpx.get_sync(
-        image_url, domain_whitelist=HF_DOMAIN_WHITELIST, timeout=10, follow_redirects=True
-    )
+    resp = safehttpx.get_sync(image_url, domain_whitelist=HF_DOMAIN_WHITELIST, timeout=10, follow_redirects=True)
     resp.raise_for_status()
     return Image.open(io.BytesIO(resp.content))
