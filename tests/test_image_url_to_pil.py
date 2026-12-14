@@ -1,12 +1,14 @@
 import base64
 import io
 
-import httpx2
 import pytest
 import safehttpx
 from PIL import Image
 
 from speech_to_speech.LLM.utils import HF_DOMAIN_WHITELIST, image_url_to_pil
+
+# safehttpx is built on httpx2 from 0.2 and on httpx before that; both expose the same API.
+http = getattr(safehttpx, "httpx2", None) or safehttpx.httpx
 
 
 def _png_bytes() -> bytes:
@@ -29,7 +31,7 @@ def test_url_is_fetched_with_safehttpx(monkeypatch):
 
     def fake_get_sync(url, **kwargs):
         calls.append((url, kwargs))
-        return httpx2.Response(200, content=_png_bytes(), request=httpx2.Request("GET", url))
+        return http.Response(200, content=_png_bytes(), request=http.Request("GET", url))
 
     monkeypatch.setattr(safehttpx, "get_sync", fake_get_sync)
     image = image_url_to_pil("https://example.com/image.png")
@@ -57,9 +59,9 @@ def test_hugging_face_hosts_skip_the_public_address_check(monkeypatch, url):
     # Hugging Face infrastructure, the URL is fetched.
     monkeypatch.setattr(safehttpx, "resolve_public_ips", fail, raising=False)
     monkeypatch.setattr(safehttpx, "validate_url", fail)
-    real_client = httpx2.Client
-    local = httpx2.MockTransport(lambda request: httpx2.Response(200, content=_png_bytes()))
-    monkeypatch.setattr(httpx2, "Client", lambda transport=None: real_client(transport=local))
+    real_client = http.Client
+    local = http.MockTransport(lambda request: http.Response(200, content=_png_bytes()))
+    monkeypatch.setattr(http, "Client", lambda transport=None: real_client(transport=local))
     assert image_url_to_pil(url).size == (2, 3)
 
 
