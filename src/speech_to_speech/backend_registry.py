@@ -32,6 +32,7 @@ from speech_to_speech.arguments_classes.mlx_audio_whisper_arguments import (
 from speech_to_speech.arguments_classes.nemotron_streaming_stt_arguments import (
     NemotronStreamingSTTHandlerArguments,
 )
+from speech_to_speech.arguments_classes.nvidia_nim_tts_arguments import NvidiaNimTTSHandlerArguments
 from speech_to_speech.arguments_classes.omnivoice_tts_arguments import OmniVoiceTTSHandlerArguments
 from speech_to_speech.arguments_classes.openai_realtime_stt_arguments import OpenAIRealtimeSTTHandlerArguments
 from speech_to_speech.arguments_classes.openai_stt_arguments import OpenAICompatibleSTTHandlerArguments
@@ -583,6 +584,12 @@ TTS_BACKENDS = build_backend_registry(
         _tts("irodori", IrodoriTTSHandlerArguments, "irodori_tts_handler.IrodoriTTSHandler", config_prefix="irodori"),
         _tts(
             "minimax", MiniMaxTTSHandlerArguments, "minimax_tts_handler.MiniMaxTTSHandler", config_prefix="minimax_tts"
+        ),
+        _tts(
+            "nvidia_nim",
+            NvidiaNimTTSHandlerArguments,
+            "nvidia_nim_tts_handler.NvidiaNimTTSHandler",
+            config_prefix="nvidia_nim_tts",
         ),
         _tts(
             "supertonic",
