@@ -209,7 +209,7 @@ class HttpSpeechOperation:
         headers = getattr(response, "headers", None)
         if headers is None:
             return
-        media_type = headers.get("content-type", "").partition(";")[0].strip().lower()
+        media_type = headers.get("content-type", "").split(";")[0].strip().lower()
         if media_type.startswith("text/") or media_type == "application/json" or media_type.endswith("+json"):
             raise SpeechRequestError("speech endpoint returned a non-audio response")
         response_format = self.response_format

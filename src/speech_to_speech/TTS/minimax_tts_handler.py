@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 class MiniMaxSpeechOperation(HttpSpeechOperation):
     def _validate_content_type(self, response: httpx2.Response) -> None:
-        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
         # MiniMax documents streaming responses under both media types.
         # The decoder still requires SSE data frames and a terminal status.
         if media_type not in {"text/event-stream", "application/json"}:
