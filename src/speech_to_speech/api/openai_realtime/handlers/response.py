@@ -125,6 +125,11 @@ def _split_transcript(segments: list[list[Any]], played_samples: int) -> tuple[s
             heard.append(text)
             remaining -= duration
         else:
+            if duration <= 0:
+                # No duration information available; conservatively treat the whole
+                # segment as unheard to avoid a ZeroDivisionError below.
+                unheard.append((text, start, end))
+                continue
             budget = len(text) * remaining / duration
             words = text.split()
             kept = used = 0
