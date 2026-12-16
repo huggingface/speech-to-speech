@@ -418,6 +418,11 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
                 extra_body=extra_body,
                 timeout=timeout,
             )
+            if not response.choices:
+                logger.warning(
+                    "Chat completion returned empty choices; using empty fallback."
+                )
+                return ""
             return response.choices[0].message.content or ""
 
         return generate
