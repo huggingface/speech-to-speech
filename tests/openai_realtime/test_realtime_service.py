@@ -5183,7 +5183,7 @@ class TestIdAndStateManagement:
 @pytest.mark.parametrize(
     "turn_detection, expected",
     [
-        pytest.param(None, True, id="no-turn-detection"),
+        pytest.param(None, False, id="turn-detection-null"),
         pytest.param(ServerVad(type="server_vad", interrupt_response=True), True, id="enabled"),
         pytest.param(ServerVad(type="server_vad", interrupt_response=False), False, id="disabled"),
         pytest.param(ServerVad(type="server_vad", interrupt_response=None), True, id="null"),

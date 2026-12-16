@@ -16,6 +16,8 @@ from openai.types.realtime import (
     ConversationItemRetrieveEvent,
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearedEvent,
+    InputAudioBufferClearEvent,
     InputAudioBufferCommitEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
@@ -81,6 +83,7 @@ from speech_to_speech.pipeline.events import (
     AssistantResponseDoneEvent,
     AssistantToolCallReadyEvent,
     AudioInputCompletedEvent,
+    InputAudioCommittedEvent,
     PartialTranscriptionEvent,
     PipelineEvent,
     ResponseFailedEvent,
@@ -91,7 +94,7 @@ from speech_to_speech.pipeline.events import (
     TranscriptionCompletedEvent,
     TranscriptionFailedEvent,
 )
-from speech_to_speech.pipeline.messages import GenerateResponseRequest
+from speech_to_speech.pipeline.messages import CommittedInputAudio, GenerateResponseRequest
 from speech_to_speech.pipeline.queue_types import TextPromptItem
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker, TurnGateAction, TurnPhase
 from speech_to_speech.pipeline.transcript_logging import log_exception, transcript_for_log
@@ -129,6 +132,7 @@ _StatusReason = Literal["turn_detected", "client_cancelled", "max_output_tokens"
 _EVENT_TYPE_TO_MODEL: dict[str, type[BaseModel]] = {
     "input_audio_buffer.append": InputAudioBufferAppendEvent,
     "input_audio_buffer.commit": InputAudioBufferCommitEvent,
+    "input_audio_buffer.clear": InputAudioBufferClearEvent,
     "output_audio_buffer.clear": OutputAudioBufferClearEvent,
     "session.update": SessionUpdate,
     "conversation.item.create": ConversationItemCreateEvent,
@@ -142,6 +146,7 @@ _EVENT_TYPE_TO_MODEL: dict[str, type[BaseModel]] = {
 ClientEvent = Union[
     InputAudioBufferAppendEvent,
     InputAudioBufferCommitEvent,
+    InputAudioBufferClearEvent,
     OutputAudioBufferClearEvent,
     SessionUpdateEvent,
     ConversationItemCreateEvent,
@@ -161,6 +166,7 @@ ServerEvent = Union[
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
     InputAudioBufferCommittedEvent,
+    InputAudioBufferClearedEvent,
     ConversationItemCreatedEvent,
     ConversationItemDeletedEvent,
     ConversationItemRetrieved,
@@ -254,6 +260,16 @@ class ConnState(BaseModel):
     closed_response_keys: dict[str, None] = Field(default_factory=dict)
     audio_buffer_has_data: bool = False
     audio_remainder: bytes = b""
+    # Pipeline-rate audio waiting for the client's commit (``turn_detection: null``).
+    uncommitted_audio: bytearray = Field(default_factory=bytearray)
+    uncommitted_audio_truncated: bool = False
+    # Client commits are numbered so that response.create can wait for the
+    # transcripts of the turns committed before it.
+    input_commits: int = 0
+    settled_commit_index: int = 0
+    unsettled_commits: dict[str, int] = Field(default_factory=dict)
+    deferred_response: ResponseCreateEvent | None = None
+    deferred_response_commit: int = 0
     input_audio_resampler: Any = None
     input_audio_resampler_rate: int | None = None
     current_response_id: Optional[str] = None
@@ -459,6 +475,7 @@ class RealtimeService:
         self._pipeline_dispatch: dict[type[PipelineEvent], Callable[..., list[ServerEvent]]] = {
             SpeechStartedEvent: self.audio.on_speech_started,
             SpeechStoppedEvent: self.audio.on_speech_stopped,
+            InputAudioCommittedEvent: self.audio.on_input_committed,
             PartialTranscriptionEvent: self.conversation.on_partial_transcription,
             TranscriptionCompletedEvent: self._on_transcription_completed,
             TranscriptionFailedEvent: self._on_transcription_failed,
@@ -631,7 +648,12 @@ class RealtimeService:
         return self.session.build_session_updated(conn_id)
 
     def handle_session_update(self, conn_id: str, event: SessionUpdateEvent) -> Optional[RealtimeErrorEvent]:
+        cfg = self._state(conn_id).runtime_config
+        was_manual = cfg.manual_turn_detection
         error = self.session.handle_session_update(conn_id, event)
+        if cfg.manual_turn_detection != was_manual:
+            # Audio received in one mode is never a turn in the other.
+            self.audio.reset_input_buffer(conn_id)
         if error is None:
             # A prefetch captured the previous session configuration.
             self.response.discard_tool_followup_prefetch(conn_id)
@@ -646,6 +668,12 @@ class RealtimeService:
 
     def handle_audio_commit(self, conn_id: str) -> tuple[list[bytes], RealtimeErrorEvent | None]:
         return self.audio.handle_audio_commit(conn_id)
+
+    def take_committed_audio(self, conn_id: str) -> CommittedInputAudio:
+        return self.audio.take_committed_audio(conn_id)
+
+    def handle_audio_clear(self, conn_id: str) -> InputAudioBufferClearedEvent | RealtimeErrorEvent:
+        return self.audio.handle_audio_clear(conn_id)
 
     def begin_audio_response(
         self,
@@ -754,6 +782,14 @@ class RealtimeService:
 
     def dispatch_pipeline_event(self, conn_id: str, event: PipelineEvent) -> list[ServerEvent]:
         """Route an internal pipeline event to the appropriate handler."""
+        events = self._route_pipeline_event(conn_id, event)
+        if isinstance(event, (TranscriptionCompletedEvent, TranscriptionFailedEvent, AudioInputCompletedEvent)):
+            # Also when the event was dropped, for example because the client
+            # deleted the item: nothing more will come for that turn.
+            self.audio.settle_input_commit(conn_id, event.turn_id, event.turn_revision)
+        return events
+
+    def _route_pipeline_event(self, conn_id: str, event: PipelineEvent) -> list[ServerEvent]:
         # Provider-reported usage is billable accounting, not client-visible
         # assistant output. Cancellation must not make it stale.
         if isinstance(event, TokenUsageEvent):

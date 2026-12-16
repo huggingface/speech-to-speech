@@ -43,6 +43,24 @@ class PipelineMessage(BaseModel):
     tag: str
 
 
+# ── Client → VAD ──────────────────────────────────────────────────────
+
+
+class CommittedInputAudio(PipelineMessage):
+    """One complete input turn, ended by the client instead of the VAD."""
+
+    tag: Literal["committed_input_audio"] = "committed_input_audio"
+    audio: bytes
+    commit_index: int
+    runtime_config: RuntimeConfig | None = None
+
+
+class SpeechDetectionDisabled(PipelineMessage):
+    """The client turned server turn detection off: drop speech still being detected."""
+
+    tag: Literal["speech_detection_disabled"] = "speech_detection_disabled"
+
+
 # ── VAD → STT ─────────────────────────────────────────────────────────
 
 
