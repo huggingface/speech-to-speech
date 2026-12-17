@@ -5,6 +5,7 @@ from typing import Optional
 from speech_to_speech.arguments_classes._fields import option
 from speech_to_speech.arguments_classes.w2v_stv_arguments import Wav2Vec2STVHandlerArguments
 from speech_to_speech.backend_registry import LLM_BACKENDS, STT_BACKENDS, TTS_BACKENDS
+from speech_to_speech.tts_level_settings import DEFAULT_ATTACK_MS, DEFAULT_MAX_GAIN_DB, DEFAULT_RELEASE_MS
 
 _AUDIO_INPUT_LLM_BACKENDS = ", ".join(
     name for name, spec in LLM_BACKENDS.items() if spec.capabilities.supports_audio_input
@@ -16,6 +17,18 @@ _PROXY_LLM_BACKENDS = ", ".join(name for name, spec in LLM_BACKENDS.items() if s
 class ModuleArguments(Wav2Vec2STVHandlerArguments):
     stt_supported_languages: Optional[list[str]] = option(
         None, "Declare the active STT model's language coverage, overriding inferred metadata."
+    )
+    tts_level_target_db: Optional[float] = option(
+        None, "Level synthesized speech toward this RMS target in dBFS (-50 to -1). Off by default."
+    )
+    tts_level_max_gain_db: float = option(
+        DEFAULT_MAX_GAIN_DB, "Maximum boost in dB (0 to 9), including quiet starts. Requires --tts_level_target_db."
+    )
+    tts_level_attack_ms: float = option(
+        DEFAULT_ATTACK_MS, "Time in ms (1 to 10000) for gain to decrease when speech gets louder."
+    )
+    tts_level_release_ms: float = option(
+        DEFAULT_RELEASE_MS, "Time in ms (1 to 10000) for gain to recover as speech gets quieter."
     )
     tts_supported_languages: Optional[list[str]] = option(
         None, "Declare the active TTS model's language coverage, overriding inferred metadata."

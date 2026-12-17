@@ -577,3 +577,29 @@ def test_tilde_name_is_rejected_only_on_windows(monkeypatch, os_name, rejected):
             config._expand_home(Path("~someone/config.yaml"))
     else:
         assert config._expand_home(Path("~someone/config.yaml")) == expanded
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("tts_level_max_gain_db", -1),
+        ("tts_level_max_gain_db", 10),
+        ("tts_level_attack_ms", 0),
+        ("tts_level_release_ms", 10001),
+        ("tts_level_release_ms", True),
+    ],
+)
+def test_tts_level_control_validation(document, name, value):
+    document.data["pipelines"]["primary"]["options"] = {name: value}
+    with pytest.raises(ConfigurationError, match=name):
+        validate_config(document)
+
+
+def test_tts_level_control_environment_is_checked_on_resolution(document):
+    document.data["pipelines"]["primary"]["options"] = {"tts_level_release_ms": {"env": "RELEASE"}}
+    validate_config(document)
+    with pytest.raises(ConfigurationError, match="tts_level_release_ms"):
+        resolve_config(document, environ={"RELEASE": "-1"})
+    result = resolve_config(document, environ={"RELEASE": "250.5"})
+    assert result.pipelines["primary"].options["tts_level_release_ms"] == 250.5
+    assert result.pipelines["secondary"].options["tts_level_release_ms"] == 100

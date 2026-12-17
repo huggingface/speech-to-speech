@@ -621,6 +621,27 @@ def viseme_chain(monkeypatch):
     return visemes, cleaned, FakeTTS
 
 
+def test_tts_level_target_is_scoped_to_the_configured_pipeline(tmp_path, viseme_chain):
+    path = tmp_path / "config.yaml"
+    options = """options:
+      tts_level_target_db: -16
+      tts_level_max_gain_db: 3
+      tts_level_attack_ms: 50
+      tts_level_release_ms: 250"""
+    path.write_text(BASE.replace("num_pipelines: 2", options))
+    config = resolve_config(load_config(path))
+    result = runtime.build_configured_runtime(config, Event())
+    try:
+        tts = result.pools["primary"][0].handlers[-1]
+        assert tts.tts_level_target_db == -16
+        assert tts.tts_level_max_gain_db == 3
+        assert tts.tts_level_attack_ms == 50
+        assert tts.tts_level_release_ms == 250
+        assert getattr(result.pools["secondary"][0].handlers[-1], "tts_level_target_db", None) is None
+    finally:
+        result.stop()
+
+
 def test_configured_viseme_ledger_routing_and_tts_metadata(config, viseme_chain):
     visemes, cleaned, tts_type = viseme_chain
     config.pipelines = {"primary": config.pipelines["primary"]}
