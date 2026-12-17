@@ -54,6 +54,7 @@ from speech_to_speech.arguments_classes.responses_api_language_model_arguments i
 )
 from speech_to_speech.arguments_classes.sense_voice_stt_arguments import SenseVoiceSTTHandlerArguments
 from speech_to_speech.arguments_classes.supertonic_tts_arguments import SupertonicTTSHandlerArguments
+from speech_to_speech.arguments_classes.trelis_tts_arguments import TrelisTTSHandlerArguments
 from speech_to_speech.arguments_classes.vllm_realtime_stt_arguments import VLLMRealtimeSTTHandlerArguments
 from speech_to_speech.arguments_classes.whisper_stt_arguments import WhisperSTTHandlerArguments
 from speech_to_speech.arguments_classes.zerogpu_arguments import (
@@ -545,6 +546,7 @@ TTS_BACKENDS = build_backend_registry(
             config_prefix="pocket_tts",
             required_extra="pocket",
         ),
+        _tts("trelis", TrelisTTSHandlerArguments, "trelis_tts_handler.TrelisTTSHandler", config_prefix="trelis_tts"),
         _tts(
             "phonon",
             PhononTTSHandlerArguments,

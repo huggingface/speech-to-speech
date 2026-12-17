@@ -47,7 +47,7 @@ are added only to terminal responses.
 | --- | --- | --- |
 | `stt` | `parakeet-tdt`, `openai`, `openai-realtime`, `vllm-realtime`, `whisper`, `whisper-mlx`, `mlx-audio-whisper`, `faster-whisper`, `qwen3-asr`, `parakeet-unified`, `nemotron-streaming`, `orukeet`, `paraformer`, `sense-voice` | None of the built-in STT backends (`--stt none` excluded) |
 | `llm`, `llm_first_tts` | `transformers`, `mlx-lm`, `responses-api`, `chat-completions` | None of the built-in LLM backends |
-| `tts_ttfa`, `e2e` | `qwen3`, `openai`, `minimax`, `pocket`, `kokoro`, `facebookMMS`, `chatTTS`, `omnivoice`, `irodori`, `kitten`, `supertonic` | None |
+| `tts_ttfa`, `e2e` | `qwen3`, `openai`, `minimax`, `trelis`, `pocket`, `kokoro`, `facebookMMS`, `chatTTS`, `omnivoice`, `irodori`, `kitten`, `supertonic` | None |
 
 `--stt none` deliberately has no STT measurement. Any field is also `n/a`
 when its stage did not run, produced no audio, or its measurement was unavailable.
@@ -68,7 +68,7 @@ that lock is not contended, and hold is omitted entirely when nothing held it.
   waits. It is recorded even if the request fails.
 - `llm_first_tts` / `llm_first_tts_s` uses that same generation-start timestamp
   and ends immediately before the output processor yields its first nonempty,
-  audio-enabled text input to TTS. It includes sentence batching or final flush,
+  audio-enabled text input to TTS. It includes waiting for complete words (Trelis), sentence batching or final flush,
   the LLM-to-processor queue, pending-reopen output gates, and language
   processing. Audio-enabled batches flow through the reopen grace window so TTS
   can synthesize speculatively before first-audio commit.
@@ -100,6 +100,7 @@ that lock is not contended, and hold is omitted entirely when nothing held it.
 - `tts_ttfa` starts when synthesis of the first text segment begins and ends
   when the first provider audio samples arrive. For HTTP TTS, WAV headers are
   excluded, and resampling and output block assembly happen afterward.
+  Trelis includes opening the WebSocket and waiting for the first PCM frame.
   MiniMax inherits the HTTP TTS timing path: its TTFA ends when SSE decoding
   yields the first PCM samples, excluding metadata-only events and the final
   aggregated-audio packet. E2E ends at the first yielded output block.

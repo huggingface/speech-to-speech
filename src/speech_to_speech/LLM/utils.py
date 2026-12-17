@@ -145,6 +145,23 @@ def sent_tokenize_preserving_markdown_code(
     ]
 
 
+def split_spoken_prefix(text: str) -> tuple[str, str]:
+    """Release complete words. Keep partial words and possible Markdown together for cleanup."""
+    boundary = next((i + 1 for i in range(len(text) - 1, -1, -1) if text[i].isspace()), 0)
+    if not boundary:
+        return "", text
+    complete = text[:boundary]
+    # Only strip matched delimiters. If a span might still be open, keep
+    # its original source so the next delta can complete it.
+    cleaned = remove_markdown(complete)
+    if re.search(r"[*_`]", cleaned):
+        marker = re.search(r"[*_`]", complete)
+        assert marker is not None
+        boundary = next((i + 1 for i in range(marker.start() - 1, -1, -1) if text[i].isspace()), 0)
+        cleaned = remove_markdown(text[:boundary])
+    return cleaned.strip(), text[boundary:]
+
+
 def remove_markdown(text: str) -> str:
     """Strip common Markdown delimiters while preserving the enclosed text.
 

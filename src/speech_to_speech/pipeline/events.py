@@ -115,6 +115,8 @@ class AssistantOutputEvent(PipelineEvent):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     history: ResponseHistory | None = Field(default=None, exclude=True, repr=False)
 
+    # Later words can arrive after audio has started for the same synthesis.
+    continues_audio: bool = False
     type: Literal["assistant_text"] = "assistant_text"
     parts: list[AssistantOutputPart] = Field(default_factory=list)
     text: str = ""

@@ -567,6 +567,8 @@ def _build_handlers(
         tts_backend,
         tts_context,
     )
+    if getattr(tts, "streams_text_input", False) is True:
+        lm.stream_tts_text = True
     if module_kwargs.tts_level_target_db is not None:
         tts.tts_level_target_db = module_kwargs.tts_level_target_db
         tts.tts_level_max_gain_db = module_kwargs.tts_level_max_gain_db
@@ -739,6 +741,8 @@ def _build_pipeline_unit(
         service.tts_supported_languages = {code for code in tts_module.QWEN3_LANGUAGE_ALIASES if len(code) == 2}
     elif tts_selection.name in {"chatTTS", "pocket"}:
         service.tts_supported_languages = set()
+    elif tts_selection.name == "trelis":
+        service.tts_supported_languages = {"en"}
     elif tts_selection.name == "phonon":
         # The preview runtime fixes text normalization at model load. Allow
         # the configured language, but reject session changes we cannot honor.

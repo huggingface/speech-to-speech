@@ -1376,3 +1376,15 @@ def test_unsupported_stt_language_policy_reaches_the_service(monkeypatch, value,
     unit = build()
     assert unit.service.stt_unsupported_language_auto is expected
     assert unit.service.stt_supported_languages == {"en", "es"}
+
+
+def test_trelis_cli_constructs_english_streaming_handler(monkeypatch):
+    args = parse_arguments(["--tts", "trelis", "--trelis_tts_voice", "maya"])
+    monkeypatch.delenv("TRELIS_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="TRELIS_API_KEY"):
+        create_backend_handler(args.tts_backend, _context())
+    monkeypatch.setenv("TRELIS_API_KEY", "test")
+    handler = create_backend_handler(args.tts_backend, _context())
+    assert handler.streams_text_input
+    assert "voice=maya" in handler._url
+    assert backend_language_capabilities("tts", "trelis", {}, handler).languages == {"en"}

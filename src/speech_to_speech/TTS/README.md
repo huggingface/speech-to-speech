@@ -24,6 +24,7 @@ Runtime-supported values in `s2s_pipeline.py`:
 - `openai` → `openai_compatible_handler.py`
 - `drama3` → `drama3_handler.py`
 - `supertonic` → `supertonic_tts_handler.py`
+- `trelis` → `trelis_tts_handler.py`
 - `minimax` → `minimax_tts_handler.py`
 - `nvidia_nim` → `nvidia_nim_tts_handler.py`
 
@@ -404,6 +405,29 @@ speech-to-speech local
 Apple Silicon selects MLX automatically. The optional `--mac-optimal-settings` preset also sets MPS device defaults.
 
 `--tts pocket`, `--tts phonon`, `--tts kokoro`, and `--tts omnivoice` are also valid options on macOS.
+
+## Trelis
+
+With `TRELIS_API_KEY` set in your environment, run:
+
+```bash
+speech-to-speech local --tts trelis --trelis_tts_voice aoife
+```
+
+This sends assistant text to the [hosted Trelis English API](https://trelis.com/api/streaming-english-tts/)
+and may incur charges. The default voice is `aoife`. You can also use `maya` or `oliver`.
+The client selects `streaming-text-to-speech-1-en` and converts 24 kHz mono PCM to 16 kHz.
+
+For example, the model can start speaking “Let me check” while the LLM is still
+writing “the train times for tomorrow.” Local and OpenAI-compatible streaming
+LLMs release complete words as they arrive. Partial words and potential Markdown
+can stay buffered until enough context arrives. A non-streaming LLM still
+delivers its whole answer at once.
+
+Each uninterrupted span of speech uses one WebSocket. A tool call or the end
+of the response flushes remaining audio. An interruption closes the stream
+and discards buffered audio. Other synthesizers retain sentence batching
+with `--stream_batch_sentences`.
 
 ## MiniMax
 

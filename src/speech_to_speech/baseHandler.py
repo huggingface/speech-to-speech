@@ -129,6 +129,9 @@ class BaseHandler(Generic[InT, OutT]):
             finally:
                 self.queue_out.put(PIPELINE_END)
 
+    def _next_input(self) -> InT | PipelineControlMessage | bytes:
+        return self.queue_in.get(timeout=0.1)
+
     def _run_loop(self) -> None:
         if self.pipeline_index is not None:
             pipeline_log_ctx.set(self.pipeline_index)
@@ -137,7 +140,7 @@ class BaseHandler(Generic[InT, OutT]):
         while not self.stop_event.is_set():
             try:
                 # Use timeout to check stop_event periodically
-                item = self.queue_in.get(timeout=0.1)
+                item = self._next_input()
             except Empty:
                 continue
 

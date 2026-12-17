@@ -1977,3 +1977,26 @@ def test_set_reasoning_effort_is_still_sent_in_the_request():
     list(handler.process(_make_request("Hi")))
 
     assert captured["reasoning"] == {"effort": "low"}
+
+
+def test_incremental_audio_flushes_partial_word_and_markdown_before_tool():
+    handler = _make_handler(stream=True)
+    handler.stream_tts_text = True
+    _capture_create(
+        handler,
+        [
+            _make_text_delta_event("I can ch"),
+            _make_text_delta_event("eck **your "),
+            _make_text_delta_event("camera** now"),
+            _make_function_call_done_event(name="camera"),
+        ],
+    )
+    outputs = list(handler.process(_make_request("What do you see?")))
+    assert [chunk.text for chunk in outputs if isinstance(chunk, LLMResponseChunk) and chunk.text] == [
+        "I can",
+        "check",
+        "your camera",
+        "now",
+    ]
+    assert outputs[-2].tools[0].name == "camera"
+    assert isinstance(outputs[-1], EndOfResponse)

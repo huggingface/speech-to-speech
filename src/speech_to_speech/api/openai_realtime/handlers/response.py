@@ -1075,10 +1075,10 @@ class ResponseHandler(RealtimeBaseHandler):
                 st.assistant_audio_cuts.pop(oldest, None)
         return segments
 
-    def _record_audio_text(self, conn_id: str, item_id: str, text: str) -> None:
+    def _record_audio_text(self, conn_id: str, item_id: str, text: str, *, continues_audio: bool) -> None:
         """Record transcript that precedes its audio on the ordered output queue."""
         segments = self._audio_segments(conn_id, item_id)
-        if segments and segments[-1][1] == 0:
+        if segments and (continues_audio or segments[-1][1] == 0):
             # TTS may synthesize consecutive transcript parts as one batch.
             segments[-1][0] = f"{segments[-1][0]} {text}".strip()
         else:
@@ -1769,7 +1769,7 @@ class ResponseHandler(RealtimeBaseHandler):
                     st.pending_assistant_output_index = output_idx
                     delta = (" " if parts else "") + text
                     parts.append(text)
-                    self._record_audio_text(conn_id, item_id, text)
+                    self._record_audio_text(conn_id, item_id, text, continues_audio=event.continues_audio)
                     events.append(
                         ResponseAudioTranscriptDeltaEvent(
                             type="response.output_audio_transcript.delta",

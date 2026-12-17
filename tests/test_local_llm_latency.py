@@ -316,3 +316,17 @@ def test_mlx_generation_releases_lock_at_held_gate_and_owns_it_through_cleanup(m
     assert len(stream_threads) == 2 and stream_threads[0] == stream_threads[1]
     assert synchronized == [stream]
     assert cache_ownership == [True]
+
+
+def test_incremental_audio_releases_words_and_holds_split_tool_syntax():
+    handler = _mlx_handler(LanguageModelHandler)
+    handler.stream_tts_text = True
+    ctx = language_model.StreamContext(enter_code="<code>", end_code="</code>", block_regex="(.*?)")
+    chunks, _, tail = handler._process_printable_text("Hel", "en", [], ctx)
+    assert not chunks
+    chunks, _, tail = handler._process_printable_text(tail + "lo 🌞 there <co", "en", [], ctx)
+    assert [chunk.text.split() for chunk in chunks] == [["Hello", "there"]]
+    assert tail == "<co"
+    chunks, _, tail = handler._process_printable_text(tail + "de>secret arguments ", "en", [], ctx)
+    assert not chunks
+    assert tail == "<code>secret arguments "

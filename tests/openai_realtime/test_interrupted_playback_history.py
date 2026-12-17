@@ -901,3 +901,14 @@ async def test_barge_in_threshold_holds_until_websocket_playback_estimate_elapse
     transport.discard_pending_audio()
     assert not transport.has_pending_audio()
     assert not unit.has_pending_playback()
+
+
+def test_later_streaming_words_do_not_mark_earlier_text_as_heard(service, conn_id):
+    _start_conversation(service, conn_id)
+    item_id = _speak(service, conn_id, [(FIRST, 0.5)])
+    service.dispatch_pipeline_event(
+        conn_id, AssistantOutputEvent(text=SECOND, response_key=RESPONSE_KEY, continues_audio=True)
+    )
+    assert service._state(conn_id).assistant_audio_segments[item_id] == [[FIRST + " " + SECOND, RATE // 2, RATE // 2]]
+    service.finish_response(conn_id, status="cancelled", reason="turn_detected")
+    assert "five ways" not in str(_history(service, conn_id))

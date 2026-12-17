@@ -59,6 +59,7 @@ from speech_to_speech.LLM.utils import (
     remove_unspeechable_delta,
     resolve_auto_language,
     sent_tokenize_preserving_markdown_code,
+    split_spoken_prefix,
 )
 from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -259,6 +260,8 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
     current_date_tz: ZoneInfo | None = None
 
     # ── setup ─────────────────────────────────────────────────────────────────
+
+    stream_tts_text: bool = False
 
     def setup(
         self,
@@ -922,6 +925,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 new_text, previous = remove_unspeechable_delta(event.text, previous)
                 state.clean_text += new_text
                 printable_text += new_text
+                if self.stream_tts_text:
+                    prefix, printable_text = split_spoken_prefix(printable_text)
+                    if prefix:
+                        if not self._turn_allowed(turn):
+                            cancelled = True
+                            break
+                        yield self._chunk(turn, state, text=prefix)
+                    continue
                 trailing_whitespace = printable_text[len(printable_text.rstrip()) :]
                 sentences = sent_tokenize_preserving_markdown_code(printable_text, sent_tokenize)
                 if len(sentences) > 1:

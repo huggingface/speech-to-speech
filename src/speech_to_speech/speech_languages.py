@@ -191,6 +191,8 @@ def backend_language_capabilities(
             auto = False
         elif name == "chatTTS":
             languages, auto = {"en", "zh"}, True
+        elif name == "trelis":
+            languages, auto = {"en"}, False
         elif name == "phonon":
             languages, auto = getattr(model, "languages", None), False
         elif name == "kitten":

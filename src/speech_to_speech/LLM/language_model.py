@@ -62,6 +62,7 @@ from speech_to_speech.LLM.utils import (
     remove_unspeechable,
     resolve_auto_language,
     sent_tokenize_preserving_markdown_code,
+    split_spoken_prefix,
 )
 from speech_to_speech.LLM.voice_prompt import build_voice_system_prompt
 from speech_to_speech.pipeline.cancel_scope import CancelScope
@@ -212,6 +213,8 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
     tokenizer: _Tokenizer
     current_date: bool = False
     current_date_tz: ZoneInfo | None = None
+
+    stream_tts_text: bool = False
 
     def setup(
         self,
@@ -560,6 +563,11 @@ class BaseLanguageModelHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
         if printable_text:
             printable_text = remove_unspeechable(printable_text)
+            if self.stream_tts_text:
+                prefix, printable_text = split_spoken_prefix(printable_text)
+                if prefix:
+                    chunks.append(text_chunk(prefix))
+                return chunks, tools, printable_text
             trailing_whitespace = printable_text[len(printable_text.rstrip()) :]
             sentences = sent_tokenize_preserving_markdown_code(printable_text, sent_tokenize)
             if len(sentences) > 1:
