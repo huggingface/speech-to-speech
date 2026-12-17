@@ -29,9 +29,9 @@ dependencies = [
     "anyio>=4.0,<5",
     "certifi>=2026.10.19",
     "fastapi>=0.115.0",
-    # qwen-tts-hf pulls in Gradio. With safehttpx 0.2, pip otherwise falls back
-    # to Gradio 5.1, which pins Pillow below 11 and websockets below 13.
-    "gradio>=7.0.0.dev0,<8; platform_system != 'Darwin'",
+    # qwen-tts-hf pulls in Gradio. Gradio 6.34.0 is the first release that
+    # requires safehttpx 0.1.9, which has the SSRF and response-size fixes.
+    "gradio==6.34.0; platform_system != 'Darwin'",
     "huggingface-hub>=0.34.0",
     "httpx2>=2.12.0",
     "jsonschema>=4.0",
@@ -44,7 +44,7 @@ dependencies = [
     "pydantic>=2.0",
     "PyYAML>=6,<7",
     "rich>=13.0",
-    "safehttpx>=0.2.3,<0.3.0",
+    "safehttpx>=0.1.9,<0.2.0",
     "scipy>=1.10.0",
     "sounddevice==0.5.3; platform_system == 'Darwin'",
     "sounddevice>=0.5.0; platform_system != 'Darwin'",
@@ -75,7 +75,7 @@ dependencies = [
 [project.optional-dependencies]
 zerogpu = [
     "spaces==0.51.3",
-    "gradio>=7.0.0.dev0,<8",
+    "gradio==6.34.0",
     "nano-parakeet==0.2.1; platform_system == 'Linux'",
     "faster-qwen3-tts==0.5.4; platform_system == 'Linux'",
     "qwen-tts-hf==0.1.1.post1; platform_system == 'Linux'",
@@ -160,7 +160,9 @@ package = true
 prerelease = "allow"
 # nemo-toolkit 3.0.0 lets uv's universal resolver backtrack wandb to 0.13.0rc1,
 # whose pathtools dependency cannot build on Python >= 3.12 (no `imp` module).
-constraint-dependencies = ["wandb>=0.17"]
+# safehttpx 0.1.x is built on httpx 0.x. With prereleases allowed, uv would
+# otherwise pick the httpx 1.0 development releases, which have a different API.
+constraint-dependencies = ["wandb>=0.17", "httpx<1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
