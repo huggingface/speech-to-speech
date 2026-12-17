@@ -59,6 +59,7 @@ from speech_to_speech.speech_languages import (
     normalize_language,
 )
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+from speech_to_speech.tts_level_settings import TTS_LEVEL_RANGES, level_error
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
 from speech_to_speech.VAD.vad_handler import VADHandler
@@ -343,9 +344,9 @@ def apply_torch_num_threads(module_kwargs: ModuleArguments) -> None:
 
 def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSelection) -> None:
     validate_torch_num_threads(module_kwargs.torch_num_threads)
-    target = module_kwargs.tts_level_target_db
-    if target is not None and not -50 <= target <= -1:
-        raise ValueError("--tts_level_target_db must be between -50 and -1 dBFS.")
+    for key in TTS_LEVEL_RANGES:
+        if error := level_error(key, getattr(module_kwargs, key)):
+            raise ValueError(f"--{error}")
     for kind in ("stt", "tts"):
         declared = getattr(module_kwargs, f"{kind}_supported_languages")
         if declared is not None:
@@ -568,6 +569,9 @@ def _build_handlers(
     )
     if module_kwargs.tts_level_target_db is not None:
         tts.tts_level_target_db = module_kwargs.tts_level_target_db
+        tts.tts_level_max_gain_db = module_kwargs.tts_level_max_gain_db
+        tts.tts_level_attack_ms = module_kwargs.tts_level_attack_ms
+        tts.tts_level_release_ms = module_kwargs.tts_level_release_ms
 
     if resource_ledger is not None:
         resource_ledger.append(tts)

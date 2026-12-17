@@ -12,6 +12,7 @@ from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, EndOfRespons
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.turn_latency import TTSResponseTimer, TurnLatencyStore
 from speech_to_speech.TTS.leveler import SpeechLeveler
+from speech_to_speech.tts_level_settings import DEFAULT_ATTACK_MS, DEFAULT_MAX_GAIN_DB, DEFAULT_RELEASE_MS
 from speech_to_speech.utils.mlx_lock import suspend_mlx_lock
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,9 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
     turn_latency_store: TurnLatencyStore | None = None
     speculative_turns: SpeculativeTurnTracker | None = None
     tts_level_target_db: float | None = None
+    tts_level_max_gain_db: float = DEFAULT_MAX_GAIN_DB
+    tts_level_attack_ms: float = DEFAULT_ATTACK_MS
+    tts_level_release_ms: float = DEFAULT_RELEASE_MS
     _print_assistant_text: bool = True
     _active_tts_input: TTSInput | None = None
     _active_timer: TTSResponseTimer | None = None
@@ -53,7 +57,14 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
         self._active_tts_input = tts_input
         self._active_timer = None
 
-        leveler = SpeechLeveler(self.tts_level_target_db) if self.tts_level_target_db is not None else None
+        leveler = None
+        if self.tts_level_target_db is not None:
+            leveler = SpeechLeveler(
+                self.tts_level_target_db,
+                max_gain_db=self.tts_level_max_gain_db,
+                attack_ms=self.tts_level_attack_ms,
+                release_ms=self.tts_level_release_ms,
+            )
         gen = self._synthesize_input(tts_input)
         try:
             first_audio = True

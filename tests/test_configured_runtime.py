@@ -623,11 +623,20 @@ def viseme_chain(monkeypatch):
 
 def test_tts_level_target_is_scoped_to_the_configured_pipeline(tmp_path, viseme_chain):
     path = tmp_path / "config.yaml"
-    path.write_text(BASE.replace("num_pipelines: 2", "options: {tts_level_target_db: -15}"))
+    options = """options:
+      tts_level_target_db: -16
+      tts_level_max_gain_db: 3
+      tts_level_attack_ms: 50
+      tts_level_release_ms: 250"""
+    path.write_text(BASE.replace("num_pipelines: 2", options))
     config = resolve_config(load_config(path))
     result = runtime.build_configured_runtime(config, Event())
     try:
-        assert result.pools["primary"][0].handlers[-1].tts_level_target_db == -15
+        tts = result.pools["primary"][0].handlers[-1]
+        assert tts.tts_level_target_db == -16
+        assert tts.tts_level_max_gain_db == 3
+        assert tts.tts_level_attack_ms == 50
+        assert tts.tts_level_release_ms == 250
         assert getattr(result.pools["secondary"][0].handlers[-1], "tts_level_target_db", None) is None
     finally:
         result.stop()
