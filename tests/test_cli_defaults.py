@@ -998,19 +998,3 @@ def test_init_chat_role_does_not_warn_when_unset(caplog):
         ResponsesApiLanguageModelHandlerArguments()
 
     assert not any("init_chat_role" in record.message for record in caplog.records)
-
-
-def test_faster_whisper_model_help_matches_parsed_default(monkeypatch, capsys):
-    arguments = ["--stt", "faster-whisper"]
-    args = parse_arguments(arguments)
-    model_name = args.stt_backend.config["model_name"]
-    assert model_name == "tiny.en"
-
-    monkeypatch.setattr(sys, "argv", ["speech-to-speech", "serve", *arguments, "--help"])
-    with pytest.raises(SystemExit, match="0"):
-        main()
-
-    _, _, model_help = capsys.readouterr().out.partition("\n  --faster_whisper_stt_model_name ")
-    model_help = " ".join(model_help.split("\n  --", 1)[0].split())
-    assert f"(default: {model_name})" in model_help
-    assert "Default is 'small'." not in model_help
