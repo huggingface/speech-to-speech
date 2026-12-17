@@ -31,7 +31,7 @@ dependencies = [
     "fastapi>=0.115.0",
     # qwen-tts-hf pulls in Gradio. Gradio 6.34.0 is the first release that
     # requires safehttpx 0.1.9, which has the SSRF and response-size fixes.
-    "gradio==6.34.0; platform_system != 'Darwin'",
+    "gradio>=6.34,<7.0; platform_system != 'Darwin'",
     "huggingface-hub>=0.34.0",
     "httpx2>=2.12.0",
     "jsonschema>=4.0",
@@ -75,7 +75,7 @@ dependencies = [
 [project.optional-dependencies]
 zerogpu = [
     "spaces==0.51.3",
-    "gradio==6.34.0",
+    "gradio>=6.34,<7.0",
     "nano-parakeet==0.2.1; platform_system == 'Linux'",
     "faster-qwen3-tts==0.5.4; platform_system == 'Linux'",
     "qwen-tts-hf==0.1.1.post1; platform_system == 'Linux'",
