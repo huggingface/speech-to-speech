@@ -15,6 +15,7 @@ from openai.types.realtime import (
     ConversationItemRetrieveEvent,
     ConversationItemTruncateEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearEvent,
     InputAudioBufferCommitEvent,
     OutputAudioBufferClearEvent,
     ResponseCancelEvent,
@@ -41,6 +42,7 @@ from speech_to_speech.pipeline.events import (
     AssistantResponseDoneEvent,
     AssistantToolCallReadyEvent,
     AudioInputCompletedEvent,
+    InputAudioCommittedEvent,
     PartialTranscriptionEvent,
     PipelineEvent,
     ResponseFailedEvent,
@@ -52,7 +54,12 @@ from speech_to_speech.pipeline.events import (
     TranscriptionFailedEvent,
 )
 from speech_to_speech.pipeline.log_context import pipeline_log_ctx
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
+from speech_to_speech.pipeline.messages import (
+    AUDIO_RESPONSE_DONE,
+    PIPELINE_END,
+    AudioOutput,
+    SpeechDetectionDisabled,
+)
 from speech_to_speech.pipeline.speculative_turns import TurnOutputHeld
 from speech_to_speech.pipeline.transcript_logging import log_exception
 
@@ -114,6 +121,7 @@ def _keep_user_text_event(item: Any) -> bool:
         item,
         (
             SpeechStoppedEvent,
+            InputAudioCommittedEvent,
             PartialTranscriptionEvent,
             TranscriptionCompletedEvent,
             TranscriptionFailedEvent,
@@ -528,6 +536,45 @@ async def _settle_suspended_reply(
         _drop_suspended_reply(unit, session.session_id, "no transcript in time")
 
 
+def _correlate_errors(events: list[Any], client_event_id: object) -> list[Any]:
+    """Point error events at the client event that caused them."""
+    if isinstance(client_event_id, str):
+        for outgoing in events:
+            if getattr(outgoing, "type", None) == "error":
+                outgoing.error.event_id = client_event_id
+    return events
+
+
+async def _create_response(
+    unit: PipelineUnit, session_id: str, event: ResponseCreateEvent, transport: SessionTransport
+) -> None:
+    """Apply one ``response.create`` and announce its response or error."""
+    result = unit.service.handle_response_create(session_id, event)
+    if not result:
+        return
+    response_key = None
+    if result.type != "error":
+        unit.cancel_scope.new_response()
+        response_key = unit.service._state(session_id).current_response_key
+    await transport.send_events(_correlate_errors([result], event.event_id))
+    if result.type == "response.created":
+        unit.service.response.mark_response_created_sent(session_id, response_key)
+
+
+async def _start_deferred_response(
+    unit: PipelineUnit, session: SessionState | None, transport: SessionTransport | None
+) -> None:
+    """Start a ``response.create`` that waited for the speech committed before it."""
+    if session is None or transport is None or not session.session_id or session.released_at is not None:
+        return
+    try:
+        event = unit.service.response.take_deferred_response(session.session_id)
+    except KeyError:
+        return
+    if event is not None:
+        await _create_response(unit, session.session_id, event, transport)
+
+
 async def _dispatch_client_event(
     unit: PipelineUnit,
     session_id: str,
@@ -548,11 +595,7 @@ async def _dispatch_client_event(
     client_event_id = raw.get("event_id")
 
     async def send_correlated(events: list[Any]) -> None:
-        if isinstance(client_event_id, str):
-            for outgoing in events:
-                if getattr(outgoing, "type", None) == "error":
-                    outgoing.error.event_id = client_event_id
-        await transport.send_events(events)
+        await transport.send_events(_correlate_errors(events, client_event_id))
 
     event = service.parse_client_event(raw)
     if event is None:
@@ -584,6 +627,11 @@ async def _dispatch_client_event(
             unit.input_queue.put((chunk, rt_cfg))
         if err:
             await send_correlated([err])
+        elif rt_cfg.manual_turn_detection:
+            unit.input_queue.put(service.take_committed_audio(session_id))
+
+    elif isinstance(event, InputAudioBufferClearEvent):
+        await send_correlated([service.handle_audio_clear(session_id)])
 
     elif isinstance(event, OutputAudioBufferClearEvent):
         if transport_kind != "webrtc":
@@ -612,10 +660,13 @@ async def _dispatch_client_event(
         service.truncate_unplayed_audio(session_id, transport.discard_pending_audio())
 
     elif isinstance(event, SessionUpdateEvent):
+        was_manual = service._state(session_id).runtime_config.manual_turn_detection
         err = service.handle_session_update(session_id, event)
         if err:
             await send_correlated([err])
         else:
+            if not was_manual and service._state(session_id).runtime_config.manual_turn_detection:
+                unit.input_queue.put(SpeechDetectionDisabled())
             if service.session_min_interruption_words(session_id) <= 0:
                 _drop_suspended_reply(unit, session_id, "recovery disabled")
             await send_correlated([service.build_session_updated(session_id)])
@@ -644,15 +695,7 @@ async def _dispatch_client_event(
 
     elif isinstance(event, ResponseCreateEvent):
         _drop_suspended_reply(unit, session_id, "response.create")
-        result = service.handle_response_create(session_id, event)
-        if result:
-            response_key = None
-            if result.type != "error":
-                unit.cancel_scope.new_response()
-                response_key = service._state(session_id).current_response_key
-            await send_correlated([result])
-            if result.type == "response.created":
-                service.response.mark_response_created_sent(session_id, response_key)
+        await _create_response(unit, session_id, event, transport)
 
     elif isinstance(event, ResponseCancelEvent):
         _drop_suspended_reply(unit, session_id, "response.cancel", playback_stopped=True)
@@ -1222,6 +1265,7 @@ def create_app(
                     if settled_input:
                         await transport.send_events(settled_input)
                 await _settle_suspended_reply(unit, session, transport)
+                await _start_deferred_response(unit, session, transport)
 
                 try:
                     if session is not None and session.pending_output_item is not None:

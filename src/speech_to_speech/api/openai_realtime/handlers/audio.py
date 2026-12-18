@@ -8,6 +8,7 @@ from openai.types.realtime import (
     ConversationItemInputAudioTranscriptionCompletedEvent,
     ConversationItemInputAudioTranscriptionFailedEvent,
     InputAudioBufferAppendEvent,
+    InputAudioBufferClearedEvent,
     InputAudioBufferCommittedEvent,
     InputAudioBufferSpeechStartedEvent,
     InputAudioBufferSpeechStoppedEvent,
@@ -25,7 +26,13 @@ from speech_to_speech.api.openai_realtime.input_state import (
     PendingInputTerminal,
 )
 from speech_to_speech.api.openai_realtime.utils import StreamingPcm16Resampler
-from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent
+from speech_to_speech.pipeline.events import (
+    InputAudioCommittedEvent,
+    SpeechStartedEvent,
+    SpeechStoppedEvent,
+    TranscriptionCompletedEvent,
+)
+from speech_to_speech.pipeline.messages import CommittedInputAudio
 from speech_to_speech.pipeline.speculative_turns import TurnGateAction
 
 if TYPE_CHECKING:
@@ -37,6 +44,9 @@ PIPELINE_SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 512
 BYTES_PER_SAMPLE = 2
 CHUNK_SIZE_BYTES = CHUNK_SAMPLES * BYTES_PER_SAMPLE
+# Without turn detection audio is kept until the client commits or clears it. A
+# WebRTC microphone track never pauses, so only the newest ten minutes are kept.
+MAX_UNCOMMITTED_AUDIO_BYTES = 10 * 60 * PIPELINE_SAMPLE_RATE * BYTES_PER_SAMPLE
 
 
 class AudioHandler(RealtimeBaseHandler):
@@ -274,27 +284,7 @@ class AudioHandler(RealtimeBaseHandler):
         if pending.speech_stopped is not None:
             events.append(pending.speech_stopped)
             pending.speech_stopped = None
-            events.append(
-                InputAudioBufferCommittedEvent(
-                    type="input_audio_buffer.committed",
-                    event_id=self._next_event_id(),
-                    item_id=item_id,
-                    previous_item_id=st.last_item_id,
-                )
-            )
-            events.append(
-                self._service.conversation._ack_item(
-                    conn_id,
-                    RealtimeConversationItemUserMessage(
-                        id=item_id,
-                        object="realtime.item",
-                        type="message",
-                        role="user",
-                        status="completed",
-                        content=[Content(type="input_audio")],
-                    ),
-                )
-            )
+            events.extend(self._commit_input_item(conn_id, item_id))
         if pending.transcription is not None:
             if isinstance(pending.transcription, ConversationItemInputAudioTranscriptionCompletedEvent):
                 self._record_published_transcript(conn_id, item_id, pending.transcription.transcript)
@@ -304,6 +294,28 @@ class AudioHandler(RealtimeBaseHandler):
             st.pending_input_terminals.pop(item_id, None)
             self._release_input_item_state_by_id(conn_id, item_id)
         return events
+
+    def _commit_input_item(self, conn_id: str, item_id: str) -> list[ServerEvent]:
+        """Tell the client that its audio became the user item *item_id*."""
+        return [
+            InputAudioBufferCommittedEvent(
+                type="input_audio_buffer.committed",
+                event_id=self._next_event_id(),
+                item_id=item_id,
+                previous_item_id=self._state(conn_id).last_item_id,
+            ),
+            self._service.conversation._ack_item(
+                conn_id,
+                RealtimeConversationItemUserMessage(
+                    id=item_id,
+                    object="realtime.item",
+                    type="message",
+                    role="user",
+                    status="completed",
+                    content=[Content(type="input_audio")],
+                ),
+            ),
+        ]
 
     def _record_published_transcript(self, conn_id: str, item_id: str, transcript: str) -> None:
         """Remember the transcript a client received, bounded by retained history."""
@@ -348,6 +360,9 @@ class AudioHandler(RealtimeBaseHandler):
         PCM decoded from inbound media-track frames. Keeps the sub-chunk
         remainder and the commit bookkeeping (``audio_buffer_has_data``) in
         one place regardless of how audio arrives.
+
+        Without turn detection the chunks are buffered for the client's commit
+        instead, and nothing is returned for the VAD.
         """
         st = self._state(conn_id)
         if src_rate != PIPELINE_SAMPLE_RATE:
@@ -373,7 +388,47 @@ class AudioHandler(RealtimeBaseHandler):
 
         if chunks:
             st.audio_buffer_has_data = True
-        return chunks
+        if not st.runtime_config.manual_turn_detection:
+            return chunks
+        for chunk in chunks:
+            st.uncommitted_audio += chunk
+        excess = len(st.uncommitted_audio) - MAX_UNCOMMITTED_AUDIO_BYTES
+        if excess > 0:
+            if not st.uncommitted_audio_truncated:
+                logger.warning("Uncommitted input audio is full: keeping only the newest 10 minutes")
+                st.uncommitted_audio_truncated = True
+            del st.uncommitted_audio[:excess]
+        return []
+
+    def reset_input_buffer(self, conn_id: str) -> None:
+        """Forget input audio that has not been committed."""
+        st = self._state(conn_id)
+        st.audio_buffer_has_data = False
+        st.audio_remainder = b""
+        st.input_audio_resampler = None
+        st.input_audio_resampler_rate = None
+        st.uncommitted_audio = bytearray()
+        st.uncommitted_audio_truncated = False
+
+    def handle_audio_clear(self, conn_id: str) -> InputAudioBufferClearedEvent | RealtimeErrorEvent:
+        """Drop the audio the client has not committed yet."""
+        if not self._state(conn_id).runtime_config.manual_turn_detection:
+            # The VAD has already consumed the audio, so there is no buffer to clear.
+            return self.make_error(
+                message="input_audio_buffer.clear is only supported when turn_detection is null.",
+                _type="invalid_request_error",
+            )
+        self.reset_input_buffer(conn_id)
+        return InputAudioBufferClearedEvent(type="input_audio_buffer.cleared", event_id=self._next_event_id())
+
+    def take_committed_audio(self, conn_id: str) -> CommittedInputAudio:
+        """Turn the audio of an accepted commit into one input turn, without turn detection."""
+        st = self._state(conn_id)
+        # The last partial chunk belongs to this turn too.
+        audio = bytes(st.uncommitted_audio) + st.audio_remainder
+        self.reset_input_buffer(conn_id)
+        st.input_commits += 1
+        return CommittedInputAudio(audio=audio, commit_index=st.input_commits, runtime_config=st.runtime_config)
 
     def handle_audio_commit(self, conn_id: str) -> tuple[list[bytes], RealtimeErrorEvent | None]:
         """Finish resampling before committing the buffered input audio."""
@@ -402,6 +457,37 @@ class AudioHandler(RealtimeBaseHandler):
         return chunks, None
 
     # ── Pipeline event handlers ────────────────────
+
+    def on_input_committed(self, conn_id: str, event: InputAudioCommittedEvent) -> list[ServerEvent]:
+        """Publish a turn the client committed itself, without any speech events."""
+        st = self._state(conn_id)
+        events = self.resolve_input_terminals(conn_id, started_turn_id=event.turn_id)
+        item_id = self._start_input_item(
+            conn_id,
+            turn_id=event.turn_id,
+            turn_revision=event.turn_revision,
+            preserve_active_response=st.in_response,
+        )
+        st.input_items[item_id].audio_duration_s = event.duration_s
+        st.input_audio_duration_s = event.duration_s
+        st.response_usage.turns += 1
+        if event.turn_id is not None:
+            st.unsettled_commits[event.turn_id] = event.commit_index
+        events.extend(self._commit_input_item(conn_id, item_id))
+        return events
+
+    def settle_input_commit(self, conn_id: str, turn_id: str | None, turn_revision: int | None) -> None:
+        """Note that a committed turn's speech has reached the conversation, or never will."""
+        st = self._state(conn_id)
+        index = st.unsettled_commits.get(turn_id) if turn_id is not None else None
+        if index is None:
+            return
+        # Turns are transcribed in order, so nothing more comes for earlier ones.
+        st.settled_commit_index = max(st.settled_commit_index, index)
+        st.unsettled_commits = {turn: i for turn, i in st.unsettled_commits.items() if i > index}
+        turns = self._service.speculative_turns
+        if turns is not None:
+            turns.close(turn_id, turn_revision)
 
     def on_speech_started(self, conn_id: str, event: SpeechStartedEvent) -> list[ServerEvent]:
         """Handle VAD speech_started: publish the settled turn, cancel an active
@@ -501,6 +587,10 @@ class AudioHandler(RealtimeBaseHandler):
             audio_end_ms=event.audio_end_ms,
             item_id=item_id,
         )
+        if event.discarded and st.runtime_config.manual_turn_detection:
+            # The client turned detection off during this speech. No later
+            # speech can settle the turn, so close its item now.
+            return self.dismiss_input_turn(conn_id, event.turn_id) or []
         return self.resolve_input_terminals(conn_id)
 
     # ── Outbound audio encoding ──────────────────
