@@ -37,8 +37,7 @@ class ZeroGPULLMHandler(BaseLanguageModelHandler):
                 return True
             return self._check_stop(gen, ctx)
 
-        gen_kwargs = dict(self.gen_kwargs)
-        gen_kwargs["enable_thinking"] = self.enable_thinking
+        gen_kwargs = {**self.gen_kwargs, "enable_thinking": self.enable_thinking}
         source = runtime.tokens(messages, gen_kwargs, cancelled=cancelled)
         if ctx.prefetch_transaction is not None:
             ctx.prefetch_transaction.register_abort(aborted.set)
