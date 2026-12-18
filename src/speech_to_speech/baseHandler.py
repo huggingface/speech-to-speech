@@ -3,7 +3,7 @@ from __future__ import annotations
 # ruff: noqa: I001
 
 import logging
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from threading import Event
 from time import perf_counter
 from typing import Any, Generic, Iterator, TypeVar, cast
@@ -32,7 +32,7 @@ class BaseHandler(Generic[InT, OutT]):
     """
     Base class for pipeline parts. Each part of the pipeline has an input and an output queue.
     The `setup` method along with `setup_args` and `setup_kwargs` can be used to address the specific requirements of the implemented pipeline part.
-    To stop a handler properly, set the stop_event and, to avoid queue deadlocks, place PIPELINE_END in the input queue.
+    To stop a handler promptly, set stop_event and call wake().
     Objects placed in the input queue will be processed by the `process` method, and the yielded results will be placed in the output queue.
     `SESSION_END` is a soft control message used to reset per-session state without stopping the handler thread.
     The cleanup method handles stopping the handler, and PIPELINE_END is placed in the output queue.
@@ -124,12 +124,12 @@ class BaseHandler(Generic[InT, OutT]):
         yield event
 
     def wake(self) -> None:
-        """Wake a worker blocked on an empty input queue so it re-checks ``stop_event``.
-
-        Call this after setting ``stop_event``. ``PIPELINE_END`` is consumed as a stop
-        signal by the run loop, and the queue is unbounded, so this never blocks.
-        """
-        self.queue_in.put(PIPELINE_END)
+        """Wake an idle worker after setting ``stop_event``."""
+        try:
+            self.queue_in.put_nowait(PIPELINE_END)
+        except Full:
+            # A full queue already has work to wake the consumer.
+            pass
 
     def run(self) -> None:
         try:
@@ -152,6 +152,10 @@ class BaseHandler(Generic[InT, OutT]):
                 item = self.queue_in.get(timeout=self.IDLE_POLL_S)
             except Empty:
                 continue
+
+            # A producer may deliver one last item after another thread requested stop.
+            if self.stop_event.is_set():
+                break
 
             if isinstance(item, PipelineControlMessage) and is_control_message(item, SESSION_END.kind):
                 pending_history = None

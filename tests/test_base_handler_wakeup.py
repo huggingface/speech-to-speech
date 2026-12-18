@@ -1,5 +1,6 @@
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
@@ -18,9 +19,11 @@ class RecordingQueue(Queue):
     def __init__(self):
         super().__init__()
         self.timeouts = []
+        self.get_started = Event()
 
     def get(self, block=True, timeout=None):
         self.timeouts.append(timeout)
+        self.get_started.set()
         return super().get(block, timeout)
 
 
@@ -41,6 +44,7 @@ def make(idle_poll_s=None):
         handler.IDLE_POLL_S = idle_poll_s
     thread = threading.Thread(target=handler.run, daemon=True)
     thread.start()
+    assert handler.queue_in.get_started.wait(timeout=2)
     return handler, thread
 
 
@@ -73,7 +77,6 @@ def test_new_work_is_picked_up_without_waiting_for_the_idle_timeout():
 
 def test_wake_stops_a_blocked_worker_promptly_and_cleans_up_once():
     handler, thread = make(idle_poll_s=30.0)
-    time.sleep(0.1)
     handler.stop_event.set()
     handler.wake()
     assert stopped_within(thread, 1)
@@ -83,25 +86,36 @@ def test_wake_stops_a_blocked_worker_promptly_and_cleans_up_once():
 
 def test_bare_stop_event_still_stops_within_the_idle_timeout():
     handler, thread = make(idle_poll_s=0.2)
-    time.sleep(0.05)
     handler.stop_event.set()
     assert stopped_within(thread, 2)
     assert handler.cleaned == 1
 
 
-def test_wake_never_blocks_on_a_busy_queue():
-    handler = EchoHandler(Event(), Queue(), Queue())
-    for index in range(1000):
-        handler.queue_in.put(index)
-    handler.wake()
-    assert handler.queue_in.qsize() == 1001
+def test_late_input_after_bare_stop_is_not_processed():
+    handler, thread = make(idle_poll_s=30.0)
+    handler.stop_event.set()
+    handler.queue_in.put("late input")
+    assert stopped_within(thread, 1)
+    assert handler.cleaned == 1
+    assert handler.queue_out.get_nowait() == PIPELINE_END
+
+
+def test_wake_does_not_block_on_a_full_input_queue():
+    handler = EchoHandler(Event(), Queue(maxsize=1), Queue())
+    handler.queue_in.put("pending")
+    handler.stop_event.set()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            pool.submit(handler.wake).result(timeout=1)
+        finally:
+            # Unblock the caller even if a regression makes wake() wait for space.
+            assert handler.queue_in.get_nowait() == "pending"
 
 
 def test_thread_manager_stop_wakes_every_idle_worker():
     pairs = [make(idle_poll_s=30.0) for _ in range(3)]
     manager = ThreadManager([handler for handler, _ in pairs])
     manager.threads = [thread for _, thread in pairs]
-    time.sleep(0.1)
     started = time.monotonic()
     manager.stop()
     assert time.monotonic() - started < 2
@@ -118,13 +132,12 @@ def test_thread_manager_stop_accepts_handlers_without_wake():
 def test_configured_runtime_signal_stop_wakes_handlers():
     handler, thread = make(idle_poll_s=30.0)
     unit = runtime.ConfiguredRuntime(Event())
+    unit._events.append(handler.stop_event)
     unit._handlers.append(handler)
     unit._handlers.append(SimpleNamespace())
-    time.sleep(0.1)
     started = time.monotonic()
     unit._signal_stop()
-    handler.stop_event.set()
-    unit._signal_stop()
+    assert handler.stop_event.is_set()
     assert stopped_within(thread, 2)
     assert time.monotonic() - started < 2
 
