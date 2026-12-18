@@ -185,6 +185,10 @@ class ConfiguredRuntime:
         self._stop.set()
         for event in self._events:
             event.set()
+        for handler in self._handlers:
+            wake = getattr(handler, "wake", None)
+            if wake is not None:
+                wake()
 
     def _run(self, handler: Any) -> None:
         try:

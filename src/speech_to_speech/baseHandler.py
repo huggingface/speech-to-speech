@@ -3,7 +3,7 @@ from __future__ import annotations
 # ruff: noqa: I001
 
 import logging
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 from threading import Event
 from time import perf_counter
 from typing import Any, Generic, Iterator, TypeVar, cast
@@ -32,11 +32,15 @@ class BaseHandler(Generic[InT, OutT]):
     """
     Base class for pipeline parts. Each part of the pipeline has an input and an output queue.
     The `setup` method along with `setup_args` and `setup_kwargs` can be used to address the specific requirements of the implemented pipeline part.
-    To stop a handler properly, set the stop_event and, to avoid queue deadlocks, place PIPELINE_END in the input queue.
+    To stop a handler promptly, set stop_event and call wake().
     Objects placed in the input queue will be processed by the `process` method, and the yielded results will be placed in the output queue.
     `SESSION_END` is a soft control message used to reset per-session state without stopping the handler thread.
     The cleanup method handles stopping the handler, and PIPELINE_END is placed in the output queue.
     """
+
+    # Longest an idle worker waits on an empty queue before re-checking stop_event
+    # when nobody called wake(), for example after a bare stop_event.set().
+    IDLE_POLL_S = 1.0
 
     def __init__(
         self,
@@ -120,6 +124,14 @@ class BaseHandler(Generic[InT, OutT]):
         """Forward ordered events, allowing downstream stages to flush audio first."""
         yield event
 
+    def wake(self) -> None:
+        """Wake an idle worker after setting ``stop_event``."""
+        try:
+            self.queue_in.put_nowait(PIPELINE_END)
+        except Full:
+            # A full queue already has work to wake the consumer.
+            pass
+
     def run(self) -> None:
         try:
             self._run_loop()
@@ -136,10 +148,15 @@ class BaseHandler(Generic[InT, OutT]):
         pending_history: EndOfResponse | None = None
         while not self.stop_event.is_set():
             try:
-                # Use timeout to check stop_event periodically
-                item = self.queue_in.get(timeout=0.1)
+                # Idle safety net only. Producers wake the queue when work arrives and
+                # wake() wakes it on shutdown, so a long timeout avoids idle spinning.
+                item = self.queue_in.get(timeout=self.IDLE_POLL_S)
             except Empty:
                 continue
+
+            # A producer may deliver one last item after another thread requested stop.
+            if self.stop_event.is_set():
+                break
 
             if isinstance(item, PipelineControlMessage) and is_control_message(item, SESSION_END.kind):
                 pending_history = None
