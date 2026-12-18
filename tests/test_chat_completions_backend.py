@@ -44,6 +44,7 @@ from speech_to_speech.LLM.chat import (
 )
 from speech_to_speech.LLM.chat_completions_language_model import (
     ChatCompletionsApiModelHandler,
+    _build_chat_optional_kwargs,
     _to_chat_tool_choice,
     _to_chat_tools,
 )
@@ -1224,6 +1225,29 @@ def test_tool_choice_sent_without_tools():
     _drive(h, tool_choice="none")
     assert "tools" not in captured
     assert captured["tool_choice"] == "none"
+
+
+@pytest.mark.parametrize("tools", [None, []])
+def test_auto_tool_choice_omitted_without_tools(tools):
+    """The official API rejects tool_choice without tools, and "auto" is the default anyway."""
+    h = _make_handler(stream=True)
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return _FakeStream([_chunk(content="ok.")])
+
+    h.client.chat.completions.create = fake_create
+    text, *_ = _drive(h, tools=tools, tool_choice="auto")
+    assert text == "ok."
+    assert "tools" not in captured
+    assert "tool_choice" not in captured
+
+
+def test_auto_tool_choice_kept_with_tools():
+    kwargs = _build_chat_optional_kwargs([{"type": "function", "name": "f"}], "auto")
+    assert kwargs["tool_choice"] == "auto"
+    assert [tool["function"]["name"] for tool in kwargs["tools"]] == ["f"]
 
 
 # ── Error propagation ─────────────────────────────────────────────────────────
