@@ -3,16 +3,18 @@ import assert from "node:assert/strict";
 
 import { S2sRealtimeClient } from "../s2s-realtime-client.js";
 
-async function discoverCapabilities(t, client, ...conversations) {
+async function discoverPipelines(t, client, pipelines) {
   const fetch = t.mock.method(globalThis, "fetch", async (url) => {
     assert.equal(url.pathname, "/v1/realtime/capabilities");
     assert.equal(url.protocol, "https:");
-    return { ok: true, json: async () => ({
-      pipelines: conversations.map(conversation => ({ conversation })),
-    }) };
+    return { ok: true, json: async () => ({ pipelines }) };
   });
   await client._loadLanguageCapabilities("wss://backend.test/v1/realtime");
   fetch.mock.restore();
+}
+
+async function discoverCapabilities(t, client, ...conversations) {
+  await discoverPipelines(t, client, conversations.map(conversation => ({ conversation })));
 }
 
 function conversationCapabilities(codes, autoSupported = true) {
@@ -216,9 +218,115 @@ test("queued language choices update options before the SDK session exists", asy
     const settings = { language: "auto" };
     let change;
     const mainLanguage = { value: "es", addEventListener: (_, callback) => { change = callback; } };
-    vm.runInNewContext(handler, { mainLanguage, inputLanguage: {}, settings, saveSettings() {}, client,
+    const languageNotice = { hidden: false };
+    vm.runInNewContext(handler, { mainLanguage, inputLanguage: {}, languageNotice, settings, saveSettings() {}, client,
       currentState, LIVE_STATES: new Set(["listening"]) });
     change();
     assert.equal(client.options.language, "es");
+    // A notice about the previous selection does not outlive it.
+    assert.equal(languageNotice.hidden, true);
   }
 });
+
+function languageReports(client) {
+  const reports = [];
+  client.addEventListener("language-effective", (event) => reports.push(event.detail));
+  return reports;
+}
+
+test("a language no pipeline accepts is sent as Auto and reported as a fallback", async (t) => {
+  const client = new S2sRealtimeClient({
+    transport: "websocket", voice: "Aiden", instructions: "Be helpful.", language: "ru",
+  });
+  await discoverCapabilities(t, client, conversationCapabilities(["en", "es"]));
+  const events = [];
+  client._transport = { sendEvent: (event) => events.push(event) };
+  const reports = languageReports(client);
+
+  client._sendLanguageUpdate(client.options.language);
+
+  assert.equal(events[0].session.audio.input.transcription.language, "auto");
+  assert.deepEqual(reports, [{ requested: "ru", effective: "auto", fallback: true, detection: false }]);
+
+  // The server's acknowledgement of the same substitution is not announced twice.
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.equal(reports.length, 1);
+
+  client.options.language = "es";
+  client._sendLanguageUpdate("es");
+  assert.deepEqual(reports.at(-1), { requested: "es", effective: "es", fallback: false, detection: false });
+});
+
+test("a server that answers a selected language with Auto is reported as a fallback", () => {
+  const client = new S2sRealtimeClient({
+    transport: "websocket", voice: "Aiden", instructions: "Be helpful.", language: "ru",
+  });
+  // No readable capabilities: the client sends the selection as is.
+  const events = [];
+  client._transport = { sendEvent: (event) => events.push(event) };
+  const reports = languageReports(client);
+
+  client._sendLanguageUpdate(client.options.language);
+  assert.equal(events[0].session.audio.input.transcription.language, "ru");
+  assert.deepEqual(reports, [{ requested: "ru", effective: "ru", fallback: false, detection: false }]);
+
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.deepEqual(reports.at(-1), { requested: "ru", effective: "auto", fallback: true, detection: false });
+
+  client.options.language = "auto";
+  client._onTransportEvent({ type: "session.updated", session: { audio: { input: { transcription: { language: "auto" } } } } });
+  assert.deepEqual(reports.at(-1), { requested: "auto", effective: "auto", fallback: false, detection: false });
+});
+
+test("the page shows a notice for a fallback and clears it for an accepted language", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const vm = await import("node:vm");
+  const source = await readFile(new URL("../main.js", import.meta.url), "utf8");
+  const start = source.indexOf('c.addEventListener("language-effective"');
+  const handler = source.slice(start, source.indexOf('c.addEventListener("input-level"', start));
+  let report;
+  const languageNotice = { hidden: true, textContent: "" };
+  const mainLanguage = { querySelector: (selector) => (selector.includes("ru") ? { textContent: " Russian " } : null) };
+  vm.runInNewContext(handler, {
+    c: { addEventListener: (_, callback) => { report = callback; } },
+    mainLanguage, languageNotice, CSS: { escape: (value) => value },
+  });
+
+  report({ detail: { requested: "ru", effective: "auto", fallback: true, detection: true } });
+  assert.equal(languageNotice.hidden, false);
+  assert.equal(languageNotice.textContent, "Russian isn't available here. Detecting the language automatically.");
+
+  // A backend that accepts Auto without declaring detection gets no promise of detection.
+  report({ detail: { requested: "ru", effective: "auto", fallback: true, detection: false } });
+  assert.equal(languageNotice.hidden, false);
+  assert.equal(
+    languageNotice.textContent,
+    "Russian wasn't selected for transcription. Using the backend's default language setting (Auto).",
+  );
+
+  report({ detail: { requested: "es", effective: "es", fallback: false } });
+  assert.equal(languageNotice.hidden, true);
+  assert.equal(languageNotice.textContent, "");
+});
+
+for (const [supportsAuto, detection] of [[false, false], [null, false], [true, true]]) {
+  test(`a fallback reports detection ${detection} when STT auto support is ${supportsAuto}`, async (t) => {
+    const client = new S2sRealtimeClient({
+      transport: "websocket", voice: "Aiden", instructions: "Be helpful.", language: "ru",
+    });
+    // The session accepts a reset to Auto either way; only STT says whether it detects.
+    await discoverPipelines(t, client, [{
+      stt: { languages: [{ code: "en" }], supports_language_selection: true, supports_auto: supportsAuto },
+      tts: { languages: [{ code: "en" }, { code: "ru" }], supports_language_selection: true, supports_auto: null },
+      conversation: conversationCapabilities(["en"], true),
+    }]);
+    const events = [];
+    client._transport = { sendEvent: (event) => events.push(event) };
+    const reports = languageReports(client);
+
+    client._sendLanguageUpdate(client.options.language);
+
+    assert.equal(events[0].session.audio.input.transcription.language, "auto");
+    assert.deepEqual(reports, [{ requested: "ru", effective: "auto", fallback: true, detection }]);
+  });
+}

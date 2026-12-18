@@ -367,7 +367,7 @@ def test_stt_worker_discards_latency_when_revision_changes_during_inference(serv
     handler.queue_in = Queue()
     handler.queue_out = Queue()
     handler.pipeline_index = None
-    handler._times = []
+    handler._last_time = 0.0
     handler.cleanup = lambda: None
     handler._compute_lock_context = lambda **kwargs: nullcontext(True)
     inference_calls = []

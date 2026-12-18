@@ -407,7 +407,6 @@ def test_current_cli_registry_constructs_provider_and_wires_cancellation(monkeyp
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
     assert args.tts_backend.spec is TTS_BACKENDS["minimax"]
     handler = create_backend_handler(args.tts_backend, context)

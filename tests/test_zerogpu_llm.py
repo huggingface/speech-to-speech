@@ -283,7 +283,6 @@ def _registry_handler(**options):
         pipeline_index=0,
         sample_rate=16000,
         enable_live_transcription=False,
-        live_transcription_update_interval=0.5,
     )
     return create_backend_handler(BackendSelection(spec, spec.normalize(ZeroGPULLMArguments(**options))), context)
 

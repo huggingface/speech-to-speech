@@ -12,6 +12,8 @@ from dataclasses import MISSING, dataclass, field, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Union, get_args, get_origin, get_type_hints
 
+from speech_to_speech.tts_level_settings import TTS_LEVEL_RANGES, level_error
+
 if TYPE_CHECKING:
     from speech_to_speech.backend_registry import BackendSelection
 
@@ -25,7 +27,9 @@ _MODULE_SELECTORS = {"stt", "llm_backend", "tts"}
 _MODULE_PIPELINE = {
     "stt_supported_languages",
     "tts_supported_languages",
+    *TTS_LEVEL_RANGES,
     "stt_auto_language_supported",
+    "stt_unsupported_language",
     "tts_auto_language_supported",
     "diarization",
     "diarization_model_name",
@@ -39,6 +43,8 @@ _MODULE_PIPELINE = {
     "mac_optimal_settings",
     "enable_live_transcription",
     "live_transcription_update_interval",
+    "min_interruption_words",
+    "false_interruption_timeout_ms",
     "enable_llm_proxy",
     "llm_proxy_connect_timeout_s",
     "enable_visemes",
@@ -374,6 +380,9 @@ def _check_composition(
     bypass = stage_blocks["stt"]["backend"] == "none"
     if bypass and not capabilities.supports_audio_input:
         _error(document, ("pipelines", name, "stages", "llm"), "STT bypass requires an audio-input LLM backend.")
+    for key in TTS_LEVEL_RANGES:
+        if not _is_env(options[key]) and (error := level_error(key, options[key])):
+            _error(document, (*path, key), error)
     model = options.get("diarization_model_name")
     diarization = options.get("diarization")
     active = (not _is_env(model) and bool(model)) or diarization is True

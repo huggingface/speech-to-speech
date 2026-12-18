@@ -54,6 +54,11 @@ from speech_to_speech.pipeline.transcript_logging import set_log_transcripts
             "function",
             {"__arg_0__": "a", "__arg_1__": "b", "__arg_2__": "c", "x": 1, "y": 2},
         ),
+        (
+            "set_alarm(enabled=true, snooze=false, label=null, tone=chime)",
+            "set_alarm",
+            {"enabled": True, "snooze": False, "label": None, "tone": "chime"},
+        ),
         ("tool(msg='hello ) world')", "tool", {"msg": "hello ) world"}),
         ("tool(x=(1, 2))", "tool", {"x": [1, 2]}),
         ("tool(a={'nested': ')' })", "tool", {"a": {"nested": ")"}}),
@@ -163,6 +168,11 @@ def _make_tool(name: str, properties: dict, required: list[str] | None = None) -
 
 
 class TestToRealtimeToolCall:
+    def test_json_boolean_reaches_tool_arguments_as_boolean(self):
+        tool = _make_tool("set_alarm", {"enabled": {"type": "boolean"}}, required=["enabled"])
+        call = parse_function_call("set_alarm(enabled=true)")[0]
+        assert json.loads(call.to_realtime_function_tool_call([tool]).arguments) == {"enabled": True}
+
     def test_positional_and_named_for_same_parameter_raises(self):
         fc = FunctionToolCall(
             function_name="greet",

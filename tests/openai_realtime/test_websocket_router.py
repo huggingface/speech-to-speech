@@ -1956,6 +1956,25 @@ class TestPool:
                     assert updated["type"] == "session.updated"
                     assert updated["session"]["audio"]["input"]["transcription"]["language"] == language["code"]
 
+    def test_unsupported_stt_language_falls_back_to_auto_in_session_updated(self):
+        unit = _make_unit(0)
+        unit.service.stt_supported_languages = {"en", "es"}
+        unit.service.stt_language_capabilities = SpeechLanguageCapabilities(frozenset({"en", "es"}), True, True)
+        unit.service.stt_unsupported_language_auto = True
+        app = create_app(pool=[unit], stop_event=ThreadingEvent())
+        with TestClient(app) as client, client.websocket_connect("/v1/realtime") as ws:
+            ws.receive_json()
+            for requested, effective in (("ru", "auto"), ("es", "es")):
+                ws.send_json(
+                    {
+                        "type": "session.update",
+                        "session": {"type": "realtime", "audio": {"input": {"transcription": {"language": requested}}}},
+                    }
+                )
+                updated = ws.receive_json()
+                assert updated["type"] == "session.updated"
+                assert updated["session"]["audio"]["input"]["transcription"]["language"] == effective
+
     def test_pool_endpoint_reports_idle_state(self):
         pool = [_make_unit(0), _make_unit(1)]
         app = create_app(pool=pool, stop_event=ThreadingEvent())

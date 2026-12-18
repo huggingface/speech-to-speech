@@ -93,3 +93,137 @@ test("RealtimeSession covers the core GA flow over the stock WebRTC transport", 
   assert.deepEqual(result.errors, []);
   assert.equal(result.reasoningText, "Compare the choices first.");
 });
+
+test("RealtimeSession carries a reply on after a false interruption over WebRTC", async (t) => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
+  });
+  t.after(() => browser.close());
+  const context = await browser.newContext({ permissions: ["microphone"] });
+  const page = await context.newPage();
+  await page.goto(`${server.http}/test/sdk-page`);
+
+  const result = await page.evaluate(async ({ http }) => {
+    const { OpenAIRealtimeWebRTC, RealtimeAgent, RealtimeSession } = window.OpenAIAgentsRealtime;
+    const rawEvents = [];
+    const errors = [];
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const audioElement = new Audio();
+    audioElement.autoplay = true;
+    const transport = new OpenAIRealtimeWebRTC({ mediaStream: mic, audioElement, useInsecureApiKey: true });
+    const session = new RealtimeSession(
+      new RealtimeAgent({ name: "false-interruption-test", instructions: "Keep replies concise." }),
+      {
+        transport,
+        model: "s2s-local",
+        config: {
+          outputModalities: ["audio"],
+          audio: {
+            input: {
+              format: { type: "audio/pcm", rate: 24000 },
+              transcription: { model: "whisper-1" },
+              turnDetection: { type: "server_vad", interruptResponse: true },
+              noiseReduction: null,
+            },
+            output: { format: { type: "audio/pcm", rate: 24000 }, voice: "coral", speed: 1 },
+          },
+        },
+        tracingDisabled: true,
+      },
+    );
+    transport.on("*", (event) => rawEvents.push(event));
+    session.on("error", (event) => errors.push(String(event?.error?.message || event?.error || event)));
+    const waitFor = async (predicate, timeout = 15_000) => {
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        const value = await predicate();
+        if (value) return value;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      throw new Error(`condition timed out; recent events=${JSON.stringify(rawEvents.slice(-8))}`);
+    };
+    const post = async (path) => {
+      const response = await fetch(`${http}${path}`, { method: "POST" });
+      if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
+    };
+    const receiver = () => transport.connectionState.peerConnection
+      ?.getReceivers().find((item) => item.track?.kind === "audio");
+    const assistantAudioEnergy = async () => {
+      const current = receiver();
+      if (!current?.track) return 0;
+      const reports = await transport.connectionState.peerConnection.getStats(current.track);
+      const inbound = [...reports.values()].find((report) => report.type === "inbound-rtp");
+      return inbound?.totalAudioEnergy || 0;
+    };
+    try {
+      await session.connect({ apiKey: "test-key", url: `${http}/v1/realtime/calls` });
+      await waitFor(() => rawEvents.some((event) => event.type === "session.updated"));
+      // Recovery is opt-in per session, as an extension of turn_detection.
+      const updatesBefore = rawEvents.filter((event) => event.type === "session.updated").length;
+      transport.sendEvent({
+        type: "session.update",
+        session: {
+          type: "realtime",
+          audio: {
+            input: { turn_detection: { type: "server_vad", interrupt_response: true, min_interruption_words: 2 } },
+          },
+        },
+      });
+      await waitFor(() => rawEvents.filter((event) => event.type === "session.updated").length > updatesBefore);
+      await waitFor(() => receiver()?.track?.readyState === "live" && audioElement.srcObject);
+
+      // Five seconds of reply, so most of it is still unplayed when the noise starts.
+      const energyBeforeReply = await assistantAudioEnergy();
+      await post("/test/start-audio?seconds=5");
+      const first = await waitFor(() => rawEvents.find((event) => event.type === "response.created"));
+      await waitFor(async () => (await assistantAudioEnergy()) > energyBeforeReply);
+      await post("/test/noise-start");
+      await waitFor(() => rawEvents.some(
+        (event) => event.type === "response.done" && event.response?.status === "cancelled",
+      ));
+      // Playback stops: let the browser's jitter buffer drain before measuring.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const energyWhileSilent = await assistantAudioEnergy();
+
+      await post("/test/noise-end");
+      const transcribed = await waitFor(() => rawEvents.find(
+        (event) => event.type === "conversation.item.input_audio_transcription.completed",
+      ));
+      // The SDK refreshes the dismissed turn's item like any other transcribed user item.
+      const retrieved = await waitFor(() => rawEvents.find(
+        (event) => event.type === "conversation.item.retrieved" && event.item?.id === transcribed.item_id,
+      ));
+      const resumed = await waitFor(() => rawEvents.find(
+        (event) => event.type === "response.created" && event.response.id !== first.response.id,
+      ));
+      // The rest of the reply is heard again on the media track: over a second of it here.
+      await waitFor(async () => (await assistantAudioEnergy()) > energyWhileSilent + 0.05);
+      await post("/test/finish-response");
+      await waitFor(() => rawEvents.some(
+        (event) => event.type === "response.done"
+          && event.response.id === resumed.response.id
+          && event.response.status === "completed",
+      ));
+      return {
+        errors,
+        serverErrors: rawEvents.filter((event) => event.type === "error"),
+        transcript: transcribed.transcript,
+        retrieved: retrieved.item.content.map((part) => [part.type, part.transcript]),
+        responseRequests: (await (await fetch(`${http}/test/state`)).json()).responseRequests,
+      };
+    } finally {
+      session.close();
+      mic.getTracks().forEach((track) => track.stop());
+    }
+  }, { http: server.http });
+
+  assert.equal(result.transcript, "Oh.");
+  assert.deepEqual(result.retrieved, [["input_audio", "Oh."]]);
+  // The noise is not answered.
+  assert.equal(result.responseRequests, 0);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.serverErrors, []);
+});

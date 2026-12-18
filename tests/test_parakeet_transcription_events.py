@@ -317,7 +317,7 @@ def test_session_auto_reset_keeps_transcript_when_language_detection_fails(monke
 
 def test_parakeet_timing_logs_only_final_transcriptions():
     handler = object.__new__(ParakeetTDTSTTHandler)
-    handler._times = [0.01]
+    handler._last_time = 0.01
 
     assert handler.timing_log_level == logging.INFO
     assert handler.should_log_timing(Transcription(text="I am here.", language_code="en"))

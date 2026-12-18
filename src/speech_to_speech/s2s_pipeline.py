@@ -59,6 +59,7 @@ from speech_to_speech.speech_languages import (
     normalize_language,
 )
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+from speech_to_speech.tts_level_settings import TTS_LEVEL_RANGES, level_error
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
 from speech_to_speech.VAD.vad_handler import VADHandler
@@ -343,6 +344,9 @@ def apply_torch_num_threads(module_kwargs: ModuleArguments) -> None:
 
 def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSelection) -> None:
     validate_torch_num_threads(module_kwargs.torch_num_threads)
+    for key in TTS_LEVEL_RANGES:
+        if error := level_error(key, getattr(module_kwargs, key)):
+            raise ValueError(f"--{error}")
     for kind in ("stt", "tts"):
         declared = getattr(module_kwargs, f"{kind}_supported_languages")
         if declared is not None:
@@ -352,6 +356,12 @@ def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSele
         raise ValueError("Speaker-aware conversation requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.diarization_model_name and not 0 < module_kwargs.diarization_threshold < 1:
         raise ValueError("--diarization_threshold must be between 0 and 1.")
+    if module_kwargs.min_interruption_words < 0:
+        raise ValueError("--min_interruption_words must not be negative.")
+    if module_kwargs.false_interruption_timeout_ms <= 0:
+        raise ValueError("--false_interruption_timeout_ms must be greater than 0.")
+    if module_kwargs.min_interruption_words > 0 and module_kwargs.stt == "none":
+        raise ValueError("--min_interruption_words requires an STT backend; --stt none does not produce transcripts.")
     if module_kwargs.tts is None:
         module_kwargs.tts = "qwen3"
     if module_kwargs.stt == "none" and not llm_backend.spec.capabilities.supports_audio_input:
@@ -488,7 +498,6 @@ def _build_handlers(
         pipeline_index=pipeline_index,
         sample_rate=vad_handler_kwargs.sample_rate,
         enable_live_transcription=module_kwargs.enable_live_transcription,
-        live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
     )
     stt_handler = create_backend_handler(stt_backend, stt_context)
     if resource_ledger is not None:
@@ -525,7 +534,6 @@ def _build_handlers(
             pipeline_index=pipeline_index,
             sample_rate=vad_handler_kwargs.sample_rate,
             enable_live_transcription=module_kwargs.enable_live_transcription,
-            live_transcription_update_interval=module_kwargs.live_transcription_update_interval,
             detect_llm_output_language=module_kwargs.detect_llm_output_language,
         )
 
@@ -559,6 +567,11 @@ def _build_handlers(
         tts_backend,
         tts_context,
     )
+    if module_kwargs.tts_level_target_db is not None:
+        tts.tts_level_target_db = module_kwargs.tts_level_target_db
+        tts.tts_level_max_gain_db = module_kwargs.tts_level_max_gain_db
+        tts.tts_level_attack_ms = module_kwargs.tts_level_attack_ms
+        tts.tts_level_release_ms = module_kwargs.tts_level_release_ms
 
     if resource_ledger is not None:
         resource_ledger.append(tts)
@@ -663,6 +676,8 @@ def _build_pipeline_unit(
         speculative_turns=speculative_turns,
         turn_latency_store=turn_latency_store,
         default_instructions=default_instructions,
+        min_interruption_words=module_kwargs.min_interruption_words,
+        false_interruption_timeout_ms=module_kwargs.false_interruption_timeout_ms,
     )
 
     if module_kwargs.enable_live_transcription and not stt_selection.spec.capabilities.streams_audio_chunks:
@@ -701,6 +716,10 @@ def _build_pipeline_unit(
     stt_index = tts_index - (3 if stt_selection.spec.capabilities.bypasses_transcription_notifier else 4)
     stt_handler = handlers[stt_index]
     service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
+    service.transcribes_speech = module_kwargs.stt != "none"
+    if module_kwargs.stt_unsupported_language not in {"reject", "auto"}:
+        raise ValueError("--stt_unsupported_language must be 'reject' or 'auto'")
+    service.stt_unsupported_language_auto = module_kwargs.stt_unsupported_language == "auto"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())

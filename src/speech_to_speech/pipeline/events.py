@@ -52,6 +52,8 @@ class SpeechStoppedEvent(PipelineEvent):
     audio_end_ms: int = 0
     turn_id: str | None = None
     turn_revision: int | None = None
+    # VAD dropped the segment, so no transcription follows this stop.
+    discarded: bool = Field(default=False, exclude=True)
 
 
 # ── Transcription events (TranscriptionNotifier) ─────────────────────

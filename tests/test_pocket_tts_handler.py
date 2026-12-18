@@ -586,7 +586,7 @@ def _run_farsi_inputs(handler, inputs):
     handler.queue_in = Queue()
     handler.queue_out = Queue()
     handler.pipeline_index = None
-    handler._times = []
+    handler._last_time = 0.0
     for item in inputs:
         handler.queue_in.put(item)
     handler.queue_in.put(PIPELINE_END)

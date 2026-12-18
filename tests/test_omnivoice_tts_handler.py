@@ -16,7 +16,6 @@ from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.pipeline.cancel_scope import CancelScope
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, AudioOutput, EndOfResponse, TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
-from speech_to_speech.TTS import omnivoice_handler as omnivoice_module
 from speech_to_speech.TTS.omnivoice_handler import OmniVoiceTTSHandler
 from tests.turns import reopen
 
@@ -236,7 +235,7 @@ def test_process_resamples_clips_and_pads_16khz_blocks(monkeypatch: pytest.Monke
         resample_calls.append((audio, up, down))
         return np.array([2.0, -2.0, 0.5], dtype=np.float32)
 
-    monkeypatch.setattr(omnivoice_module.scipy.signal, "resample_poly", fake_resample)
+    monkeypatch.setattr("scipy.signal.resample_poly", fake_resample)
     handler = make_handler(model, blocksize=4)
 
     chunks = list(handler.process(TTSInput(text="Hello.")))

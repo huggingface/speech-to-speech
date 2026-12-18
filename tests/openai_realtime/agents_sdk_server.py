@@ -103,7 +103,7 @@ def main() -> None:
             "turnDetection": getattr(audio_input.turn_detection, "type", None),
             "inputRate": getattr(audio_input.format, "rate", None),
             "outputRate": getattr(audio_output.format, "rate", None),
-            "tools": [tool.name for tool in session.tools],
+            "tools": [tool.name for tool in session.tools or []],
             "toolOutputs": outputs,
             "responseRequests": env.text_prompt_queue.qsize(),
             "inResponse": st.in_response,
@@ -132,7 +132,7 @@ def main() -> None:
         return {"ok": True}
 
     @env.app.post("/test/start-audio")
-    async def start_audio():
+    async def start_audio(seconds: float = 1.0):
         if not list(env.service._conns):
             raise HTTPException(status_code=409, detail="No SDK session")
         response_key = _response_key(env, "interrupt")
@@ -142,7 +142,7 @@ def main() -> None:
                 parts=[AssistantTextPart(text="This response will be interrupted.")],
             )
         )
-        env.output_queue.put(AudioOutput(audio=_audio(16_000), response_key=response_key))
+        env.output_queue.put(AudioOutput(audio=_audio(int(16_000 * seconds)), response_key=response_key))
         return {"ok": True}
 
     @env.app.post("/test/settle-audio")
@@ -158,6 +158,20 @@ def main() -> None:
         if not list(env.service._conns):
             raise HTTPException(status_code=409, detail="No SDK session")
         env.text_output_queue.put(SpeechStartedEvent())
+        return {"ok": True}
+
+    @env.app.post("/test/noise-start")
+    async def noise_start():
+        if not list(env.service._conns):
+            raise HTTPException(status_code=409, detail="No SDK session")
+        env.text_output_queue.put(SpeechStartedEvent(turn_id="noise", turn_revision=0))
+        return {"ok": True}
+
+    @env.app.post("/test/noise-end")
+    async def noise_end():
+        # Speech recognition hears a cough as a short word.
+        env.text_output_queue.put(SpeechStoppedEvent(turn_id="noise", turn_revision=0))
+        env.text_output_queue.put(TranscriptionCompletedEvent(transcript="Oh.", turn_id="noise", turn_revision=0))
         return {"ok": True}
 
     @env.app.post("/test/tool")

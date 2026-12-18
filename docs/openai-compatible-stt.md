@@ -182,9 +182,41 @@ The client accepts JSON and text responses. Use
 errors are sanitized before they are surfaced to realtime clients, and failed
 final requests do not create LLM work.
 
+A transcript longer than speech of that length could produce also fails the
+request: more than 40 characters per second of audio, and more than 200
+characters. Some models fall into a repetition loop until their token limit.
+Repetition at a plausible rate is kept.
+
 During setup, the handler transcribes one second of synthetic silence through
 the configured endpoint. Endpoint, authentication, model, or response-format
 failures therefore prevent the realtime server from accepting sessions.
+
+### Word boosting
+
+Servers such as NVIDIA NeMo-Speech accept a `speech_contexts` form field on
+`/v1/audio/transcriptions` to boost domain vocabulary. Pass it as a JSON array;
+each entry needs a nonempty `phrases` list and may set a numeric `boost`:
+
+```bash
+speech-to-speech local \
+  --stt openai \
+  --openai_stt_base_url http://localhost:8000/v1 \
+  --openai_stt_model nemotron-3.5-asr-streaming-0.6b.q8_0 \
+  --openai_stt_speech_contexts '[{"phrases":["Acme","Widget"],"boost":3.0}]'
+```
+
+Set `--openai_stt_model` to the model the server actually serves (see its
+`GET /v1/models`). Leaving it unset sends the default
+`nvidia/parakeet-tdt-0.6b-v3`, which may not match the served model. Boosting
+only takes effect on models that support it; NeMo-Speech documents
+cache-aware RNNT models such as Nemotron 3.5 ASR Streaming, with a GGUF that
+embeds the tokenizer.
+
+The boost scale is server-specific; for NeMo-Speech cache-aware RNNT models,
+values of 2–3 are typical. `--openai_stt_prompt` sends OpenAI's single
+`prompt` vocabulary hint instead or in addition. Malformed `speech_contexts`
+fail at setup. Both fields apply only to the `transcription` profile and are
+not sent when unset; servers that do not support a field may ignore or reject it.
 
 ## Turn and session lifecycle
 

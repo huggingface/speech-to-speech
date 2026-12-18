@@ -189,8 +189,9 @@ class ConversationHandler(RealtimeBaseHandler):
         # Committed speech is already on the wire while STT still owns its
         # input state; its Chat entry is only written when transcription ends.
         committed_input = event.item_id in st.input_items and event.item_id in st.acknowledged_item_ids
-        empty_input = st.published_input_transcripts.pop(event.item_id, None) == ""
-        if removed is None and not committed_input and not empty_input and not unheard:
+        outside_chat = st.published_outside_chat(event.item_id)
+        st.published_input_transcripts.pop(event.item_id, None)
+        if removed is None and not committed_input and not outside_chat and not unheard:
             error = self.make_error(
                 f"No conversation item with id '{event.item_id}' found.", "conversation_item_not_found"
             )
@@ -297,10 +298,11 @@ class ConversationHandler(RealtimeBaseHandler):
         if item_id in st.input_items:
             # Committed speech whose transcription has not finished yet.
             return self._user_audio_item(item_id, None)
-        if published.get(item_id) == "":
-            # An empty transcript never enters the chat, but the client was
-            # told about the item and its empty completed transcription.
-            return self._user_audio_item(item_id, "")
+        if st.published_outside_chat(item_id):
+            # An empty transcript or a dismissed false interruption never
+            # enters the chat, but the client was told about the item and its
+            # completed transcription.
+            return self._user_audio_item(item_id, published[item_id])
         if item_id in st.runtime_config.chat.unheard_assistant_item_ids():
             # A reply nobody heard is kept out of model history, but like a
             # truncation to 0 ms it still exists, with nothing heard.
