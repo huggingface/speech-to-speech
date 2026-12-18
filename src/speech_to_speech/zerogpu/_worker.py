@@ -328,6 +328,14 @@ class LeaseBroker:
             (directory / "finished").touch()
 
     @staticmethod
+    def _cleanup_request(directory, ident):
+        for path in directory.glob(f"{ident}.*"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove completed ZeroGPU request file %s: %s", path, exc)
+
+    @staticmethod
     def _raise_failure(directory):
         """Raise the allocation's recorded error, if it has one.
 
@@ -391,6 +399,7 @@ class LeaseBroker:
                                 raise RuntimeError(event["value"])
                             if event["kind"] == "end":
                                 completed = True
+                                self._cleanup_request(directory, ident)
                                 log.info(
                                     "lease %s command %s %s host_complete %.4fs",
                                     directory.name,
