@@ -4,6 +4,7 @@ from openai.types.realtime import RealtimeSessionCreateRequest
 from openai.types.realtime.realtime_audio_config import RealtimeAudioConfig
 from openai.types.realtime.realtime_audio_config_input import RealtimeAudioConfigInput
 from openai.types.realtime.realtime_audio_config_output import RealtimeAudioConfigOutput
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
 from speech_to_speech.api.openai_realtime.reasoning import SessionRequest
@@ -223,6 +224,18 @@ class RuntimeConfig(BaseModel):
         ):
             setattr(update, "reasoning", {**old_reasoning, **new_reasoning})
         _apply_update(self.session, update)
+
+    def resolve_response_modalities(
+        self, response: RealtimeResponseCreateParams | None = None
+    ) -> RealtimeResponseCreateParams | None:
+        if response is not None and response.output_modalities is not None:
+            return response
+        modalities = self.session.output_modalities
+        if modalities is None:
+            return response
+        if response is None:
+            return RealtimeResponseCreateParams(output_modalities=list(modalities))
+        return response.model_copy(update={"output_modalities": list(modalities)})
 
     @property
     def selected_language(self) -> str | None:
