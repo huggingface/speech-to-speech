@@ -16,6 +16,7 @@ from speech_to_speech.pipeline.messages import EndOfResponse, TTSInput
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.pipeline.transcript_logging import transcript_for_log
 from speech_to_speech.TTS.base_tts_handler import BaseTTSHandler
+from speech_to_speech.TTS.number_spelling import spell_numbers
 from speech_to_speech.TTS.pcm_blocks import PCMBlockBuffer
 from speech_to_speech.TTS.persian_normalization import normalize
 from speech_to_speech.TTS.pocket_tts_farsi import PersianPhonemizer
@@ -161,6 +162,8 @@ class PocketTTSHandler(BaseTTSHandler):
         phonemizer = getattr(self, "phonemizer", None)
         if phonemizer is None:
             if not self._is_stale(generation):
+                # The Spanish and German checkpoints cannot read digits; other languages pass through.
+                text = spell_numbers(text, getattr(self, "language", "english"))
                 for audio in self.model.generate_audio_stream(
                     self.voice_state,
                     text,
