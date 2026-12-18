@@ -100,6 +100,30 @@ def test_completed_request_artifacts_are_cleaned_up(broker_type, tmp_path):
     assert not list(directory.glob(f"{ident}.*"))
 
 
+def test_cleanup_failure_preserves_result_and_continues(broker_type, tmp_path, monkeypatch, caplog):
+    def runner(ident):
+        directory = tmp_path / ident
+        complete(directory, requests(directory)[0], "hello")
+        yield {"status": "ready"}
+
+    failed = []
+    unlink = Path.unlink
+
+    def fail_once(path, *args, **kwargs):
+        if not failed:
+            failed.append(path)
+            raise PermissionError("file busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_once)
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    assert list(broker.submit("transcribe", {"audio": np.zeros(4)})) == [{"kind": "result", "value": "hello"}]
+    path = failed[0]
+    assert list(path.parent.glob(f"{path.name.split('.')[0]}.*")) == [path]
+    assert path.name in caplog.text
+    assert "file busy" in caplog.text
+
+
 def test_retired_lease_retries_only_unaccepted_command(broker_type, tmp_path):
     leases = []
 

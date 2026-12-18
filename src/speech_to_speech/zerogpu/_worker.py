@@ -327,7 +327,10 @@ class LeaseBroker:
     @staticmethod
     def _cleanup_request(directory, ident):
         for path in directory.glob(f"{ident}.*"):
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove completed ZeroGPU request file %s: %s", path, exc)
 
     @staticmethod
     def _raise_failure(directory):
