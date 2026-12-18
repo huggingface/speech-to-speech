@@ -3,6 +3,9 @@ from contextlib import asynccontextmanager
 
 import httpx2
 import pytest
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
 
 from speech_to_speech.evals.big_bench_audio import __main__ as cli
 from speech_to_speech.evals.big_bench_audio import runner
@@ -151,3 +154,22 @@ async def test_full_dataset_reaches_every_selected_item_and_the_report(
     assert report["subset"]["ids"] == [item.id for item in benchmark_metadata[:expected_count]]
     assert report["totals"]["n"] == report["totals"]["correct"] == expected_count
     assert [item["id"] for item in report["items"]] == completed
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_readiness_wait_stops_at_a_refused_key(monkeypatch, status):
+    # A server that refuses the key will not change its mind, so waiting the
+    # whole --spawn-timeout for it to "become ready" only hides the error.
+    calls = []
+
+    @asynccontextmanager
+    async def refused_session(config):
+        calls.append(config)
+        raise InvalidStatus(Response(status, "Refused", Headers()))
+        yield
+
+    monkeypatch.setattr(cli, "open_session", refused_session)
+
+    with pytest.raises(InvalidStatus):
+        await cli._wait_until_ready(RunnerConfig(), None, timeout_s=0.5)
+    assert len(calls) == 1

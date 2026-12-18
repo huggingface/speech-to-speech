@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from speech_to_speech.api.openai_realtime.auth import API_KEY_ENV
 from speech_to_speech.arguments_classes.chat_completions_language_model_arguments import (
     ChatCompletionsLanguageModelHandlerArguments,
 )
@@ -186,6 +187,41 @@ pipelines:
 
 def test_server_defaults_to_loopback():
     assert RealtimeServerArguments().host == "127.0.0.1"
+
+
+def test_serve_api_key_is_off_by_default(monkeypatch):
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    assert parse_arguments([], command="serve").realtime_server_kwargs.api_key is None
+
+
+def test_serve_reads_the_api_key_from_the_flag_or_the_environment(monkeypatch):
+    monkeypatch.setenv(API_KEY_ENV, "env-key")
+    assert parse_arguments([], command="serve").realtime_server_kwargs.api_key == "env-key"
+    assert parse_arguments(["--api_key", "flag-key"], command="serve").realtime_server_kwargs.api_key == "flag-key"
+
+
+@pytest.mark.parametrize(
+    ("argv", "environ_value"),
+    [
+        pytest.param(["--api_key", ""], None, id="empty-flag"),
+        pytest.param([], "", id="empty-environment"),
+        pytest.param(["--api_key", "abc/def="], None, id="flag-clients-cannot-send"),
+    ],
+)
+def test_serve_refuses_to_start_with_an_unusable_api_key(monkeypatch, argv, environ_value):
+    monkeypatch.delenv(API_KEY_ENV, raising=False)
+    if environ_value is not None:
+        monkeypatch.setenv(API_KEY_ENV, environ_value)
+    with pytest.raises(ValueError, match="API key"):
+        parse_arguments(argv, command="serve")
+
+
+@pytest.mark.parametrize("environ_value", ["env-key", ""])
+def test_local_keeps_its_loopback_server_open(monkeypatch, environ_value):
+    monkeypatch.setenv(API_KEY_ENV, environ_value)
+    assert parse_arguments([], command="local").realtime_server_kwargs.api_key is None
+    with pytest.raises(ValueError, match="api_key"):
+        parse_arguments(["--api_key", "flag-key"], command="local")
 
 
 def test_parse_talk_arguments_keeps_retry_timeout_field_name():

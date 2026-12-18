@@ -2,10 +2,11 @@
 
 Mounts ``POST /v1/chat/completions`` (backend ``chat-completions``) or
 ``POST /v1/responses`` (backend ``responses-api``) as a passthrough to the
-configured upstream provider. The server performs no authentication and no
-throttling of its own: it is designed to run on a trusted network or behind
-a gateway that owns access control (the s2s-endpoint compute replica gates
-these paths with the session's HF token). Requests never touch pipeline
+configured upstream provider. The proxy performs no throttling and no
+authentication beyond the server's optional API key: it is designed to run
+on a trusted network, with that key, or behind a gateway that owns access
+control (the s2s-endpoint compute replica gates these paths with the
+session's HF token). Requests never touch pipeline
 units' queues or cancel scopes, so proxied generations run fully concurrent
 with the speech pipeline and are never interrupted by new speech.
 """

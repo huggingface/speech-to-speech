@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from speech_to_speech.api.openai_realtime.auth import is_refused_handshake
 from speech_to_speech.evals.big_bench_audio.dataset import (
     DEFAULT_SUBSET,
     available_subsets,
@@ -122,6 +123,9 @@ async def _wait_until_ready(config: RunnerConfig, process: Optional[subprocess.P
             async with open_session(config):
                 return
         except Exception as exc:  # noqa: BLE001 — the server is still warming up
+            if is_refused_handshake(exc):
+                # A refused key will not change while the server warms up.
+                raise
             last_error = f"{type(exc).__name__}: {exc}"
             await asyncio.sleep(2.0)
     raise TimeoutError(f"server not ready after {timeout_s:.0f}s (last error: {last_error})")

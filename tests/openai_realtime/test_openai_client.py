@@ -17,6 +17,7 @@ the beta path expects the older ``response.audio.delta`` variants.
 import asyncio
 import base64
 import json
+import logging
 import socket
 import sys
 import threading
@@ -30,6 +31,8 @@ import pytest
 import uvicorn
 from openai import AsyncOpenAI
 from openai.types.realtime import RealtimeConversationItemFunctionCall
+from websockets.asyncio.client import connect as connect_websocket
+from websockets.exceptions import InvalidStatus
 
 import speech_to_speech.api.openai_realtime.audio_client as audio_client_module
 from speech_to_speech.api.openai_realtime.audio_client import (
@@ -80,7 +83,7 @@ def _pcm_bytes(n_samples: int) -> bytes:
 class _ServerEnv:
     """Wraps a running uvicorn server + all pipeline queues."""
 
-    def __init__(self):
+    def __init__(self, api_key: str | None = None):
         self.unit = make_pipeline_unit()
         self.service = self.unit.service
         self.text_prompt_queue = self.unit.text_prompt_queue
@@ -91,7 +94,7 @@ class _ServerEnv:
         self.response_playing = self.unit.response_playing
         self.cancel_scope = self.unit.cancel_scope
         self.stop_event = ThreadingEvent()
-        self.app = create_app(pool=[self.unit], stop_event=self.stop_event)
+        self.app = create_app(pool=[self.unit], stop_event=self.stop_event, api_key=api_key)
         self.port = _free_port()
         self._server_thread: threading.Thread | None = None
 
@@ -120,9 +123,9 @@ class _ServerEnv:
         if self._server_thread:
             self._server_thread.join(timeout=5)
 
-    def make_client(self) -> AsyncOpenAI:
+    def make_client(self, api_key: str = "test-key") -> AsyncOpenAI:
         return AsyncOpenAI(
-            api_key="test-key",
+            api_key=api_key,
             base_url=f"http://127.0.0.1:{self.port}/v1",
             websocket_base_url=f"ws://127.0.0.1:{self.port}/v1",
         )
@@ -1083,3 +1086,59 @@ class TestSDKMultiTurn:
             t2_done = await _recv_type(conn, RESPONSE_DONE)
 
             assert t1_done.response.conversation_id == t2_done.response.conversation_id
+
+
+# ===================================================================
+# 10. Optional API key (#955)
+# ===================================================================
+
+
+@pytest.fixture
+def keyed_server_env():
+    env = _ServerEnv(api_key="sdk-server-key")
+    env.start()
+    yield env
+    env.stop()
+
+
+class TestSDKApiKey:
+    @pytest.mark.asyncio
+    async def test_sdk_bearer_key_opens_a_session(self, keyed_server_env):
+        client = keyed_server_env.make_client(api_key="sdk-server-key")
+        async with client.realtime.connect(model="test") as conn:
+            await _recv_type(conn, SESSION_CREATED)
+
+    @pytest.mark.asyncio
+    async def test_wrong_key_is_refused_with_http_401(self, keyed_server_env):
+        client = keyed_server_env.make_client(api_key="wrong-key")
+        with pytest.raises(InvalidStatus) as refused:
+            async with client.realtime.connect(model="test"):
+                pass
+        assert refused.value.response.status_code == 401
+        assert keyed_server_env.unit.session is None
+
+    @pytest.mark.asyncio
+    async def test_packaged_client_stops_at_the_first_401(self, keyed_server_env, caplog):
+        # A refused key is permanent, so the client must not keep retrying it
+        # until connection_retry_timeout_s like a server that is still starting.
+        caplog.set_level(logging.WARNING, logger="speech_to_speech.api.openai_realtime.auth")
+        config = RealtimeAudioClientConfig(
+            url=f"ws://127.0.0.1:{keyed_server_env.port}/v1/realtime",
+            api_key="wrong-key",
+            connection_retry_timeout_s=30.0,
+        )
+
+        with pytest.raises(InvalidStatus) as refused:
+            await asyncio.wait_for(listen_and_play_realtime(config), timeout=10.0)
+
+        assert refused.value.response.status_code == 401
+        assert len([r for r in caplog.records if r.getMessage().startswith("Rejected unauthenticated")]) == 1
+
+    @pytest.mark.asyncio
+    async def test_browser_subprotocol_key_opens_a_session(self, keyed_server_env):
+        url = f"ws://127.0.0.1:{keyed_server_env.port}/v1/realtime"
+        subprotocols = ["realtime", "openai-insecure-api-key.sdk-server-key"]
+        async with connect_websocket(url, subprotocols=subprotocols) as ws:
+            assert ws.subprotocol == "realtime"
+            event = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            assert event["type"] == SESSION_CREATED
