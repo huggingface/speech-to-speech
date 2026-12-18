@@ -72,7 +72,10 @@ def _tokens(messages, gen_kwargs, deadline=None, abandoned_path=None):
             return False
 
     prompt = llm_tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=gen_kwargs.get("enable_thinking", False),
     )
     inputs = llm_tokenizer(prompt, return_tensors="pt").to("cuda")
     streamer = TextIteratorStreamer(llm_tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=0.2)
@@ -325,6 +328,14 @@ class LeaseBroker:
             (directory / "finished").touch()
 
     @staticmethod
+    def _cleanup_request(directory, ident):
+        for path in directory.glob(f"{ident}.*"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove completed ZeroGPU request file %s: %s", path, exc)
+
+    @staticmethod
     def _raise_failure(directory):
         """Raise the allocation's recorded error, if it has one.
 
@@ -388,6 +399,7 @@ class LeaseBroker:
                                 raise RuntimeError(event["value"])
                             if event["kind"] == "end":
                                 completed = True
+                                self._cleanup_request(directory, ident)
                                 log.info(
                                     "lease %s command %s %s host_complete %.4fs",
                                     directory.name,
