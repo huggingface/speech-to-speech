@@ -74,6 +74,9 @@ flowchart LR
 
 ## Supported OpenAI Realtime Events
 
+WebSocket audio input and output use PCM16 (`audio/pcm`).
+Selecting G.711 (`audio/pcmu` or `audio/pcma`) in `session.update` or `response.create` returns `invalid_request_error`.
+
 ### Client -> Server
 
 | Event | Description |

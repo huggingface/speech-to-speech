@@ -13,6 +13,7 @@ from openai.types.realtime.realtime_transcription_session_create_request import 
     RealtimeTranscriptionSessionCreateRequest,
 )
 
+from speech_to_speech.api.openai_realtime.handlers.audio import validate_audio_codec
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
 from speech_to_speech.api.openai_realtime.reasoning import SessionCreated, SessionUpdated
 from speech_to_speech.api.openai_realtime.runtime_config import validate_false_interruption, validate_reasoning
@@ -41,6 +42,10 @@ class SessionHandler(RealtimeBaseHandler):
                 message="Only 'realtime' session type is supported; transcription sessions are not.",
                 _type="invalid_session_type",
             )
+
+        audio_codec_error = validate_audio_codec(s)
+        if audio_codec_error is not None:
+            return self.make_error(message=audio_codec_error, _type="invalid_request_error")
 
         reasoning_error = validate_reasoning(s)
         if reasoning_error is not None:
