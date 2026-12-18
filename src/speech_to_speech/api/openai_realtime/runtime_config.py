@@ -223,6 +223,9 @@ class RuntimeConfig(BaseModel):
         ):
             setattr(update, "reasoning", {**old_reasoning, **new_reasoning})
         _apply_update(self.session, update)
+        # The merge is in place, so the ``session`` validator does not run again:
+        # an explicit ``"audio": null`` would leave ``None`` where readers expect a config.
+        self._ensure_audio_structure(self.session)
 
     @property
     def selected_language(self) -> str | None:
