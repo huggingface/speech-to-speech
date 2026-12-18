@@ -653,6 +653,26 @@ class TestClientEventDispatch:
             msg = ws.receive_json()
             assert msg["type"] == "error"
 
+    @pytest.mark.parametrize(
+        "send_frame",
+        [
+            lambda ws: ws.send_text("{not json"),
+            lambda ws: ws.send_text("[]"),
+            lambda ws: ws.send_bytes(b"\x00\x01"),
+        ],
+        ids=["malformed_json", "non_object_json", "binary_frame"],
+    )
+    def test_frame_that_is_not_a_json_object_returns_error_and_keeps_session(self, setup, send_frame):
+        app, *_ = setup
+        with connected_socket(app) as ws:
+            send_frame(ws)
+            msg = ws.receive_json()
+            assert msg["type"] == "error"
+            assert msg["error"]["type"] == "invalid_request_error"
+
+            ws.send_json({"type": "session.update", "session": {"type": "realtime", "instructions": "Be brief"}})
+            assert ws.receive_json()["type"] == "session.updated"
+
 
 # ===================================================================
 # Send loop (pipeline -> client)
