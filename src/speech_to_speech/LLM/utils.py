@@ -129,6 +129,35 @@ def _split_after_non_latin_terminators(sentence: str) -> list[str]:
     return parts
 
 
+def _rejoin_split_ascii_terminators(text: str, sentences: list[str]) -> list[str]:
+    """Reattach adjacent ASCII `?`/`!` runs that Punkt splits without intervening whitespace."""
+    if len(sentences) < 2:
+        return sentences
+    merged: list[str] = []
+    cursor = 0
+    prev_end = -1
+    for sentence in sentences:
+        pos = text.find(sentence, cursor)
+        if pos == -1:
+            merged.append(sentence)
+            prev_end = -1
+            continue
+        end = pos + len(sentence)
+        cursor = end
+        if merged and pos == prev_end and merged[-1][-1:] in ("?", "!") and sentence[:1] in ("?", "!"):
+            split_at = 0
+            while split_at < len(sentence) and sentence[split_at] in ("?", "!"):
+                split_at += 1
+            merged[-1] += sentence[:split_at]
+            remainder = sentence[split_at:].lstrip()
+            if remainder:
+                merged.append(remainder)
+        else:
+            merged.append(sentence)
+        prev_end = end
+    return merged
+
+
 def sent_tokenize_preserving_markdown_code(
     text: str,
     tokenizer: Callable[[str], list[str]],
@@ -138,9 +167,10 @@ def sent_tokenize_preserving_markdown_code(
         return [text]
     protected_text, protected_code = _protect_markdown_code(text, keep_delimiters=True)
     protected_text, protected_emphasis = _protect_matched_emphasis(protected_text)
+    sentences = _rejoin_split_ascii_terminators(protected_text, tokenizer(protected_text))
     return [
         _restore_markdown_code(_restore_matched_emphasis(part, protected_emphasis), protected_code)
-        for sentence in tokenizer(protected_text)
+        for sentence in sentences
         for part in _split_after_non_latin_terminators(sentence)
     ]
 
