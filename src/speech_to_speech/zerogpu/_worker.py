@@ -72,7 +72,10 @@ def _tokens(messages, gen_kwargs, deadline=None, abandoned_path=None):
             return False
 
     prompt = llm_tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=gen_kwargs.get("enable_thinking", False),
     )
     inputs = llm_tokenizer(prompt, return_tensors="pt").to("cuda")
     streamer = TextIteratorStreamer(llm_tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=0.2)
