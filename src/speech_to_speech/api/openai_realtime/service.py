@@ -445,6 +445,8 @@ class RealtimeService:
         self.stt_language_capabilities = SpeechLanguageCapabilities()
         self.tts_language_capabilities = SpeechLanguageCapabilities()
         self.stt_auto_reset_supported: bool = True
+        # True replaces a session language the STT model does not cover with "auto" instead of refusing it.
+        self.stt_unsupported_language_auto: bool = False
         self._conns: dict[str, ConnState] = {}
         self.total_usage = GlobalUsageMetrics()
 

@@ -7,6 +7,7 @@ import numpy as np
 
 from speech_to_speech.pipeline.language_detection import (
     PARAKEET_TDT_LANGUAGES,
+    PARAKEET_TDT_V3_RECOGNITION_LANGUAGES,
     detect_language_from_text,
     warm_language_detector,
 )
@@ -25,14 +26,14 @@ class ZeroGPUSTTHandler(BaseSTTHandler):
             raise ValueError("ZeroGPU STT model must match runtime.initialize(stt_model=...).")
         self.start_language = self.last_language = None
         self.language_capabilities = SpeechLanguageCapabilities(
-            languages=frozenset({"en"} if model_name.endswith("-v2") else PARAKEET_TDT_LANGUAGES),
+            languages=frozenset({"en"} if model_name.endswith("-v2") else PARAKEET_TDT_V3_RECOGNITION_LANGUAGES),
             # Selection controls the conversation language; Parakeet itself
             # always decodes automatically, just as it does in the native handler.
             supports_language_selection=True,
             supports_auto=not model_name.endswith("-v2"),
         )
         self._language_detector = (
-            warm_language_detector(tuple(sorted(self.language_capabilities.languages)))
+            warm_language_detector(tuple(PARAKEET_TDT_LANGUAGES))
             if len(self.language_capabilities.languages) > 1
             else None
         )

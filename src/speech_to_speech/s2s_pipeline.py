@@ -59,6 +59,7 @@ from speech_to_speech.speech_languages import (
     normalize_language,
 )
 from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
+from speech_to_speech.tts_level_settings import TTS_LEVEL_RANGES, level_error
 from speech_to_speech.utils.thread_manager import ThreadManager
 from speech_to_speech.utils.utils import resolve_device
 from speech_to_speech.VAD.vad_handler import VADHandler
@@ -343,6 +344,9 @@ def apply_torch_num_threads(module_kwargs: ModuleArguments) -> None:
 
 def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSelection) -> None:
     validate_torch_num_threads(module_kwargs.torch_num_threads)
+    for key in TTS_LEVEL_RANGES:
+        if error := level_error(key, getattr(module_kwargs, key)):
+            raise ValueError(f"--{error}")
     for kind in ("stt", "tts"):
         declared = getattr(module_kwargs, f"{kind}_supported_languages")
         if declared is not None:
@@ -563,6 +567,11 @@ def _build_handlers(
         tts_backend,
         tts_context,
     )
+    if module_kwargs.tts_level_target_db is not None:
+        tts.tts_level_target_db = module_kwargs.tts_level_target_db
+        tts.tts_level_max_gain_db = module_kwargs.tts_level_max_gain_db
+        tts.tts_level_attack_ms = module_kwargs.tts_level_attack_ms
+        tts.tts_level_release_ms = module_kwargs.tts_level_release_ms
 
     if resource_ledger is not None:
         resource_ledger.append(tts)
@@ -708,6 +717,9 @@ def _build_pipeline_unit(
     stt_handler = handlers[stt_index]
     service.stt_supported_languages = _stt_session_languages(stt_selection, stt_handler)
     service.transcribes_speech = module_kwargs.stt != "none"
+    if module_kwargs.stt_unsupported_language not in {"reject", "auto"}:
+        raise ValueError("--stt_unsupported_language must be 'reject' or 'auto'")
+    service.stt_unsupported_language_auto = module_kwargs.stt_unsupported_language == "auto"
     setup_language = stt_selection.config.get("language")
     service.stt_auto_reset_supported = not (
         stt_selection.name == "openai-realtime" and isinstance(setup_language, str) and bool(setup_language.strip())

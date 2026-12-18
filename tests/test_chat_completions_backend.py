@@ -784,6 +784,23 @@ def test_streaming_strips_markdown_delimiters_split_across_deltas():
     assert "Second sentence." in text
 
 
+@pytest.mark.parametrize(
+    ("deltas", "expected"),
+    [
+        (["ශ්", "\u200d", "රී"], "ශ්\u200dරී"),
+        (["അവന്", "\u200d പോയി"], "അവന്\u200d പോയി"),
+        (list("👨‍👩‍👧"), ""),
+        (["a 👨", "\u200db"], "a b"),
+        (["👨", "\u0301", "\u200d", "b"], "b"),
+    ],
+)
+def test_streaming_joiners(deltas, expected):
+    h = _make_handler(stream=True)
+    h.client.chat.completions.create = lambda **k: _FakeStream([_chunk(content=d) for d in deltas])
+    text, *_ = _drive(h)
+    assert text == expected
+
+
 def test_streaming_preserves_fenced_code_body_until_closing_fence():
     h = _make_handler(stream=True)
     h.client.chat.completions.create = lambda **k: _FakeStream(
@@ -837,9 +854,9 @@ def test_streaming_preserves_text_tool_text_order():
     h = _make_handler(stream=True)
     h.client.chat.completions.create = lambda **kwargs: _FakeStream(
         [
-            _chunk(content="Before."),
+            _chunk(content="Before"),
             _chunk(tool_calls=[_tc_delta(0, id="srv_1", name="lookup", arguments='{"q":')]),
-            _chunk(content="After.", tool_calls=[_tc_delta(0, arguments='"x"}')]),
+            _chunk(content="\u200d After.", tool_calls=[_tc_delta(0, arguments='"x"}')]),
         ]
     )
     chat = Chat(10)
@@ -852,6 +869,7 @@ def test_streaming_preserves_text_tool_text_order():
 
     output_parts = [part.type for output in outputs if isinstance(output, LLMResponseChunk) for part in output.parts]
     assert output_parts == ["text", "tool_call", "text"]
+    assert [out.text for out in outputs if isinstance(out, LLMResponseChunk) and out.text] == ["Before", "After."]
     call = next(item for item in chat.buffer if isinstance(item, RealtimeConversationItemFunctionCall))
     assert json.loads(call.arguments) == {"q": "x"}
     chat.add_item(
@@ -870,7 +888,7 @@ def test_streaming_preserves_text_tool_text_order():
     ]
     messages = h._serialize(chat)
     assert [message["role"] for message in messages] == ["user", "assistant", "tool", "assistant"]
-    assert messages[1]["content"] == "Before."
+    assert messages[1]["content"] == "Before"
     assert [tool_call["function"]["name"] for tool_call in messages[1]["tool_calls"]] == ["lookup"]
 
 

@@ -108,3 +108,19 @@ def test_short_transcript_does_not_get_mislabeled_english(handler):
     h, _ = handler
     (output,) = h.process(VADAudio(audio=np.zeros(1600), mode="final"))
     assert output.language_code is None
+
+
+def test_v3_coverage_follows_checkpoint_not_detector_candidates(handler):
+    languages = handler[0].language_capabilities.languages
+    assert {"el", "mt"} <= languages
+    assert not {"no", "sr"} & languages
+    assert len(languages) == 25
+
+
+def test_text_detector_candidates_are_unchanged(monkeypatch):
+    seen = []
+    runtime = SimpleNamespace(get_model_ids=lambda: {"stt": "nvidia/parakeet-tdt-0.6b-v3"})
+    monkeypatch.setattr(zerogpu_handler, "runtime", runtime)
+    monkeypatch.setattr(zerogpu_handler, "warm_language_detector", lambda languages: seen.append(languages))
+    zerogpu_handler.ZeroGPUSTTHandler(Event(), Queue(), Queue())
+    assert seen == [tuple(zerogpu_handler.PARAKEET_TDT_LANGUAGES)]

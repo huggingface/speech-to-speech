@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Iterator
@@ -15,6 +16,28 @@ from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 from speech_to_speech.utils.utils import TORCH_DEVICES, resolve_device
 
 logger = logging.getLogger(__name__)
+
+_LATIN = r"A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F"
+
+# FunASR's English SentencePiece checkpoints already return rendered spacing,
+# whereas Chinese checkpoints' timestamp path joins every token with a space
+# ("我 有 3 4 个") while their plain path does not ("我有34个"). For non-English
+# checkpoints, drop token spaces except word boundaries between Latin/digit runs
+# (still collapsing split multi-digit numbers like "3 4" -> "34") and after
+# ASCII sentence punctuation before a Latin letter.
+_ZH_TOKEN_SPACE = re.compile(
+    rf"(?<![{_LATIN}0-9',.;:!?])\s+"
+    rf"|\s+(?![{_LATIN}0-9'])"
+    r"|(?<=\d)\s+(?=\d)"
+    rf"|(?<=[,.;:!?])\s+(?![{_LATIN}])"
+)
+
+
+def _join_tokens(text: str, language: str = "zh") -> str:
+    stripped = text.strip()
+    if language == "en":
+        return stripped
+    return _ZH_TOKEN_SPACE.sub("", stripped)
 
 
 class ParaformerSTTHandler(BaseSTTHandler):
@@ -52,13 +75,13 @@ class ParaformerSTTHandler(BaseSTTHandler):
         n_steps = 1
         dummy_input = np.array([0] * 512, dtype=np.float32)
         for _ in range(n_steps):
-            _ = self.model.generate(dummy_input)[0]["text"].strip().replace(" ", "")
+            _ = _join_tokens(self.model.generate(dummy_input)[0]["text"], self.language)
 
     def process(self, vad_audio: STTIn) -> Iterator[STTOut]:
         logger.debug("infering paraformer...")
 
         started_at_s = perf_counter()
-        pred_text = self.model.generate(vad_audio.audio)[0]["text"].strip().replace(" ", "")
+        pred_text = _join_tokens(self.model.generate(vad_audio.audio)[0]["text"], self.language)
         # Same idea as ChatTTSHandler: MPS cache clear only on Apple Silicon.
         if self.device == "mps":
             torch.mps.empty_cache()

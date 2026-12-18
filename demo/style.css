@@ -2558,6 +2558,12 @@ body.cam-on .footer {
 .language-picker select:hover { border-color: var(--text-faint); background: var(--bg-elev-2); }
 .language-picker select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .language-picker select:disabled { opacity: 0.5; cursor: wait; }
+.language-notice {
+  padding-inline: 2px;
+  color: var(--accent-2);
+  font-size: 11px;
+  line-height: 1.35;
+}
 @media (max-width: 600px) {
   .topbar-actions { gap: 12px; }
   .language-picker { width: 148px; }

@@ -53,3 +53,18 @@ class OpenAICompatibleSTTHandlerArguments:
     openai_stt_max_output_tokens: int = option(
         384, "Output token budget for the nemotron profile. Truncated transcripts fail the request."
     )
+    openai_stt_speech_contexts: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "Word boosting for the transcription profile, sent as the 'speech_contexts' form field: "
+            'a JSON array like \'[{"phrases": ["Acme"], "boost": 3.0}]\' (NVIDIA NeMo-Speech / Riva shape). '
+            "Servers that don't support it may ignore or reject it."
+        },
+    )
+    openai_stt_prompt: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": "OpenAI 'prompt' form field for the transcription profile (vocabulary hint). "
+            "Servers that don't support it may ignore or reject it."
+        },
+    )
