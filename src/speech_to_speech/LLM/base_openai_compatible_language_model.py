@@ -34,6 +34,7 @@ from openai.types.realtime.conversation_item import (
 from openai.types.realtime.realtime_conversation_item_assistant_message import (
     Content as AssistantContent,
 )
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseReasoningItem
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -757,6 +758,9 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         full_instructions = builder(instructions or "", language_name=language_name, current_date=current_date)
         chat.prepend_instructions(full_instructions)
 
+    def _add_response_instructions_after_reply(self, chat: Chat, response: RealtimeResponseCreateParams | None) -> None:
+        """Hook for backends whose servers continue a request ending on an assistant message."""
+
     # ── output helpers ──────────────────────────────────────────────────────--
 
     @staticmethod
@@ -1320,6 +1324,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             ]
         else:
             optional_kwargs = self._build_optional_kwargs(req_tools, req_tool_choice, effort)
+        self._add_response_instructions_after_reply(active_chat, response)
 
         turn = _Turn(
             language_code=language_code,
