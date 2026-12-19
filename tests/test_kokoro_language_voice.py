@@ -140,6 +140,22 @@ def test_response_voice_overrides_session_only_for_that_response(voice_backend):
         assert [tensor for _, _, tensor in calls["spoken"]] == ["ef_dora", "am_michael", "am_puck"]
 
 
+@pytest.mark.parametrize(
+    "language, override, expected", [(None, "am_michael", "af_heart"), ("es", "em_alex", "ef_dora")]
+)
+def test_response_voice_is_temporary_when_next_reply_has_no_language(voice_backend, language, override, expected):
+    handler, calls = voice_backend
+    config = RuntimeConfig()
+    response = RealtimeResponseCreateParams(audio={"output": {"voice": override}})
+
+    _speak(handler, config, language=language, response=response)
+    _speak(handler, config, language=None)
+
+    assert [voice for _, voice, _ in calls["spoken"]] == [override, expected]
+    if handler.backend == "mlx":
+        assert handler._pipeline._voice_tensor == expected
+
+
 def test_voice_update_without_language_change_reloads_mlx_voice(voice_backend):
     handler, calls = voice_backend
     config = _session("am_puck")

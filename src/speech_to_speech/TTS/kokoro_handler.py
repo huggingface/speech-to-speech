@@ -262,6 +262,15 @@ class KokoroTTSHandler(BaseTTSHandler):
             audio_output = audio_cfg.output if audio_cfg is not None else None
             voice = str(audio_output.voice) if audio_output is not None and audio_output.voice else None
         voice = self._resolve_requested_voice(voice)
+        if language_code is None and voice is None:
+            # Do not inherit a per-response override when the next reply has no language hint.
+            default_voice = (
+                self._initial_voice
+                if self.lang_code == self._initial_lang_code
+                else KOKORO_LANG_DEFAULT_VOICES.get(self.lang_code)
+            )
+            if self.voice != default_voice:
+                voice = default_voice
         if self.backend == "mlx":
             yield from self._process_mlx(text, language_code, pinned_voice=voice, tts_input=tts_input)
         else:
