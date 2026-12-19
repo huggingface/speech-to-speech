@@ -29,6 +29,8 @@ def _handler(*, language: str = "zh", device: str = "cpu"):
         ("paraformer-en", "en"),
         ("funasr/paraformer-en", "en"),
         ("paraformer-zh-streaming", "zh"),
+        ("iic/speech_paraformer-large-vad-punc_asr_nat-en-16k-common-vocab10020", "en"),
+        ("/models/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online", "zh"),
         ("paraformer", "zh"),
     ],
 )
