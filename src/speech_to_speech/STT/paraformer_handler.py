@@ -54,9 +54,12 @@ class ParaformerSTTHandler(BaseSTTHandler):
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
         logger.info("Loading Paraformer STT model: %s", model_name)
-        # Only the last part names the language; FunASR still needs the full path or ID.
         checkpoint = Path(model_name).name
-        self.language = checkpoint.split("-")[1] if "-" in checkpoint else "zh"
+        # Full FunASR IDs put the language after "_asr_nat-", unlike aliases such as "paraformer-en".
+        if match := re.search(r"_asr_nat-(en|zh)-", checkpoint):
+            self.language = match.group(1)
+        else:
+            self.language = checkpoint.split("-")[1] if "-" in checkpoint else "zh"
         self.device = resolve_device(device, TORCH_DEVICES, "Paraformer STT")
         try:
             from funasr import AutoModel
