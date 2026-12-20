@@ -25,6 +25,28 @@ def test_reply_yields_its_answer_token(category, reply, expected):
     assert extract_answer(category, reply)[0] == expected
 
 
+@pytest.mark.parametrize(
+    ("official", "reply"),
+    [
+        ("7", "I saw seven at first. Final answer: 7.5."),
+        ("5", "I count 7.5 instruments."),
+        ("5", "Final answer: .5"),
+    ],
+)
+def test_fractional_count_does_not_match_either_side_of_the_decimal(official, reply):
+    verdict = grade("object_counting", official, reply)
+    assert not verdict.parsed
+    assert verdict.correct is None
+
+
+@pytest.mark.parametrize(
+    ("reply", "method"),
+    [("I count 7.00.", "scan"), ("Final answer: 7.", "marker"), ("First 2.5, then seven.", "scan")],
+)
+def test_whole_counts_remain_gradable(reply, method):
+    assert extract_answer("object_counting", reply) == ("7", method)
+
+
 def test_marker_beats_the_reasoning_that_precedes_it():
     reply = "First it looks valid, and valid again on the second premise. Final answer: invalid"
     assert extract_answer("formal_fallacies", reply) == ("invalid", "marker")
