@@ -97,7 +97,7 @@ _NUMBER_WORDS: dict[str, int] = {
     "nineteen": 19,
     "twenty": 20,
 }
-_NUMBER_RE = re.compile(r"\b(\d{1,3}|" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"(?<!\w)(\d+(?:\.\d+)?|\.\d+|" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
 # A marker tail is only the answer sentence; anything past it is fresh rambling.
 _MARKER_TAIL_CHARS = 60
@@ -146,8 +146,12 @@ def _extract_integer(text: str, *, first: bool) -> Optional[str]:
     if not matches:
         return None
     token = (matches[0] if first else matches[-1]).group(1).lower()
-    value = _NUMBER_WORDS.get(token)
-    return str(value) if value is not None else str(int(token))
+    if token in _NUMBER_WORDS:
+        return str(_NUMBER_WORDS[token])
+    whole, _, fraction = token.partition(".")
+    if len(whole) > 3 or fraction.strip("0"):
+        return None
+    return str(int(whole or "0"))
 
 
 def _extract_for_spec(text: str, spec: CategorySpec, *, first: bool) -> Optional[str]:
