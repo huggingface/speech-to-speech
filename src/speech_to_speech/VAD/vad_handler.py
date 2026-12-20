@@ -186,6 +186,8 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 "silero_vad",
                 trust_repo=True,
                 skip_validation=True,
+                # Silero's default TorchScript loader needs torch.jit.load, removed in PyTorch 2.16.
+                onnx=not hasattr(torch.jit, "load"),
             )
             self.iterator = VADIterator(
                 self.model,
