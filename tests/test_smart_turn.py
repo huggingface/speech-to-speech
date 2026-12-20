@@ -5,6 +5,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -69,15 +70,21 @@ def test_inference_failure_uses_default_speculative_grace() -> None:
     assert len(analyzer.calls) == 1
 
 
-def test_silero_load_pins_cached_master_ref(monkeypatch) -> None:
+@pytest.mark.parametrize(("has_jit_load", "use_onnx"), [(True, False), (False, True)])
+def test_silero_load_uses_cached_master_and_falls_back_to_onnx(monkeypatch, has_jit_load, use_onnx) -> None:
+    if has_jit_load:
+        monkeypatch.setattr(torch.jit, "load", lambda *_args, **_kwargs: None, raising=False)
+    else:
+        monkeypatch.delattr(torch.jit, "load", raising=False)
+
     class FakeSileroModel:
         def reset_states(self) -> None:
             pass
 
     load_calls = []
 
-    def fake_load(repo, model, **kwargs):
-        load_calls.append((repo, model, kwargs))
+    def fake_load(repo, model, *, onnx=False, **kwargs):
+        load_calls.append((repo, model, onnx, kwargs))
         return FakeSileroModel(), None
 
     monkeypatch.setattr(torch.hub, "load", fake_load)
@@ -93,6 +100,7 @@ def test_silero_load_pins_cached_master_ref(monkeypatch) -> None:
         (
             "snakers4/silero-vad:master",
             "silero_vad",
+            use_onnx,
             {"trust_repo": True, "skip_validation": True},
         )
     ]
