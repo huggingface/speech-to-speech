@@ -64,6 +64,8 @@ _PATH_FIELDS = {
     "qwen3_tts_ref_audio",
     "qwen3_tts_ref_spk",
     "qwen3_tts_ref_rvq",
+    "responses_api_uds",
+    "uds",
 }
 
 
@@ -412,7 +414,9 @@ def validate_config(document: ConfigDocument) -> None:
         None,
         only=_MODULE_PROCESS,
     )
-    _settings(document, runtime.get("server", {}), server, ("runtime", "server"), None)
+    server_settings = _settings(document, runtime.get("server", {}), server, ("runtime", "server"), None)
+    if server_settings["uds"] is not None and {"host", "port"} & runtime.get("server", {}).keys():
+        _error(document, ("runtime", "server", "uds"), "Use either uds or host and port, not both.")
     if "client" in runtime:
         _client_settings(document, runtime["client"], None)
     blocks = _mapping(document, data.get("blocks"), ("blocks",))

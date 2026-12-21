@@ -419,6 +419,27 @@ def test_schema_references_paths_and_provider_error_redaction(document, monkeypa
     assert "SECRET_MARKER" not in str(error.value)
 
 
+def test_unix_socket_paths_expand_the_home_directory(document, monkeypatch, tmp_path):
+    document.data["blocks"]["llm"]["settings"] = {"responses_api_uds": "~/llama.sock"}
+    document.data["runtime"] = {"server": {"uds": "~/realtime.sock"}, "client": {"uds": "sockets/realtime.sock"}}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what Windows reads instead of HOME
+    resolved = resolve_config(document, include_client=True)
+    assert resolved.pipelines["primary"].stages["llm"].settings["responses_api_uds"] == str(tmp_path / "llama.sock")
+    assert resolved.runtime["server"]["uds"] == str(tmp_path / "realtime.sock")
+    # Like other paths, a relative socket path is relative to the config file.
+    assert resolved.client["uds"] == str(document.path.parent / "sockets" / "realtime.sock")
+
+
+@pytest.mark.parametrize("field,value", [("port", 8765), ("host", "127.0.0.1")])
+def test_unix_socket_server_rejects_an_explicit_host_or_port(document, field, value):
+    document.data["runtime"] = {"server": {"uds": "/run/s2s.sock", field: value}}
+    with pytest.raises(ConfigurationError, match="uds"):
+        validate_config(document)
+    document.data["runtime"] = {"server": {"uds": None, field: value}}
+    validate_config(document)
+
+
 def test_collection_environment_and_failed_home_expansion(document):
     document.data["runtime"] = {"client": {"tools": {"env": "TOOLS"}}}
     with pytest.raises(ConfigurationError):
@@ -467,9 +488,10 @@ def test_explicit_scope_inventory():
     }
     assert {"enable_visemes", "stv_model_name", "stv_device"} <= _MODULE_PIPELINE
     assert not _MODULE_PROCESS & _MODULE_PIPELINE
-    assert {f.name for f in fields(RealtimeServerArguments)} == {"host", "port"}
+    assert {f.name for f in fields(RealtimeServerArguments)} == {"host", "port", "uds"}
     assert {f.name for f in fields(RealtimeAudioClientConfig)} == {
         "url",
+        "uds",
         "model",
         "api_key",
         "send_rate",

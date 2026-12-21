@@ -115,6 +115,7 @@ def build_configured_client(config: ResolvedConfig, *, local: bool = False) -> R
         RealtimeAudioClientConfig,
         build_session_update,
         load_realtime_tool_module,
+        local_realtime_url,
     )
 
     settings = deepcopy(config.client or {})
@@ -139,10 +140,14 @@ def build_configured_client(config: ResolvedConfig, *, local: bool = False) -> R
             loopback = False
         if _explicit(config, "runtime", "server", "host") and not loopback:
             raise ConfigurationError("Local startup requires a loopback server host.")
-        url = f"ws://127.0.0.1:{server.get('port', 8765)}/v1/realtime"
+        uds = server.get("uds")
+        if _explicit(config, "runtime", "client", "uds") and settings.get("uds") != uds:
+            raise ConfigurationError("Local client socket must match runtime.server.uds.")
+        url = local_realtime_url(server.get("port", 8765), uds)
         if _explicit(config, "runtime", "client", "url") and settings.get("url") != url:
             raise ConfigurationError("Local client URL must match the loopback server port.")
         settings["url"] = url
+        settings["uds"] = uds
         if not _explicit(config, "runtime", "client", "playback_buffer_ms"):
             pipeline = next(iter(config.pipelines.values()))
             settings["playback_buffer_ms"] = 196.0 if pipeline.stages["tts"].backend == "openai" else 0.0
@@ -335,6 +340,7 @@ def build_configured_server(config: ResolvedConfig, stop_event: Event, *, local:
             pool=next(iter(result.pools.values())),
             host="127.0.0.1" if local else args.realtime_server_kwargs.host,
             port=args.realtime_server_kwargs.port,
+            uds=args.realtime_server_kwargs.uds,
             llm_proxy_config=build_llm_proxy_config(args.module_kwargs, args.llm_backend)
             if args.module_kwargs.enable_llm_proxy
             else None,

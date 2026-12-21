@@ -22,6 +22,7 @@ from speech_to_speech.arguments_classes.language_model_arguments import MLX_DEFA
 from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
 from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
 from speech_to_speech.arguments_classes.realtime_server_arguments import (
+    UDS_WITH_HOST_OR_PORT,
     LocalRealtimeServerArguments,
     RealtimeServerArguments,
 )
@@ -135,9 +136,21 @@ def build_llm_proxy_config(
         llm_backend=module_kwargs.llm_backend,
         upstream_base_url=config["base_url"],
         upstream_api_key=config["api_key"],
+        upstream_uds=config["uds"],
         model_name=config["model_name"],
         connect_timeout_s=module_kwargs.llm_proxy_connect_timeout_s,
     )
+
+
+def _explicit_cli_options(parser: argparse.ArgumentParser, args: list[str], names: set[str]) -> set[str]:
+    """Which of the destinations *names* the command line sets, even to their default value.
+
+    argparse fills in a default only for an attribute the namespace lacks, so a
+    sentinel left in place means the option was not given.
+    """
+    unset = object()
+    namespace, _ = parser.parse_known_args(args, namespace=argparse.Namespace(**dict.fromkeys(names, unset)))
+    return {name for name in names if getattr(namespace, name) is not unset}
 
 
 def _parse_selected_cli_configs(
@@ -262,6 +275,14 @@ def parse_arguments(
 
     # Build a {type: instance} lookup so field assignment is order-independent.
     by_type: dict[type, Any] = {type(obj): obj for obj in parsed}
+    if by_type[server_arguments_class].uds is not None:
+        if _is_json:
+            assert pipeline_json is not None
+            explicit = {"host", "port"} & pipeline_json.keys()
+        else:
+            explicit = _explicit_cli_options(parser, pipeline_args, {"host", "port"})
+        if explicit:
+            raise ValueError(UDS_WITH_HOST_OR_PORT)
     logger.debug("Parsed %d argument classes: %s", len(by_type), [t.__name__ for t in by_type])
     if command == "serve":
         realtime_server_kwargs = by_type[RealtimeServerArguments]
@@ -269,6 +290,7 @@ def parse_arguments(
         realtime_server_kwargs = RealtimeServerArguments(
             host="127.0.0.1",
             port=by_type[LocalRealtimeServerArguments].port,
+            uds=by_type[LocalRealtimeServerArguments].uds,
         )
 
     module_kwargs = by_type[ModuleArguments]
@@ -828,6 +850,7 @@ def build_pipeline(
         pool=pool,
         host=host or args.realtime_server_kwargs.host,
         port=args.realtime_server_kwargs.port,
+        uds=args.realtime_server_kwargs.uds,
         llm_proxy_config=(
             build_llm_proxy_config(module_kwargs, args.llm_backend) if module_kwargs.enable_llm_proxy else None
         ),
@@ -848,6 +871,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         RealtimeAudioClient,
         RealtimeAudioClientConfig,
         load_realtime_tool_module,
+        local_realtime_url,
     )
 
     local_audio = args.local_audio_kwargs
@@ -861,7 +885,8 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         tools, tool_executor, tool_response_create = load_realtime_tool_module(local_audio.local_audio_tool_module)
     # Validate the client config before loading models.
     client_config = RealtimeAudioClientConfig(
-        url=f"ws://127.0.0.1:{args.realtime_server_kwargs.port}/v1/realtime",
+        url=local_realtime_url(args.realtime_server_kwargs.port, args.realtime_server_kwargs.uds),
+        uds=args.realtime_server_kwargs.uds,
         api_key="local",
         chunk_size=local_audio.local_audio_chunk_size,
         playback_buffer_ms=playback_buffer_ms,
