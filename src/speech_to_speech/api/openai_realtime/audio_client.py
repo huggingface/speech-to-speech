@@ -67,6 +67,8 @@ class RealtimeAudioClientConfig:
     """Configuration for the packaged microphone/speaker Realtime client."""
 
     url: str = "ws://127.0.0.1:8765/v1/realtime"
+    # A unix socket to reach the server through; ``url`` then only gives the path.
+    uds: Optional[str] = None
     model: str = "local"
     api_key: Optional[str] = None
     send_rate: int = 16000
@@ -185,6 +187,8 @@ def _make_client(config: RealtimeAudioClientConfig) -> AsyncOpenAI:
         "websocket_base_url": websocket_base_url,
     }
     api_key = config.api_key
+    if api_key is None and config.uds is not None:
+        api_key = "local"
     if api_key is None:
         hostname = urlsplit(config.url.strip()).hostname
         try:
@@ -197,6 +201,13 @@ def _make_client(config: RealtimeAudioClientConfig) -> AsyncOpenAI:
     if api_key is not None:
         client_kwargs["api_key"] = api_key
     return AsyncOpenAI(**client_kwargs)
+
+
+def _connect_kwargs(config: RealtimeAudioClientConfig) -> dict[str, Any]:
+    """Extra ``realtime.connect`` arguments that route the WebSocket through ``config.uds``."""
+    if config.uds is None:
+        return {}
+    return {"websocket_connection_options": {"unix": True, "path": config.uds}}
 
 
 def build_session_update(config: RealtimeAudioClientConfig) -> dict[str, Any]:
@@ -1645,7 +1656,7 @@ async def listen_and_play_realtime(
     try:
         while not stop_event.is_set():
             try:
-                async with client.realtime.connect(model=config.model) as conn:
+                async with client.realtime.connect(model=config.model, **_connect_kwargs(config)) as conn:
                     connected = True
                     await conn.send(build_session_update(config))  # type: ignore[arg-type]
                     await _run_audio_session(

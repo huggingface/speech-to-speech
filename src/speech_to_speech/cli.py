@@ -108,6 +108,14 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
         default=defaults.url,
         help="Full Realtime WebSocket endpoint, including /realtime.",
     )
+    parser.add_argument(
+        "--uds",
+        default=defaults.uds,
+        help=(
+            "Unix domain socket of the Realtime server, e.g. one started with serve --uds. "
+            "The WebSocket goes through the socket; --url then only gives the path."
+        ),
+    )
     parser.add_argument("--model", default=defaults.model)
     parser.add_argument(
         "--api-key",
@@ -196,6 +204,7 @@ def parse_talk_arguments(argv: Sequence[str]) -> RealtimeAudioClientConfig:
         tools, tool_executor, tool_response_create = load_realtime_tool_module(namespace.tool_module)
     return RealtimeAudioClientConfig(
         url=namespace.url,
+        uds=namespace.uds,
         model=namespace.model,
         api_key=namespace.api_key,
         send_rate=namespace.send_rate,

@@ -253,6 +253,20 @@ def test_local_rejects_a_unix_socket_server_before_workers(config, builder):
     assert builder == []
 
 
+def test_local_rejects_a_unix_socket_client_before_workers(config, builder):
+    config.pipelines = {"primary": config.pipelines["primary"]}
+    config.client["uds"] = "/run/s2s/realtime.sock"
+    config.sources[("runtime", "client", "uds")] = "file"
+    with pytest.raises(ConfigurationError, match="uds"):
+        runtime.build_configured_server(config, Event(), local=True)
+    assert builder == []
+
+
+def test_configured_talk_client_keeps_its_unix_socket(config):
+    config.client["uds"] = "/run/s2s/realtime.sock"
+    assert runtime.build_configured_client(config).uds == "/run/s2s/realtime.sock"
+
+
 def test_serve_passes_a_configured_unix_socket_to_the_server(config, builder):
     config.pipelines = {"primary": config.pipelines["primary"]}
     config.runtime["server"]["uds"] = "/run/s2s/realtime.sock"

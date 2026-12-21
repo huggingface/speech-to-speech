@@ -470,6 +470,7 @@ def test_explicit_scope_inventory():
     assert {f.name for f in fields(RealtimeServerArguments)} == {"host", "port", "uds"}
     assert {f.name for f in fields(RealtimeAudioClientConfig)} == {
         "url",
+        "uds",
         "model",
         "api_key",
         "send_rate",

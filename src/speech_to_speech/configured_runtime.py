@@ -141,6 +141,8 @@ def build_configured_client(config: ResolvedConfig, *, local: bool = False) -> R
             raise ConfigurationError("Local startup requires a loopback server host.")
         if server.get("uds") is not None:
             raise ConfigurationError("Local startup serves on loopback TCP; remove runtime.server.uds.")
+        if settings.get("uds") is not None:
+            raise ConfigurationError("Local startup connects over loopback TCP; remove runtime.client.uds.")
         url = f"ws://127.0.0.1:{server.get('port', 8765)}/v1/realtime"
         if _explicit(config, "runtime", "client", "url") and settings.get("url") != url:
             raise ConfigurationError("Local client URL must match the loopback server port.")
