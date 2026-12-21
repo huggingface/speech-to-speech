@@ -254,6 +254,8 @@ class ConnState(BaseModel):
     closed_response_keys: dict[str, None] = Field(default_factory=dict)
     audio_buffer_has_data: bool = False
     audio_remainder: bytes = b""
+    # Trailing byte of an append that ended mid-sample, held for the next one.
+    audio_partial_sample: bytes = b""
     input_audio_resampler: Any = None
     input_audio_resampler_rate: int | None = None
     current_response_id: Optional[str] = None
