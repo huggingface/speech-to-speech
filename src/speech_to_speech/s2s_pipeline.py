@@ -135,6 +135,7 @@ def build_llm_proxy_config(
         llm_backend=module_kwargs.llm_backend,
         upstream_base_url=config["base_url"],
         upstream_api_key=config["api_key"],
+        upstream_uds=config["uds"],
         model_name=config["model_name"],
         connect_timeout_s=module_kwargs.llm_proxy_connect_timeout_s,
     )
