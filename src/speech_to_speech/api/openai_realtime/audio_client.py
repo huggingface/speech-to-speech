@@ -180,6 +180,14 @@ def normalize_realtime_url(url: str) -> tuple[str, str]:
     return base_url, websocket_base_url
 
 
+def local_realtime_url(port: int, uds: str | None) -> str:
+    """The Realtime URL the local client opens, over loopback TCP or the server's socket."""
+    if uds is not None:
+        # Through a unix socket the URL only gives the path; the host is the Host header.
+        return "ws://localhost/v1/realtime"
+    return f"ws://127.0.0.1:{port}/v1/realtime"
+
+
 def _make_client(config: RealtimeAudioClientConfig) -> AsyncOpenAI:
     base_url, websocket_base_url = normalize_realtime_url(config.url)
     client_kwargs: dict[str, Any] = {

@@ -298,7 +298,7 @@ For native incremental audio and partial transcripts, see
 | `talk --url <full-realtime-url>` | Runs the packaged microphone/speaker client. | You want to talk to an existing Realtime server. |
 | `local` | Composes `serve` and `talk` in-process over loopback. | You want to run the server and talk to it from one command. |
 
-`serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure, or `--uds <path>` to listen on a unix domain socket instead of TCP (`runtime.server.uds` in a config file). Anyone who can open the socket file can use the API, so restrict access with the permissions of its directory. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`.
+`serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure, or `--uds <path>` to listen on a unix domain socket instead of TCP (`runtime.server.uds` in a config file). Anyone who can open the socket file can use the API, so restrict access with the permissions of its directory. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`; with `--uds <path>`, both ends use that unix socket instead.
 
 The command only decides how the server and client run. Where replies are generated is set by `--llm_backend`, which is local by default for every command.
 

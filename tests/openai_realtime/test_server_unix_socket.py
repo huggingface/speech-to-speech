@@ -20,7 +20,7 @@ from websockets.asyncio.client import unix_connect
 import speech_to_speech.api.openai_realtime.server as server_module
 from speech_to_speech.api.openai_realtime.server import RealtimeServer
 from speech_to_speech.arguments_classes.realtime_server_arguments import RealtimeServerArguments
-from speech_to_speech.s2s_pipeline import build_pipeline, parse_arguments
+from speech_to_speech.s2s_pipeline import build_local_pipeline, build_pipeline, parse_arguments
 
 
 @pytest.fixture
@@ -143,3 +143,20 @@ def test_serve_without_a_unix_socket_keeps_tcp(monkeypatch):
     server = build_pipeline(args, Event()).handlers[-1]
 
     assert (server.host, server.port, server.uds) == ("127.0.0.1", 8765, None)
+
+
+def test_local_serves_and_connects_through_the_unix_socket(monkeypatch):
+    args = parse_arguments(["--uds", "/run/s2s/realtime.sock"], command="local")
+    unit = SimpleNamespace(handlers=[])
+    monkeypatch.setattr("speech_to_speech.s2s_pipeline._build_pipeline_unit", lambda **_kwargs: unit)
+
+    server, client = build_local_pipeline(args, Event()).handlers
+
+    assert server.uds == "/run/s2s/realtime.sock"
+    assert client.config.uds == "/run/s2s/realtime.sock"
+    assert client.config.url == "ws://localhost/v1/realtime"
+
+
+def test_local_rejects_a_unix_socket_with_a_port():
+    with pytest.raises(ValueError, match="--uds"):
+        parse_arguments(["--uds", "/run/s2s/realtime.sock", "--port", "9000"], command="local")

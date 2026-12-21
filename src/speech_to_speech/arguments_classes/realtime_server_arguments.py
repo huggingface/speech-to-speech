@@ -29,4 +29,9 @@ class RealtimeServerArguments:
 
 @dataclass
 class LocalRealtimeServerArguments:
-    port: int = option(8765, "Loopback port for the local Realtime server and audio client. Default is 8765.")
+    port: int = option(DEFAULT_PORT, "Loopback port for the local Realtime server and audio client. Default is 8765.")
+    uds: Optional[str] = option(
+        None,
+        "Path of a unix domain socket for the local Realtime server and audio client, instead of the "
+        "loopback port. Default is None (TCP).",
+    )

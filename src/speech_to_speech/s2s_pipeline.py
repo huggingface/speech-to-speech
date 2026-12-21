@@ -270,6 +270,7 @@ def parse_arguments(
         realtime_server_kwargs = RealtimeServerArguments(
             host="127.0.0.1",
             port=by_type[LocalRealtimeServerArguments].port,
+            uds=by_type[LocalRealtimeServerArguments].uds,
         )
 
     module_kwargs = by_type[ModuleArguments]
@@ -850,6 +851,7 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         RealtimeAudioClient,
         RealtimeAudioClientConfig,
         load_realtime_tool_module,
+        local_realtime_url,
     )
 
     local_audio = args.local_audio_kwargs
@@ -863,7 +865,8 @@ def build_local_pipeline(args: ParsedArguments, stop_event: Event) -> ThreadMana
         tools, tool_executor, tool_response_create = load_realtime_tool_module(local_audio.local_audio_tool_module)
     # Validate the client config before loading models.
     client_config = RealtimeAudioClientConfig(
-        url=f"ws://127.0.0.1:{args.realtime_server_kwargs.port}/v1/realtime",
+        url=local_realtime_url(args.realtime_server_kwargs.port, args.realtime_server_kwargs.uds),
+        uds=args.realtime_server_kwargs.uds,
         api_key="local",
         chunk_size=local_audio.local_audio_chunk_size,
         playback_buffer_ms=playback_buffer_ms,
