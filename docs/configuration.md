@@ -133,6 +133,7 @@ These filesystem fields expand `~` and resolve relative to the YAML file's direc
 - `irodori_ref_audio`
 - `qwen3_tts_gguf_talker_path`, `qwen3_tts_gguf_codec_path`, `qwen3_tts_ref_cache_dir`
 - `qwen3_tts_ref_audio`, `qwen3_tts_ref_spk`, `qwen3_tts_ref_rvq`
+- unix socket paths: `responses_api_uds`, `runtime.server.uds`, `runtime.client.uds`
 
 Model IDs, URLs, tool module names, and ambiguous path-or-model fields stay
 literal; use absolute paths for the latter. Resolution does not check asset

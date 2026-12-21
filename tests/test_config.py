@@ -419,6 +419,18 @@ def test_schema_references_paths_and_provider_error_redaction(document, monkeypa
     assert "SECRET_MARKER" not in str(error.value)
 
 
+def test_unix_socket_paths_expand_the_home_directory(document, monkeypatch, tmp_path):
+    document.data["blocks"]["llm"]["settings"] = {"responses_api_uds": "~/llama.sock"}
+    document.data["runtime"] = {"server": {"uds": "~/realtime.sock"}, "client": {"uds": "sockets/realtime.sock"}}
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # what Windows reads instead of HOME
+    resolved = resolve_config(document, include_client=True)
+    assert resolved.pipelines["primary"].stages["llm"].settings["responses_api_uds"] == str(tmp_path / "llama.sock")
+    assert resolved.runtime["server"]["uds"] == str(tmp_path / "realtime.sock")
+    # Like other paths, a relative socket path is relative to the config file.
+    assert resolved.client["uds"] == str(document.path.parent / "sockets" / "realtime.sock")
+
+
 def test_collection_environment_and_failed_home_expansion(document):
     document.data["runtime"] = {"client": {"tools": {"env": "TOOLS"}}}
     with pytest.raises(ConfigurationError):
