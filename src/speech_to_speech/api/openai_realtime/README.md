@@ -7,7 +7,7 @@ speech-to-speech serve                                             # terminal 1
 speech-to-speech talk --url ws://127.0.0.1:8765/v1/realtime        # terminal 2
 ```
 
-The server listens on loopback; `--host` and `--port` change that. Other clients include the [browser demo](../../../../demo/README.md) and the [LiveKit example](../../../../demo/livekit/README.md). Models are chosen on the server, not by the client; see the [LLM guide](../../LLM/README.md).
+The server listens on loopback; `--host` and `--port` change that, and `--uds <path>` serves on a unix domain socket instead, at the same `/v1/realtime` path. Other clients include the [browser demo](../../../../demo/README.md) and the [LiveKit example](../../../../demo/livekit/README.md). Models are chosen on the server, not by the client; see the [LLM guide](../../LLM/README.md).
 
 ## Realtime Engine -- High-Level Architecture
 
