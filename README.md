@@ -503,6 +503,18 @@ speech-to-speech local \
 
 The [Q4_0 weights](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/blob/main/gemma-4-E4B-it-Q4_0.gguf) are about 4.6 GB. The example uses one 8k context and disables reasoning for faster replies; `--no-mmproj` skips the image/audio projector because STT supplies text. To try another GGUF model, change `-hf` and keep `--alias` and `--model_name` matched.
 
+To skip TCP between the two processes, have llama.cpp listen on a unix domain socket: a `--host` value ending in `.sock` is a socket path. Pass the same path to `--responses_api_uds`; without `--responses_api_base_url`, requests go to `http://localhost/v1` through the socket, and no API key is needed:
+
+```bash
+llama-server ... --host /tmp/llama.sock
+speech-to-speech local \
+    --llm_backend responses-api \
+    --model_name local-gemma \
+    --responses_api_uds /tmp/llama.sock
+```
+
+`--responses_api_uds` works with `chat-completions` too. With a base URL, only its path is used to build requests; its host is sent as the `Host` header.
+
 ### Local speech with a hosted LLM
 
 Select an API backend to move only the LLM to a provider. For OpenAI:

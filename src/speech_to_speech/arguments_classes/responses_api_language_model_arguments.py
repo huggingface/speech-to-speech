@@ -18,6 +18,12 @@ class ResponsesApiLanguageModelHandlerArguments(LanguageModelBaseArguments):
     responses_api_base_url: Optional[str] = option(
         None, "Base URL for the OpenAI-compatible API endpoint. Default is None (uses OpenAI)."
     )
+    responses_api_uds: Optional[str] = option(
+        None,
+        "Path of a unix domain socket to reach the OpenAI-compatible server through, e.g. a llama-server "
+        "started with --host /path/to/llama.sock. The socket replaces the TCP connection; the base URL "
+        "still gives the path and defaults to http://localhost/v1. Default is None (TCP).",
+    )
     responses_api_stream: bool = option(
         True,
         "The stream parameter typically indicates whether data should be transmitted in a continuous flow rather"

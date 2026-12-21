@@ -121,6 +121,26 @@ def _connection_limits() -> httpx2.Limits:
     )
 
 
+# Without a base URL, a provider reached through a unix socket is addressed
+# under this one: the socket picks the server, the URL only gives the path.
+UDS_DEFAULT_BASE_URL = "http://localhost/v1"
+
+
+def _http_client(uds: Optional[str]) -> httpx2.Client:
+    """The provider HTTP client, over TCP or over the unix socket *uds*."""
+    if uds is None:
+        return DefaultHttpx2Client(limits=_connection_limits())
+    # A client given a transport ignores its own limits; the transport keeps them.
+    return DefaultHttpx2Client(transport=httpx2.HTTPTransport(uds=uds, limits=_connection_limits()))
+
+
+def _async_http_client(uds: Optional[str]) -> httpx2.AsyncClient:
+    """The async counterpart of ``_http_client``, used by streamed turns."""
+    if uds is None:
+        return DefaultAsyncHttpx2Client(limits=_connection_limits())
+    return DefaultAsyncHttpx2Client(transport=httpx2.AsyncHTTPTransport(uds=uds, limits=_connection_limits()))
+
+
 # ── Normalised provider events ────────────────────────────────────────────────
 # Each backend's stream/response is mapped to this small vocabulary so the shared
 # speech-pipeline logic (sentence batching, cancellation, history, token usage)
@@ -267,6 +287,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         gen_kwargs: dict[str, Any] = {},
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
+        uds: Optional[str] = None,
         stream: bool = True,
         user_role: str = "user",
         cancel_scope: CancelScope | None = None,
@@ -310,17 +331,20 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         )
 
         self.user_role = user_role
+        self.uds = uds or None
+        if self.uds is not None and base_url is None:
+            base_url = UDS_DEFAULT_BASE_URL
         if (
             api_key is None
             and not os.environ.get("OPENAI_API_KEY")
             and base_url is not None
-            and self._is_local_base_url(base_url)
+            and (self.uds is not None or self._is_local_base_url(base_url))
         ):
             api_key = "none"
         self.client = OpenAI(
             api_key=api_key,
             base_url=base_url,
-            http_client=DefaultHttpx2Client(limits=_connection_limits()),
+            http_client=_http_client(self.uds),
         )
         self._async_runner: asyncio.Runner | None = None
         self._async_client: AsyncOpenAI | None = None
@@ -537,7 +561,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             organization=self.client.organization,
             project=self.client.project,
             max_retries=self.client.max_retries,
-            http_client=DefaultAsyncHttpx2Client(limits=_connection_limits()),
+            http_client=_async_http_client(self.uds),
         )
 
     def _async_loop(self) -> asyncio.AbstractEventLoop:
