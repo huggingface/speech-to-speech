@@ -431,6 +431,15 @@ def test_unix_socket_paths_expand_the_home_directory(document, monkeypatch, tmp_
     assert resolved.client["uds"] == str(document.path.parent / "sockets" / "realtime.sock")
 
 
+@pytest.mark.parametrize("field,value", [("port", 8765), ("host", "127.0.0.1")])
+def test_unix_socket_server_rejects_an_explicit_host_or_port(document, field, value):
+    document.data["runtime"] = {"server": {"uds": "/run/s2s.sock", field: value}}
+    with pytest.raises(ConfigurationError, match="uds"):
+        validate_config(document)
+    document.data["runtime"] = {"server": {"uds": None, field: value}}
+    validate_config(document)
+
+
 def test_collection_environment_and_failed_home_expansion(document):
     document.data["runtime"] = {"client": {"tools": {"env": "TOOLS"}}}
     with pytest.raises(ConfigurationError):

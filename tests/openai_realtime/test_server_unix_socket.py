@@ -160,3 +160,36 @@ def test_local_serves_and_connects_through_the_unix_socket(monkeypatch):
 def test_local_rejects_a_unix_socket_with_a_port():
     with pytest.raises(ValueError, match="--uds"):
         parse_arguments(["--uds", "/run/s2s/realtime.sock", "--port", "9000"], command="local")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--uds", "/run/s2s.sock", "--port", "8765"],
+        ["--uds", "/run/s2s.sock", "--port=8765"],
+        ["--host", "127.0.0.1", "--uds", "/run/s2s.sock"],
+    ],
+)
+def test_serve_rejects_a_unix_socket_with_an_explicit_default_host_or_port(argv):
+    with pytest.raises(ValueError, match="--uds"):
+        parse_arguments(argv)
+
+
+def test_local_rejects_a_unix_socket_with_an_explicit_default_port():
+    with pytest.raises(ValueError, match="--uds"):
+        parse_arguments(["--uds", "/run/s2s.sock", "--port", "8765"], command="local")
+
+
+@pytest.mark.parametrize("command", ["serve", "local"])
+def test_host_and_port_without_a_unix_socket_are_still_accepted(command):
+    argv = ["--port", "8765"] if command == "local" else ["--host", "127.0.0.1", "--port", "8765"]
+    assert parse_arguments(argv, command=command).realtime_server_kwargs.uds is None
+
+
+def test_json_config_rejects_a_unix_socket_with_an_explicit_default_port(tmp_path):
+    path = tmp_path / "pipeline.json"
+    path.write_text('{"uds": "/run/s2s.sock", "port": 8765}')
+    with pytest.raises(ValueError, match="--uds"):
+        parse_arguments([str(path)])
+    path.write_text('{"uds": "/run/s2s.sock"}')
+    assert parse_arguments([str(path)]).realtime_server_kwargs.uds == "/run/s2s.sock"

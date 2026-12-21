@@ -5,6 +5,7 @@ from speech_to_speech.arguments_classes._fields import option
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+UDS_WITH_HOST_OR_PORT = "--uds serves on a unix socket; it cannot be combined with --host or --port."
 
 
 @dataclass
@@ -24,7 +25,7 @@ class RealtimeServerArguments:
 
     def __post_init__(self) -> None:
         if self.uds is not None and (self.host, self.port) != (DEFAULT_HOST, DEFAULT_PORT):
-            raise ValueError("--uds serves on a unix socket; it cannot be combined with --host or --port.")
+            raise ValueError(UDS_WITH_HOST_OR_PORT)
 
 
 @dataclass
