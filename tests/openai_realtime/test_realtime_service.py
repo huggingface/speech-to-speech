@@ -537,6 +537,30 @@ class TestHandleAudioAppend:
         chunks = service.handle_audio_append(conn_id, evt)
         assert len(chunks) == 1
 
+    def test_append_split_mid_sample_matches_unsplit_stream(self, service, conn_id):
+        """A client that cuts its PCM16 stream at an odd byte offset (e.g. fixed-size
+        reads from a file or socket) must get the same audio as an unsplit stream,
+        at a rate that goes through the resampler."""
+        samples = np.round(np.sin(np.arange(4800) * 2 * np.pi * 997 / 24000) * 12000).astype("<i2")
+        raw = samples.tobytes()
+
+        split_id = service.register()
+        try:
+            cuts = [0, 1001, 3001, 4003, len(raw)]
+            split = b"".join(b"".join(service.append_pcm(split_id, raw[a:b], 24000)) for a, b in zip(cuts, cuts[1:]))
+            split += service._state(split_id).audio_remainder
+        finally:
+            service.unregister(split_id)
+
+        whole_id = service.register()
+        try:
+            whole = b"".join(service.append_pcm(whole_id, raw, 24000))
+            whole += service._state(whole_id).audio_remainder
+        finally:
+            service.unregister(whole_id)
+
+        assert split == whole
+
 
 # ===================================================================
 # Session update

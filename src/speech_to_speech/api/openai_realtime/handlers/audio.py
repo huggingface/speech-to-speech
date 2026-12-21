@@ -350,6 +350,11 @@ class AudioHandler(RealtimeBaseHandler):
         one place regardless of how audio arrives.
         """
         st = self._state(conn_id)
+        # A client may cut its byte stream mid-sample; the resampler only takes whole samples.
+        pcm_bytes = st.audio_partial_sample + pcm_bytes
+        st.audio_partial_sample = pcm_bytes[-1:] if len(pcm_bytes) % 2 else b""
+        if st.audio_partial_sample:
+            pcm_bytes = pcm_bytes[:-1]
         if src_rate != PIPELINE_SAMPLE_RATE:
             # The filter state carries over between appends, so chunk boundaries
             # leave no trace in the audio the VAD and the STT receive.
@@ -397,6 +402,7 @@ class AudioHandler(RealtimeBaseHandler):
             )
         st.input_audio_resampler = None
         st.input_audio_resampler_rate = None
+        st.audio_partial_sample = b""
         st.audio_buffer_has_data = False
         logger.debug("Audio buffer committed")
         return chunks, None
