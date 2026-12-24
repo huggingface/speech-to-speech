@@ -350,6 +350,11 @@ def _td_update(**td) -> dict:
         ("嗯", 1),
         ("等一下", 3),
         ("ちょっと", 4),
+        ("अच्छा", 1),
+        ("ठीक है", 2),
+        ("নমস্কার", 1),
+        ("ค่ะ", 1),
+        ("e\u0301te\u0301", 1),
     ],
 )
 def test_count_interruption_words_is_multilingual(text: str, expected: int) -> None:
