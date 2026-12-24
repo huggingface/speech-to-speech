@@ -32,6 +32,20 @@ def test_remove_unspeechable_keeps_chinese_punctuation() -> None:
 @pytest.mark.parametrize(
     "text",
     [
+        "It is 21°C in Bern.",
+        "Bake at 180 °C for 25 minutes.",
+        "3 × 4 = 12",
+        "3×4 is 12, and 12 ÷ 4 is 3.",
+        "The margin of error is ±2%.",
+    ],
+)
+def test_remove_unspeechable_keeps_degree_and_arithmetic_signs(text: str) -> None:
+    assert remove_unspeechable(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
         "नमस्ते दुनिया",  # Hindi: viramas and vowel signs
         "สวัสดีครับ",  # Thai
         "வணக்கம்",  # Tamil
