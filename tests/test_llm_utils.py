@@ -241,6 +241,11 @@ def test_markdown_for_speech():
         ("```python\nname = 'Alice'\n```", "name = 'Alice'\n"),
         ("```\ncode\n```", "code\n"),
         ("```code```", "code"),
+        ("See [the forecast](https://example.com/weather) for Bern.", "See the forecast for Bern."),
+        ('[Docs](https://example.com/a_(b)) and [FAQ](/faq "Help")', "Docs and FAQ"),
+        ("![Map of Bern](https://example.com/map.png)", "Map of Bern"),
+        ("**[Bold link](https://example.com)**", "Bold link"),
+        ("Use `[text](url)` for links.", "Use [text](url) for links."),
     ]:
         assert remove_markdown(text) == expected
 
@@ -270,6 +275,9 @@ def test_markdown_preserves_literal_text():
         "force*mass*time",
         "`unclosed",
         "Do you mean snake case**?",
+        "handlers[0](event)",
+        "matrix[i](j)",
+        "Pick one [a, b] (or both).",
     ]:
         assert remove_markdown(text) == text
 

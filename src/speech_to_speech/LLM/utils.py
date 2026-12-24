@@ -28,6 +28,13 @@ SPEECHABLE_PATTERN = re.compile(
 
 MARKDOWN_HEADING_PATTERN = re.compile(r"^[ \t]{0,3}#{1,6}(?:[ \t]+|$)", flags=re.MULTILINE)
 MARKDOWN_BULLET_PATTERN = re.compile(r"^[ \t]{0,3}[-*+][ \t]+", flags=re.MULTILINE)
+# Inline links and images: speak the link text (or alt text), not the URL.
+# A bracket right after a word or a closing bracket is indexing or a call
+# ("handlers[0](event)"), not a link, so it is left alone.
+MARKDOWN_LINK_PATTERN = re.compile(
+    r"(?<![\w\])])!?\[(?P<text>[^\[\]\n]*)\]"
+    r"\((?:<[^<>\n]*>|[^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'))?\)"
+)
 
 # Protect complete code bodies while prose-only Markdown passes run. Fenced
 # blocks are handled first so their backticks are not mistaken for inline code.
@@ -154,6 +161,7 @@ def remove_markdown(text: str) -> str:
     text, protected_code = _protect_markdown_code(text, keep_delimiters=False)
     text = MARKDOWN_HEADING_PATTERN.sub("", text)
     text = MARKDOWN_BULLET_PATTERN.sub("", text)
+    text = MARKDOWN_LINK_PATTERN.sub(r"\g<text>", text)
     text = MARKDOWN_BOUNDARY_EMPHASIS_PATTERN.sub(r"\g<body>", text)
     return _restore_markdown_code(text, protected_code)
 
