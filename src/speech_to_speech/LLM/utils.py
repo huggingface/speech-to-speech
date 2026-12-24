@@ -21,8 +21,10 @@ SMART_PUNCT_TRANSLATION = str.maketrans(
     }
 )
 
+# ° × ÷ ± are read aloud by TTS ("21°C", "3 × 4"); dropping them changes the
+# numbers that are spoken ("3×4" -> "34").
 SPEECHABLE_PATTERN = re.compile(
-    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢\[\]{}<>~`^|…—–，。！？；：、｡؟،؛۔٪٫٬«»।॥\n\r\t]",
+    r"[^\w\s.,!?;:'\"\-()\/\\@#%&*+=$€£¥₹₽¢°×÷±\[\]{}<>~`^|…—–，。！？；：、｡؟،؛۔٪٫٬«»।॥\n\r\t]",
     flags=re.UNICODE,
 )
 
