@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -35,7 +36,13 @@ _WORD_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿]|[^\W_]+(?:['’-][^\W_]+)
 
 def count_interruption_words(text: str) -> int:
     """Count spoken words across space-delimited and CJK scripts."""
-    return len(_WORD_RE.findall(text)) if text else 0
+    if not text:
+        return 0
+    # Combining marks (Devanagari vowel signs and virama, Thai vowel and tone
+    # marks, decomposed accents) are part of the letter before them, but \w
+    # does not match them, so each one would split a word in two.
+    text = "".join(char for char in text if not unicodedata.category(char).startswith("M"))
+    return len(_WORD_RE.findall(text))
 
 
 def resume_rewind_samples(
