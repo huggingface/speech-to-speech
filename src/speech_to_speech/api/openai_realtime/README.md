@@ -99,6 +99,7 @@ flowchart LR
 | `conversation.item.retrieved` | Answers `conversation.item.retrieve` with the full item. |
 | `conversation.item.input_audio_transcription.delta` | Incremental transcript text for the active input-audio content part (when live transcription is enabled). |
 | `conversation.item.input_audio_transcription.completed` | Final transcript for the user turn (with duration usage). |
+| `conversation.item.input_audio_transcription.failed` | The user turn has no final transcript. `error.code` is `transcription_failed` or `transcription_abandoned`. |
 | `speech_to_speech.input_audio_transcription.snapshot` | Cumulative, replaceable speculative transcript hypothesis for the active input item (opt-in via `session.extensions`). |
 | `response.created` | Emitted when an explicit response is accepted or before the first implicit text, tool, audio, or terminal event (response is `in_progress`). |
 | `response.output_audio.delta` | Base64 PCM audio chunk from TTS. |
@@ -316,6 +317,16 @@ is still in progress is ignored; cancel the response first.
 ### Input transcription semantics
 
 Internal partial transcriptions are cumulative hypotheses. Before emitting `conversation.item.input_audio_transcription.delta`, the Realtime server compares consecutive hypotheses at normalized word boundaries and holds back the newest matching word. Only confirmed growth beyond the per-item committed prefix reaches the append-only wire stream; unstable casing and edge punctuation are left to the final transcript. If a later hypothesis revises a word that was already emitted, that partial is withheld because the protocol has no transcript-retraction event, but subsequent hypotheses can resume the stream when they extend the committed prefix. Clients should treat `conversation.item.input_audio_transcription.completed` as authoritative and replace any rendered partial for the same `item_id` with its final `transcript`. Turn metadata routes out-of-order completions to their originating item, and bundled clients retain each unresolved item's transcript until completion so later deltas and empty authoritative completions remain correct.
+
+The transcription of a spoken user item that `conversation.item.created` announced ends in one of these ways:
+
+| What ends the item | What the client gets |
+|---|---|
+| The transcript is ready, or it is empty | `completed` |
+| Transcription fails | `failed` with code `transcription_failed` |
+| A new turn starts first, because the transcript is late or the VAD dropped the speech | `failed` with code `transcription_abandoned`. The turn gets no answer. |
+| The server runs with `--stt none` | No transcription event |
+| The client deletes the item first | `conversation.item.deleted` |
 
 ### Speculative input transcription snapshots
 

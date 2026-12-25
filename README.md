@@ -926,6 +926,7 @@ reopen. Resumed speech keeps the same open item and live transcription deltas
 continue. Once the turn commits, the client receives one stop, an input-buffer commitment, the created
 user item, and one final transcript, so its user-turn history matches the model's.
 If transcription fails, the server sends the stop and failure after the reopen grace ends.
+If a new turn starts before the transcript is ready, the older item ends with a `transcription_abandoned` failure.
 
 The base package includes the quantized CPU runtime and enables Smart Turn by default:
 

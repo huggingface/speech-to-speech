@@ -938,6 +938,18 @@ class RealtimeService:
             records[turn_id] = InputTurnAccounting()
         return records[turn_id]
 
+    def discard_input_turn_text(self, conn_id: str, turn_id: str | None) -> None:
+        """Take back the chat text and usage of a turn whose transcription failed."""
+        st = self._state(conn_id)
+        accounting = st.input_turn_accounting.get(turn_id) if turn_id is not None else None
+        if accounting is None:
+            return
+        if accounting.user_item_id is not None:
+            st.runtime_config.chat.remove_user_message(accounting.user_item_id)
+            accounting.user_item_id = None
+        st.response_usage.audio_duration_s -= accounting.audio_duration_s
+        accounting.audio_duration_s = 0.0
+
     # ── STT → LM bridge ────────────────────────────
 
     def _on_transcription_completed(self, conn_id: str, event: TranscriptionCompletedEvent) -> list[ServerEvent]:
@@ -1043,13 +1055,7 @@ class RealtimeService:
         owns_current_input = failed_events[0].item_id == current_input_item_id
         if owns_current_input and self.should_listen is not None:
             self.should_listen.set()
-        accounting = st.input_turn_accounting.get(event.turn_id) if event.turn_id is not None else None
-        if accounting is not None:
-            if accounting.user_item_id is not None:
-                st.runtime_config.chat.remove_user_message(accounting.user_item_id)
-                accounting.user_item_id = None
-            st.response_usage.audio_duration_s -= accounting.audio_duration_s
-            accounting.audio_duration_s = 0.0
+        self.discard_input_turn_text(conn_id, event.turn_id)
         self.audio.hold_input_terminal(
             conn_id,
             failed_events[0].item_id,
