@@ -889,6 +889,43 @@ class TestSendLoop:
             assert tracker._committed == set()
             assert tracker.begin_reopen_candidate("turn_1", 0) is None
 
+    def test_each_user_item_gets_one_end_event_when_a_new_turn_overtakes_a_transcript(self, setup):
+        app, service, _, output_queue, text_output_queue, *_ = setup
+        tracker = SpeculativeTurnTracker()
+        service.speculative_turns = tracker
+        events = []
+
+        def receive_until(event_type):
+            while not events or events[-1]["type"] != event_type:
+                events.append(ws.receive_json())
+            return events[-1]
+
+        with connected_socket(app) as ws:
+            first, second = ({"turn_id": f"turn_{number}", "turn_revision": 0} for number in (1, 2))
+            tracker.start_turn()
+            text_output_queue.put(SpeechStartedEvent(**first))
+            first_item_id = receive_until("input_audio_buffer.speech_started")["item_id"]
+            text_output_queue.put(SpeechStoppedEvent(**first))
+            tracker.start_turn()
+            text_output_queue.put(SpeechStartedEvent(**second))
+            text_output_queue.put(TranscriptionCompletedEvent(transcript="Late", **first))
+            text_output_queue.put(SpeechStoppedEvent(**second))
+            text_output_queue.put(TranscriptionCompletedEvent(transcript="Question", **second))
+            request = service.text_prompt_queue.get(timeout=1)
+            assert request.turn_id == "turn_2"
+            output_queue.put(AssistantOutputEvent(text="Answer", response_key=request.response_key, **second))
+            receive_until("response.created")
+
+        created = [event["item"]["id"] for event in events if event["type"] == "conversation.item.created"]
+        ended = [
+            event for event in events if event["type"].endswith(("transcription.completed", "transcription.failed"))
+        ]
+        assert created[0] == first_item_id
+        assert [event["item_id"] for event in ended] == created
+        assert ended[0]["error"]["code"] == "transcription_abandoned"
+        assert ended[1]["transcript"] == "Question"
+        assert service.text_prompt_queue.empty()
+
     @pytest.mark.parametrize("resume_after_hold_check", [False, True], ids=["before_queue", "after_hold_check"])
     def test_held_answer_keeps_receiving_audio_that_reopens_its_turn(self, setup, monkeypatch, resume_after_hold_check):
         app, service, input_queue, output_queue, text_output_queue, *_ = setup

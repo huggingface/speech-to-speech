@@ -21,6 +21,7 @@ import pytest
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.pipeline.events import (
     AssistantOutputEvent,
+    AudioInputCompletedEvent,
     PartialTranscriptionEvent,
     SpeechStartedEvent,
     SpeechStoppedEvent,
@@ -451,11 +452,16 @@ def test_late_transcript_does_not_recreate_a_committed_item(session):
     session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
     # The next turn settles the old audio before its transcription arrives.
     published = session.start_turn("turn_2", audio_start_ms=9000)
-    assert [event.type for event in published[:3]] == [
+    assert [event.type for event in published] == [
         "input_audio_buffer.speech_stopped",
         "input_audio_buffer.committed",
         "conversation.item.created",
+        "conversation.item.input_audio_transcription.failed",
+        "input_audio_buffer.speech_started",
     ]
+    assert published[3].item_id == first != published[4].item_id
+    assert published[3].error.type == "transcription_error"
+    assert published[3].error.code == "transcription_abandoned"
     assert published[1].previous_item_id is None
     assert published[2].previous_item_id is None
     # The superseded turn's item is final: its late transcript and answer are
@@ -476,13 +482,91 @@ def test_late_transcript_does_not_recreate_a_committed_item(session):
         == 1
     )
     assert session.client_history().user_turns == session.chat_user_turns() == ["Second"]
+    assert session.client_history().failed_items == [first]
     assert_input_lifecycle_contract(session.events)
     assert_openai_schema(session.events)
 
 
-def test_direct_audio_commits_a_user_item_without_transcription(session):
-    from speech_to_speech.pipeline.events import AudioInputCompletedEvent
+def _supersede(session) -> None:
+    """Let the send loop see the next turn before it dispatches that turn's start."""
+    session.tracker.start_turn()
+    session.events.extend(session.service.audio.resolve_input_terminals(session.conn_id))
 
+
+def test_superseded_created_item_fails_once(session):
+    item_id = session.start_turn("turn_1")[0].item_id
+    session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
+    # A commit creates the item while its transcript is still due.
+    session.tracker.gate("turn_1", 0, commit=True)
+    session.events.extend(session.service.audio.resolve_input_terminals(session.conn_id))
+    session.tracker.close("turn_1", 0)
+    assert session.client_history().created_items == [item_id]
+    assert session.client_history().failed_items == []
+
+    _supersede(session)
+    session.dispatch(SpeechStartedEvent(turn_id="turn_2", turn_revision=0))
+
+    assert session.client_history().failed_items == [item_id]
+    assert_input_lifecycle_contract(session.events)
+
+
+def test_abandoned_revision_removes_superseded_chat_text(session):
+    item_id = session.start_turn("turn_1")[0].item_id
+    session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
+    session.final("turn_1", 0, "Old question")
+    session.resume_turn("turn_1", 0)
+    # The VAD dropped the resumed speech, so no transcript follows.
+    session.dispatch(SpeechStoppedEvent(turn_id="turn_1", turn_revision=1, discarded=True))
+    assert session.client_history().failed_items == []
+
+    session.start_turn("turn_2")
+
+    assert session.client_history().failed_items == [item_id]
+    assert session.chat_user_turns() == []
+    assert session.service._state(session.conn_id).response_usage.audio_duration_s == 0
+
+
+def test_direct_audio_item_does_not_fail_when_superseded(session):
+    session.service.transcribes_speech = False
+    item_id = session.start_turn("turn_1")[0].item_id
+    session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
+
+    session.start_turn("turn_2")
+
+    assert session.client_history().created_items == [item_id]
+    assert session.client_history().failed_items == []
+
+
+def test_flushed_start_does_not_end_the_abandoned_item_twice(session):
+    """``response.cancel`` drops queued speech starts but keeps their transcripts."""
+    item_id = session.start_turn("turn_1")[0].item_id
+    session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
+    _supersede(session)
+    assert session.client_history().failed_items == [item_id]
+
+    session.final("turn_2", 0, "Second question")
+    session.answer("turn_2", 0)
+
+    assert item_id not in session.client_history().completed_items
+    assert session.chat_user_turns() == ["Second question"]
+    assert session.text_prompt_queue.get_nowait().turn_id == "turn_2"
+
+
+def test_flushed_resume_does_not_keep_its_item(session):
+    """The start of resumed speech can be flushed too, which leaves the item without a stop."""
+    state = session.service._state(session.conn_id)
+    for number in range(1, 4):
+        turn_id = f"turn_{number}"
+        started = session.start_turn(turn_id)
+        session.stop_speech(turn_id, 0, duration_s=1.0, audio_end_ms=1000)
+        assert session.tracker.confirm_reopen_candidate(turn_id, 0, session.tracker.begin_reopen_candidate(turn_id, 0))
+        assert session.service.audio.resolve_input_terminals(session.conn_id) == []
+        session.stop_speech(turn_id, 1, duration_s=2.0, audio_end_ms=2000)
+        assert state.input_items.keys() == {started[-1].item_id}
+    assert session.client_history().created_items == []
+
+
+def test_direct_audio_commits_a_user_item_without_transcription(session):
     started = session.start_turn("turn_1")[0]
     session.stop_speech("turn_1", 0, duration_s=1.0, audio_end_ms=1000)
     session.dispatch(
