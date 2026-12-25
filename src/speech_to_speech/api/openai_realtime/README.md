@@ -79,11 +79,11 @@ flowchart LR
 | Event | Description |
 |---|---|
 | `input_audio_buffer.append` | Stream base64 PCM audio. Decoded, resampled to 16 kHz, and chunked for the VAD. |
-| `session.update` | Deep-merge session config (instructions, tools, voice, turn detection, audio format, reasoning effort). |
+| `session.update` | Deep-merge session config (instructions, tools, voice, turn detection, audio format, reasoning effort, `max_output_tokens`). |
 | `conversation.item.create` | Inject `input_text` or `function_call_output` into the LLM context without triggering generation. |
 | `conversation.item.truncate` | Cuts the assistant item's history to the transcript heard before `audio_end_ms` (see [Interrupted replies](#interrupted-replies)). No `conversation.item.truncated` acknowledgement is sent. |
 | `conversation.item.retrieve` | Return the server's current copy of a user, assistant, or function item the client has seen. Speech transcribed by the STT stage comes back as `input_audio` with the transcript the client was sent and no audio bytes. An assistant item keeps the shape it was delivered in, during and after its response: `output_audio` with a transcript for audio replies, `output_text` for text replies. Unknown IDs get an `error` with type `conversation_item_not_found`. |
-| `response.create` | Trigger LLM generation. Supports per-response `instructions`, `tool_choice`, and `reasoning` overrides. |
+| `response.create` | Trigger LLM generation. Supports per-response `instructions`, `tool_choice`, `reasoning`, and `max_output_tokens` overrides. |
 | `response.cancel` | Cancel the in-progress or queued response and re-enable listening. |
 
 ### Server -> Client
@@ -648,6 +648,10 @@ OpenAI documents `minimal`, `low`, `medium`, `high`, and `xhigh`. This server ad
 - `"reasoning": null` in `session.update` clears the client's choice and restores the server's startup setting. A partial object such as `"reasoning": {}` keeps the current effort.
 
 Other values return an `invalid_request_error`. When the client sets no effort, the startup flags (`--responses_api_reasoning_effort`, `--responses_api_disable_thinking`) apply unchanged. A client effort is sent as `reasoning.effort` on Responses requests and as `reasoning_effort` on Chat Completions requests, and it replaces the startup `chat_template_kwargs.enable_thinking=false` for that request. The local transformers/mlx-lm backend ignores it.
+
+### Capping reply length from a client
+
+`max_output_tokens` works the same way: `response.create` overrides the session, and `"inf"` or no value means no cap. Text turns send it as `max_tokens` on Chat Completions requests and as `max_output_tokens` on Responses requests. Audio-input turns use it too, and fall back to `--responses_api_audio_max_tokens` when there is no integer cap. A reply cut by the cap ends with `status: "incomplete"` and reason `"max_output_tokens"`. The local transformers/mlx-lm backend ignores it.
 
 ### Reading provider reasoning
 

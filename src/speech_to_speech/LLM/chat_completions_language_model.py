@@ -100,6 +100,7 @@ def _build_chat_optional_kwargs(
     req_tools: Any,
     req_tool_choice: Any,
     reasoning_effort: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Build Chat Completions tool arguments from the Responses-style session config.
 
@@ -115,6 +116,8 @@ def _build_chat_optional_kwargs(
         optional_kwargs["tools"] = chat_tools
     if req_tool_choice is not None:
         optional_kwargs["tool_choice"] = _to_chat_tool_choice(req_tool_choice)
+    if max_output_tokens is not None:
+        optional_kwargs["max_tokens"] = max_output_tokens
     return optional_kwargs
 
 
@@ -447,8 +450,9 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
         req_tools: Any,
         req_tool_choice: Any,
         reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
-        return _build_chat_optional_kwargs(req_tools, req_tool_choice, reasoning_effort)
+        return _build_chat_optional_kwargs(req_tools, req_tool_choice, reasoning_effort, max_output_tokens)
 
     def _request(self, api_input: list[dict[str, Any]], optional_kwargs: dict[str, Any], *, client: Any = None) -> Any:
         return _request_chat_completions(

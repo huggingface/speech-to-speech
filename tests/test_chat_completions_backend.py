@@ -1226,6 +1226,36 @@ def test_tool_choice_sent_without_tools():
     assert captured["tool_choice"] == "none"
 
 
+@pytest.mark.parametrize(
+    "session_cap, response_cap, expected",
+    [(None, None, None), (60, None, 60), (60, 25, 25), (60, "inf", None)],
+)
+def test_text_request_sends_realtime_max_output_tokens(session_cap, response_cap, expected):
+    """A Realtime max_output_tokens cap reaches the server as max_tokens on a text turn.
+    response.create overrides the session, and "inf" sends no cap."""
+    h = _make_handler(stream=True)
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return _FakeStream([_chunk(content="ok.")])
+
+    h.client.chat.completions.create = fake_create
+    chat = Chat(10)
+    chat.add_item(make_user_message("Hallo"))
+    session = RealtimeSessionCreateRequest(type="realtime", instructions="Du bist ein Roboter.")
+    if session_cap is not None:
+        session.max_output_tokens = session_cap
+    response = RealtimeResponseCreateParams(max_output_tokens=response_cap) if response_cap is not None else None
+    request = GenerateResponseRequest(runtime_config=RuntimeConfig(chat=chat, session=session), response=response)
+    list(drive_llm(h, request))
+
+    if expected is None:
+        assert "max_tokens" not in captured
+    else:
+        assert captured["max_tokens"] == expected
+
+
 # ── Error propagation ─────────────────────────────────────────────────────────
 
 
