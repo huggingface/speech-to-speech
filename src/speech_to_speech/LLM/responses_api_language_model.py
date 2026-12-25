@@ -147,14 +147,13 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
 
     def _build_audio_optional_kwargs(
         self,
-        response: Any,
+        max_output_tokens: int | None,
         req_tools: Any,
         req_tool_choice: Any,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         kwargs = _build_chat_optional_kwargs(req_tools, req_tool_choice, reasoning_effort)
-        max_tokens = getattr(response, "max_output_tokens", None) if response is not None else None
-        kwargs.setdefault("max_tokens", max_tokens or self.audio_max_tokens)
+        kwargs.setdefault("max_tokens", max_output_tokens or self.audio_max_tokens)
         kwargs.setdefault("temperature", self.audio_temperature)
         return kwargs
 
@@ -194,6 +193,7 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
         req_tools: Any,
         req_tool_choice: Any,
         reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
         optional_kwargs = self._reasoning_kwargs(reasoning_effort)
         if reasoning_effort:
@@ -205,6 +205,8 @@ class ResponsesApiModelHandler(BaseOpenAICompatibleHandler):
             optional_kwargs["tools"] = req_tools
         if req_tool_choice is not None:
             optional_kwargs["tool_choice"] = req_tool_choice
+        if max_output_tokens is not None:
+            optional_kwargs["max_output_tokens"] = max_output_tokens
         return optional_kwargs
 
     def _request(self, api_input: Any, optional_kwargs: dict[str, Any], *, client: Any = None) -> Any:

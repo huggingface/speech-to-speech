@@ -81,6 +81,19 @@ def resolve_reasoning_effort(runtime_config: Any, response: Any = None) -> str |
     return reasoning_effort_of(response) or reasoning_effort_of(session)
 
 
+def resolve_max_output_tokens(runtime_config: Any, response: Any = None) -> int | None:
+    """Effective per-request output token cap: ``response.create`` overrides the session.
+
+    ``None`` means no cap was set, or the client sent ``"inf"``.
+    """
+    session = getattr(runtime_config, "session", None) if runtime_config is not None else None
+    for params in (response, session):
+        value = getattr(params, "max_output_tokens", None) if params is not None else None
+        if value is not None:
+            return value if isinstance(value, int) and not isinstance(value, bool) else None
+    return None
+
+
 def _apply_update(current: BaseModel, update: BaseModel) -> None:
     """Apply explicitly-set fields from *update* onto *current* in-place,
     recursing into nested BaseModel children so partial nested updates
