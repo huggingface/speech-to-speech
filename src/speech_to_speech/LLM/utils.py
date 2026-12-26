@@ -7,10 +7,15 @@ from datetime import datetime, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import requests  # type: ignore[import-untyped]
+import safehttpx
 from PIL import Image
 
 from speech_to_speech.language_codes import LANGUAGE_NAMES as WHISPER_LANGUAGE_TO_LLM_LANGUAGE
+
+# Hugging Face hosts are fetched without checking that they resolve to a public address.
+# Inside Hugging Face infrastructure (e.g. on Spaces) they can resolve to internal addresses
+# while still being public, so the check would block them.
+HF_DOMAIN_WHITELIST = ["hf.co", "huggingface.co", "*.hf.co", "*.huggingface.co"]
 
 SMART_PUNCT_TRANSLATION = str.maketrans(
     {
@@ -263,10 +268,14 @@ def image_url_to_pil(image_url: str) -> Image.Image:
     Accepts:
     - 'data:image/...;base64,<b64>' data URIs
     - 'https://...`` or ``http://...' URLs (fetched with a 10s timeout)
+
+    URLs are fetched with ``safehttpx``, which only connects to public addresses:
+    a URL (or a redirect) that points to the local network raises a ``ValueError``.
+    Hugging Face hosts (``HF_DOMAIN_WHITELIST``) are exempt from that check.
     """
     if image_url.startswith("data:"):
         _, b64_data = image_url.split(",", 1)
         return Image.open(io.BytesIO(base64.b64decode(b64_data)))
-    resp = requests.get(image_url, timeout=10)
+    resp = safehttpx.get_sync(image_url, domain_whitelist=HF_DOMAIN_WHITELIST, timeout=10, follow_redirects=True)
     resp.raise_for_status()
     return Image.open(io.BytesIO(resp.content))
