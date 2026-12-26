@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -528,6 +529,26 @@ async def _settle_suspended_reply(
         _drop_suspended_reply(unit, session.session_id, "no transcript in time")
 
 
+async def _receive_client_event(ws: WebSocket) -> dict[str, Any] | None:
+    """Return the next client frame as a JSON object, or ``None`` if it is not one.
+
+    ``ws.receive_json()`` raises on a binary frame and on malformed JSON, and a
+    JSON array or scalar fails later in dispatch. Either way the exception ended
+    the session without telling the client why.
+    """
+    message = await ws.receive()
+    if message["type"] == "websocket.disconnect":
+        raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+    text = message.get("text")
+    if text is None:
+        return None
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 async def _dispatch_client_event(
     unit: PipelineUnit,
     session_id: str,
@@ -831,13 +852,23 @@ def create_app(
             try:
                 while not stop_event.is_set():
                     if receive_task is None:
-                        receive_task = asyncio.ensure_future(ws.receive_json())
+                        receive_task = asyncio.ensure_future(_receive_client_event(ws))
                     done, _ = await asyncio.wait({receive_task}, timeout=CLIENT_RECEIVE_POLL_S)
                     if not done:
                         continue
                     raw = receive_task.result()
                     receive_task = None
 
+                    if raw is None:
+                        await transport.send_events(
+                            [
+                                unit.service.make_error(
+                                    "Client events must be JSON objects sent as text frames.",
+                                    "invalid_request_error",
+                                )
+                            ]
+                        )
+                        continue
                     await _dispatch_client_event(unit, session_id, raw, transport)
             finally:
                 if receive_task is not None:
