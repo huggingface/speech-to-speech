@@ -13,9 +13,9 @@ import torch
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.baseHandler import BaseHandler
-from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+from speech_to_speech.pipeline.events import InputAudioCommittedEvent, SpeechStartedEvent, SpeechStoppedEvent
 from speech_to_speech.pipeline.handler_types import VADIn, VADOut
-from speech_to_speech.pipeline.messages import VADAudio
+from speech_to_speech.pipeline.messages import CommittedInputAudio, SpeechDetectionDisabled, VADAudio
 from speech_to_speech.pipeline.queue_types import TextEventItem
 from speech_to_speech.pipeline.speaker_metadata import PendingSpeakerAttribution
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -649,7 +649,96 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         )
         return self.smart_turn_max_wait_ms, processing_delay_ms
 
+    def _abandon_detected_speech(self) -> None:
+        """Drop speech the detector has not finished, when the client turns detection off."""
+        self._streaming_pre_speech.clear()
+        if not (self.iterator.triggered or self._speech_started_emitted or self._pending_short_segment is not None):
+            return
+        logger.info("VAD: turn detection disabled, discarding unfinished speech")
+        turn_id, turn_revision = self._current_turn_metadata()
+        if self._speech_started_emitted:
+            self.speculative_turns.segment_discarded()
+        else:
+            self.speculative_turns.speech_candidate_cancelled()
+        if self._speech_started_emitted and self.text_output_queue:
+            self.text_output_queue.put(
+                SpeechStoppedEvent(
+                    audio_end_ms=self._audio_ms,
+                    turn_id=turn_id,
+                    turn_revision=turn_revision,
+                    discarded=True,
+                )
+            )
+        self._speech_started_emitted = False
+        self._pending_short_segment = None
+        self._discard_streaming_utterance()
+        self.iterator.reset_states()
+        self.iterator.buffer = []
+        self.last_process_time = 0.0
+
+    def _process_committed_audio(self, committed: CommittedInputAudio) -> Iterator[VADOut]:
+        """Emit one client-committed turn as it is, without running the detector on it."""
+        committed_at_s = time.perf_counter()
+        array = int2float(np.frombuffer(committed.audio, dtype=np.int16))
+        start_sample = self._total_samples
+        self._total_samples += len(array)
+        self._last_accept_audio_ms = self._audio_ms
+        self._speculative_audio_prefix = None
+        self._speculative_raw_audio_prefix = None
+        self._speculative_speaker_prefix = None
+        self._last_window_snapshot_samples = 0
+        self._window_check_after_samples = 0
+
+        # The client has already decided that this turn is over. Committing it
+        # at once keeps a later commit from making it stale before it is transcribed.
+        turn_id, turn_revision = self.speculative_turns.start_turn()
+        self.speculative_turns.gate(turn_id, turn_revision, commit=True)
+        duration_s = len(array) / self.sample_rate
+        logger.info("Input audio committed by the client (%.2fs, turn=%s)", duration_s, turn_id)
+        if self.text_output_queue:
+            self.text_output_queue.put(
+                InputAudioCommittedEvent(
+                    commit_index=committed.commit_index,
+                    duration_s=duration_s,
+                    turn_id=turn_id,
+                    turn_revision=turn_revision,
+                )
+            )
+
+        sink = getattr(self, "streaming_stt_sink", None)
+        if sink is not None:
+            self._notify_streaming_turn(turn_id, turn_revision)
+            try:
+                # One-second pieces keep each provider message small.
+                piece_bytes = self.sample_rate * 2
+                for offset in range(0, len(committed.audio), piece_bytes):
+                    sink.append_audio(committed.audio[offset : offset + piece_bytes])
+            except Exception:
+                logger.exception("VAD: failed to enqueue committed audio for streaming STT")
+            self._commit_streaming_turn(turn_id, turn_revision)
+        worker = getattr(self, "diarization_worker", None)
+        if worker is not None:
+            worker.append_audio(array, start_sample)
+        speaker_pending = self._speaker_pending(len(array))
+        if self.audio_enhancement:
+            array = self._apply_audio_enhancement(array)
+        yield VADAudio(
+            audio=array,
+            speaker_pending=speaker_pending,
+            runtime_config=committed.runtime_config,
+            mode="final",
+            turn_id=turn_id,
+            turn_revision=turn_revision,
+            speech_end_at_s=committed_at_s,
+        )
+
     def process(self, audio_chunk: VADIn) -> Iterator[VADOut]:
+        if isinstance(audio_chunk, SpeechDetectionDisabled):
+            self._abandon_detected_speech()
+            return
+        if isinstance(audio_chunk, CommittedInputAudio):
+            yield from self._process_committed_audio(audio_chunk)
+            return
         runtime_config = None
         if isinstance(audio_chunk, tuple):
             audio_chunk, runtime_config = audio_chunk

@@ -79,6 +79,8 @@ flowchart LR
 | Event | Description |
 |---|---|
 | `input_audio_buffer.append` | Stream base64 PCM audio. Decoded, resampled to 16 kHz, and chunked for the VAD. |
+| `input_audio_buffer.commit` | End the user's turn when `turn_detection` is `null` (see [Ending turns from the client](#ending-turns-from-the-client-push-to-talk)). With server VAD the detector ends turns, and a commit only flushes buffered input. |
+| `input_audio_buffer.clear` | Drop audio that has not been committed. Only supported when `turn_detection` is `null`. |
 | `session.update` | Deep-merge session config (instructions, tools, voice, turn detection, audio format, reasoning effort). |
 | `conversation.item.create` | Inject `input_text` or `function_call_output` into the LLM context without triggering generation. |
 | `conversation.item.truncate` | Cuts the assistant item's history to the transcript heard before `audio_end_ms` (see [Interrupted replies](#interrupted-replies)). No `conversation.item.truncated` acknowledgement is sent. |
@@ -95,6 +97,8 @@ flowchart LR
 | `error` | Protocol errors (`session_limit_reached`, `unknown_or_invalid_event`, `invalid_session_type`, `conversation_already_has_active_response`, etc.) |
 | `input_audio_buffer.speech_started` | VAD detected user speech. |
 | `input_audio_buffer.speech_stopped` | End of user speech segment. |
+| `input_audio_buffer.committed` | The user's audio became the conversation item `item_id`. |
+| `input_audio_buffer.cleared` | Confirms `input_audio_buffer.clear`. |
 | `conversation.item.created` | Acknowledges injected `input_text` from `conversation.item.create`. |
 | `conversation.item.retrieved` | Answers `conversation.item.retrieve` with the full item. |
 | `conversation.item.input_audio_transcription.delta` | Incremental transcript text for the active input-audio content part (when live transcription is enabled). |
@@ -607,6 +611,29 @@ A client sets the VAD threshold and turns off interruption for its session with 
 With `interrupt_response: false` the server still sends `input_audio_buffer.speech_started` and transcribes the user, but it keeps the active response. A client that clears its playback queue on `speech_started` will still cut the reply off, so clients should only do that when interruption is on. A cancelled `response.done` or an `output_audio_buffer.cleared` event should still clear playback. The packaged Python client follows these rules, and `talk --vad-threshold` / `--no-interrupt-response` (or `vad_threshold` / `interrupt_response` under YAML `runtime.client`) set the fields.
 
 This is not the same as `--block-mic-during-playback`. That option stops sending microphone audio while the assistant speaks, so nothing is heard or transcribed until playback ends.
+
+### Ending turns from the client (push-to-talk)
+
+A client that decides itself when the user has finished, such as a push-to-talk button, turns server turn detection off with an explicit `null`:
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "type": "realtime",
+    "audio": { "input": { "turn_detection": null } }
+  }
+}
+```
+
+A session that never sets `turn_detection` keeps server VAD, and sending a `server_vad` object turns it back on. While it is `null`:
+
+- The VAD does not run. The server sends no `speech_started` or `speech_stopped`, and speech never interrupts a response. Send `response.cancel` to stop one.
+- Audio is buffered until `input_audio_buffer.commit`, which makes all of it one user turn, whatever its length or pauses. The server answers with `input_audio_buffer.committed` and `conversation.item.created`, then sends the transcript. There are no partial transcripts before the commit.
+- A commit never starts a response. Send `response.create`, right after the commit if you like: the response starts once the turns committed before it are transcribed, so `response.created` can arrive a little later than the request. Until then another `response.create` is refused as `conversation_already_has_active_response`, and `response.cancel` withdraws the waiting one. Responses with `conversation: "none"` do not wait.
+- `input_audio_buffer.clear` drops uncommitted audio. A WebRTC microphone track never pauses, so WebRTC clients should clear the buffer when the button is pressed. At most the newest ten minutes are kept.
+
+Changing the mode discards audio that was not committed and speech the VAD had not finished.
 
 ### False-interruption recovery (`--min_interruption_words`)
 

@@ -910,7 +910,8 @@ class ResponseHandler(RealtimeBaseHandler):
         """Trigger a response.
 
         Returns a ``ResponseCreatedEvent`` on success, a ``RealtimeErrorEvent``
-        on failure, or ``None`` if there is no text_prompt_queue.
+        on failure, or ``None`` if there is no text_prompt_queue or the response
+        waits for committed speech (see ``take_deferred_response``).
         *language_code* is the detected language of the speech it answers, for
         a response the server requests itself.
         """
@@ -944,13 +945,19 @@ class ResponseHandler(RealtimeBaseHandler):
                     return claimed
                 prefetch_request = None
         replacing_prefetch = prefetch_request is not None
-        if st.in_response or (st.response_pending and not replacing_prefetch):
+        if st.in_response or st.deferred_response is not None or (st.response_pending and not replacing_prefetch):
             return self.make_error(
                 message="Cannot create response while another response is in progress or pending.",
                 _type="conversation_already_has_active_response",
             )
 
         out_of_band = is_out_of_band(event.response)
+        if not out_of_band and st.settled_commit_index < st.input_commits:
+            # A push-to-talk client sends this right after its commit. The
+            # speech it wants answered is still being transcribed.
+            st.deferred_response = event
+            st.deferred_response_commit = st.input_commits
+            return None
 
         # In-band: response.input items are added to the default conversation here so
         # they appear in history. Out-of-band: leave the default conversation untouched —
@@ -1000,12 +1007,15 @@ class ResponseHandler(RealtimeBaseHandler):
         queue = self._queue(conn_id)
         reference, source, anchor = self._service.response_latency_context(conn_id)
         turn_id, turn_revision, speech_stopped_at_s = reference
+        # Without turn detection no turn is speculative, and a later commit must
+        # not make this response stale: only the client cancels it.
+        untracked = out_of_band or cfg.manual_turn_detection
         request = GenerateResponseRequest(
             runtime_config=cfg,
             response=event.response,
             language_code=language_code,
-            turn_id=None if out_of_band else turn_id,
-            turn_revision=None if out_of_band else turn_revision,
+            turn_id=None if untracked else turn_id,
+            turn_revision=None if untracked else turn_revision,
             speech_stopped_at_s=None if out_of_band else speech_stopped_at_s,
         )
         if not out_of_band:
@@ -1020,8 +1030,8 @@ class ResponseHandler(RealtimeBaseHandler):
             self._service.bind_response_latency_tracker(
                 conn_id,
                 request.response_key,
-                turn_id=request.turn_id,
-                turn_revision=request.turn_revision,
+                turn_id=turn_id,
+                turn_revision=turn_revision,
                 parent_call_id=parent_call_id if source == "tool" else None,
                 source=source,
                 speech_anchor=anchor,
@@ -1048,8 +1058,17 @@ class ResponseHandler(RealtimeBaseHandler):
             response=self._build_response(conn_id, "in_progress"),
         )
 
+    def take_deferred_response(self, conn_id: str) -> ResponseCreateEvent | None:
+        """Return a waiting ``response.create`` once the speech committed before it is settled."""
+        st = self._state(conn_id)
+        if st.deferred_response is None or st.settled_commit_index < st.deferred_response_commit:
+            return None
+        event, st.deferred_response = st.deferred_response, None
+        return event
+
     def handle_response_cancel(self, conn_id: str) -> list[ServerEvent]:
         """Cancel the in-progress response and re-enable listening."""
+        self._state(conn_id).deferred_response = None
         if not self._state(conn_id).in_response:
             self._service.close_pending_responses(conn_id)
         events = self.finish_response(conn_id, status="cancelled", reason="client_cancelled")
