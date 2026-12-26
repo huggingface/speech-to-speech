@@ -33,7 +33,7 @@ def adapter(monkeypatch):
     return module, worker
 
 
-def handler(module, scope):
+def handler(module, scope, *, enable_thinking=False):
     return module.ZeroGPULLMHandler(
         Event(),
         Queue(),
@@ -42,6 +42,7 @@ def handler(module, scope):
             "device": "cpu",
             "cancel_scope": scope,
             "gen_kwargs": {"max_new_tokens": 16},
+            "enable_thinking": enable_thinking,
             "stream_batch_sentences": 1,
         },
     )
@@ -132,26 +133,27 @@ def test_gpu_failure_emits_terminal_error_instead_of_sticking_response(adapter):
     assert "allocation failed" in results[-1].error
 
 
-@pytest.mark.parametrize("expired,abandoned", [(True, False), (False, False), (True, True)])
-def test_worker_deadline_is_failure_not_successful_partial_history(adapter, tmp_path, expired, abandoned):
-    """Run real worker generation and native history handling with a fake GPU model."""
+@pytest.fixture
+def worker_tokens():
+    """Run the real worker prompt and generation code with a fake GPU model."""
     import ast
     from contextlib import nullcontext
     from pathlib import Path
     from queue import Empty
     from types import SimpleNamespace
 
-    module, worker = adapter
-    marker = tmp_path / "abandoned"
-    if abandoned:
-        marker.touch()
-
     class Inputs(dict):
         def to(self, device):
             return self
 
+    worker_templates = []
+
     class WorkerTokenizer(Tokenizer):
         eos_token_id = 0
+
+        def apply_chat_template(self, messages, **kwargs):
+            worker_templates.append((messages, kwargs))
+            return "prompt"
 
         def __call__(self, *args, **kwargs):
             return Inputs()
@@ -171,6 +173,7 @@ def test_worker_deadline_is_failure_not_successful_partial_history(adapter, tmp_
 
     class Model:
         def generate(self, streamer, stopping_criteria, **kwargs):
+            assert "enable_thinking" not in kwargs
             streamer.queue.put("The answer is ")
             if not stopping_criteria[0](None, None):
                 streamer.queue.put("42.")
@@ -192,7 +195,21 @@ def test_worker_deadline_is_failure_not_successful_partial_history(adapter, tmp_
         torch=SimpleNamespace(inference_mode=nullcontext),
     )
     exec(compile(tree, "worker.py", "exec"), namespace)
-    worker.tokens = lambda messages, options, **kwargs: namespace["_tokens"](
+    return namespace["_tokens"], worker_templates
+
+
+@pytest.mark.parametrize("expired,abandoned", [(True, False), (False, False), (True, True)])
+def test_worker_deadline_is_failure_not_successful_partial_history(
+    adapter, tmp_path, worker_tokens, expired, abandoned
+):
+    """Run real worker generation and native history handling with a fake GPU model."""
+    module, worker = adapter
+    marker = tmp_path / "abandoned"
+    if abandoned:
+        marker.touch()
+
+    tokens, _ = worker_tokens
+    worker.tokens = lambda messages, options, **kwargs: tokens(
         messages, options, deadline=9 if expired else 11, abandoned_path=marker
     )
     if abandoned:
@@ -234,7 +251,8 @@ def test_zero_gpu_generation_counts_a_latency_round(adapter):
     assert tracker.llm_rounds == 1
 
 
-def test_input_tokens_include_the_generation_prompt_the_worker_sends(adapter):
+@pytest.mark.parametrize("enable_thinking", [False, True])
+def test_input_tokens_include_the_generation_prompt_the_worker_sends(adapter, worker_tokens, enable_thinking):
     from speech_to_speech.LLM.language_model import StreamContext
 
     module, worker = adapter
@@ -246,22 +264,19 @@ def test_input_tokens_include_the_generation_prompt_the_worker_sends(adapter):
                 ids += [2] if enable_thinking else [2, 3, 4]
             return ids
 
-    seen = []
-
-    def tokens(messages, kwargs, *, cancelled=None):
-        seen.append(messages)
-        yield "Hello."
-
-    worker.tokens = tokens
+    tokens, worker_templates = worker_tokens
+    worker.tokens = lambda messages, options, **kwargs: tokens(messages, options)
     config = RuntimeConfig()
     config.chat.add_item(make_user_message("Hello"))
-    h = handler(module, CancelScope())
+    h = handler(module, CancelScope(), enable_thinking=enable_thinking)
     h.tokenizer = TemplateTokenizer()
     ctx = StreamContext()
     list(h._generate(config.chat, "en", None, ctx))
-    # The worker renders the prompt with add_generation_prompt=True, enable_thinking=False.
+    assert h.gen_kwargs == {"max_new_tokens": 16}
+    [(messages, template_kwargs)] = worker_templates
+    assert template_kwargs == {"tokenize": False, "add_generation_prompt": True, "enable_thinking": enable_thinking}
     expected = h.tokenizer.apply_chat_template(
-        seen[0], tokenize=True, add_generation_prompt=True, enable_thinking=False
+        messages, tokenize=True, add_generation_prompt=True, enable_thinking=enable_thinking
     )
     assert ctx.input_tokens == len(expected)
 

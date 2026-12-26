@@ -10,8 +10,7 @@ class FasterWhisperSTTHandlerArguments:
         "The pretrained Faster Whisper model to use.\n"
         "            One of ('tiny', 'tiny.en', 'base', 'base.en', 'small', 'small.en', "
         "'distil-small.en', 'medium', 'medium.en', 'distil-medium.en', 'large-v1', 'large-v2', "
-        "'large-v3', 'large', 'distil-large-v2', 'distil-large-v3').\n"
-        "            Default is 'small'.",
+        "'large-v3', 'large', 'distil-large-v2', 'distil-large-v3').",
     )
     faster_whisper_stt_device: str = option(
         "auto",
