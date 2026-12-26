@@ -217,6 +217,58 @@ def test_closed_turn_followup_recommits_on_first_audio_and_survives_new_turn(
     assert list(gen) == [b"block-2"]
 
 
+@pytest.mark.parametrize("interrupt", ["cancel", "supersede"])
+def test_process_closes_stale_stream_before_requesting_another_block(interrupt: str) -> None:
+    events = []
+
+    class _StreamingHandler(BaseTTSHandler):
+        def _synthesize_input(self, item):
+            try:
+                self._latency_timer(item).first_provider_audio()
+                yield b"first"
+                events.append("pull")
+                yield b"second"
+            finally:
+                events.append("close")
+
+    tracker, scope = SpeculativeTurnTracker(), CancelScope()
+    turn_id, rev = tracker.start_turn()
+    handler = _StreamingHandler(threading.Event(), queue.Queue(), queue.Queue())
+    handler.speculative_turns, handler.cancel_scope = tracker, scope
+    old = dict(turn_id=turn_id, turn_revision=rev, response_key="old", cancel_generation=scope.generation)
+    stream = handler.process(TTSInput(text="old", **old))
+    assert next(stream) == b"first"
+
+    if interrupt == "cancel":
+        scope.cancel()
+        scope.new_response()
+    else:
+        tracker.close(turn_id, rev)
+        tracker.start_turn()
+
+    assert list(stream) == []
+    assert events == ["close"]
+    assert handler._active_tts_input is None and handler._active_timer is None
+    end = EndOfResponse(**old)
+    assert list(handler.process(end)) == [AUDIO_RESPONSE_DONE]
+    assert end.cleanup_only is (interrupt == "supersede")
+    assert list(handler.process(TTSInput(text="new", cancel_generation=scope.generation))) == [b"first", b"second"]
+
+
+def test_process_drops_block_cancelled_during_synthesis() -> None:
+    scope = CancelScope()
+
+    class _StreamingHandler(BaseTTSHandler):
+        def _synthesize_input(self, item):
+            yield b"first"
+            scope.cancel()
+            yield b"stale"
+
+    handler = _StreamingHandler(threading.Event(), queue.Queue(), queue.Queue())
+    handler.cancel_scope = scope
+    assert list(handler.process(TTSInput(text="hello"))) == [b"first"]
+
+
 def test_cancel_during_admission_hold_drops_input_without_explicit_generation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
