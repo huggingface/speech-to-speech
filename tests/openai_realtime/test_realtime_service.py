@@ -622,6 +622,24 @@ class TestHandleSessionUpdate:
         assert runtime_config.session.instructions == "Be concise"
         assert runtime_config.session.audio.output.voice == "echo"  # preserved from first update
 
+    @pytest.mark.parametrize("direction", ["input", "output"])
+    @pytest.mark.parametrize("codec", ["audio/pcmu", "audio/pcma"])
+    def test_unsupported_audio_codec_preserves_pcm(self, service, conn_id, runtime_config, direction, codec):
+        pcm = {"type": "audio/pcm", "rate": 24000}
+        valid = self._make_update(audio={direction: {"format": pcm}})
+        assert service.handle_session_update(conn_id, valid) is None
+        omitted = self._make_update(instructions="Be concise", audio={direction: {}})
+        assert service.handle_session_update(conn_id, omitted) is None
+        assert getattr(runtime_config.session.audio, direction).format.model_dump() == pcm
+        before = runtime_config.session.model_copy(deep=True)
+
+        update = self._make_update(instructions="Be verbose", audio={direction: {"format": {"type": codec}}})
+        error = service.handle_session_update(conn_id, update)
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert error.error.type == "invalid_request_error"
+        assert runtime_config.session == before
+
 
 # ===================================================================
 # Conversation item create
@@ -1327,6 +1345,19 @@ class TestHandleResponseCreate:
         assert st.in_response is True
         assert st.current_response_id is not None
         assert st.current_item_id is not None
+
+    @pytest.mark.parametrize("codec", ["audio/pcmu", "audio/pcma"])
+    def test_response_create_rejects_unsupported_audio_codec(self, service, conn_id, text_prompt_queue, codec):
+        evt = ResponseCreateEvent(
+            type="response.create",
+            response={"audio": {"output": {"format": {"type": codec}}}},
+        )
+        error = service.handle_response_create(conn_id, evt)
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert error.error.type == "invalid_request_error"
+        assert not service._state(conn_id).in_response
+        assert text_prompt_queue.empty()
 
     def test_response_create_while_active(self, service, conn_id):
         service._state(conn_id).in_response = True

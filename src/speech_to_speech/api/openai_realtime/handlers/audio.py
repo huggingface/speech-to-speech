@@ -29,6 +29,9 @@ from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEv
 from speech_to_speech.pipeline.speculative_turns import TurnGateAction
 
 if TYPE_CHECKING:
+    from openai.types.realtime import RealtimeSessionCreateRequest
+    from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
+
     from speech_to_speech.api.openai_realtime.service import ServerEvent
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,17 @@ PIPELINE_SAMPLE_RATE = 16000
 CHUNK_SAMPLES = 512
 BYTES_PER_SAMPLE = 2
 CHUNK_SIZE_BYTES = CHUNK_SAMPLES * BYTES_PER_SAMPLE
+
+
+def validate_audio_codec(params: RealtimeSessionCreateRequest | RealtimeResponseCreateParams) -> str | None:
+    """Return an error message for a G.711 selection in a Realtime request."""
+    for direction in ("input", "output"):
+        config = getattr(params.audio, direction, None)
+        audio_format = getattr(config, "format", None)
+        codec = getattr(audio_format, "type", None)
+        if codec in ("audio/pcmu", "audio/pcma"):
+            return f"Unsupported audio.{direction}.format.type {codec!r}. Use 'audio/pcm'."
+    return None
 
 
 class AudioHandler(RealtimeBaseHandler):

@@ -49,7 +49,7 @@ from speech_to_speech.api.openai_realtime.false_interruption import (
     count_interruption_words,
     replay_plan,
 )
-from speech_to_speech.api.openai_realtime.handlers.audio import PIPELINE_SAMPLE_RATE
+from speech_to_speech.api.openai_realtime.handlers.audio import PIPELINE_SAMPLE_RATE, validate_audio_codec
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
 from speech_to_speech.api.openai_realtime.reasoning import SpeechToSpeechReasoningDeltaEvent
 from speech_to_speech.api.openai_realtime.runtime_config import validate_reasoning
@@ -924,6 +924,9 @@ class ResponseHandler(RealtimeBaseHandler):
             reasoning_error = validate_reasoning(event.response)
             if reasoning_error is not None:
                 return self.make_error(message=reasoning_error, _type="invalid_request_error")
+            audio_codec_error = validate_audio_codec(event.response)
+            if audio_codec_error is not None:
+                return self.make_error(message=audio_codec_error, _type="invalid_request_error")
         metadata = event.response.metadata if event.response else None
         followup_ids = tool_call_ids(metadata.get(TOOL_FOLLOWUP_METADATA_KEY)) if metadata else set()
         if not is_out_of_band(event.response) and followup_ids and followup_ids <= st.answered_tool_call_ids.keys():
