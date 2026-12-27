@@ -1539,6 +1539,62 @@ def test_audio_request_uses_chat_completions_input_audio_payload():
     assert audio_part["data"]
 
 
+@pytest.mark.parametrize(
+    "session_cap, response_cap, expected",
+    [(None, None, 80), (30, None, 30), (30, 40, 40), (None, "inf", 80)],
+)
+def test_audio_request_max_tokens_follows_realtime_cap(session_cap, response_cap, expected):
+    handler = _make_handler(stream=False)
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return _chat_completion("Yes.", usage=SimpleNamespace(prompt_tokens=12, completion_tokens=2))
+
+    handler.client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=fake_create)),
+    )
+    cfg = _make_runtime_config(chat_size=5)
+    if session_cap is not None:
+        cfg.session.max_output_tokens = session_cap
+    response = RealtimeResponseCreateParams(max_output_tokens=response_cap) if response_cap is not None else None
+    request = GenerateResponseRequest(
+        runtime_config=cfg,
+        response=response,
+        audio=np.zeros(1600, dtype=np.float32),
+        audio_sample_rate=16000,
+    )
+    list(handler.process(request))
+
+    assert captured["max_tokens"] == expected
+
+
+@pytest.mark.parametrize(
+    "session_cap, response_cap, expected",
+    [(None, None, None), (60, None, 60), (60, 25, 25), (60, "inf", None)],
+)
+def test_text_request_sends_realtime_max_output_tokens(session_cap, response_cap, expected):
+    handler = _make_handler(stream=False)
+    captured = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return _make_response(output=[_response_message("msg_1", "Hello.")])
+
+    handler.client = SimpleNamespace(responses=SimpleNamespace(create=fake_create))
+    cfg = _make_runtime_config()
+    if session_cap is not None:
+        cfg.session.max_output_tokens = session_cap
+    cfg.chat.add_item(make_user_message("Hi"))
+    response = RealtimeResponseCreateParams(max_output_tokens=response_cap) if response_cap is not None else None
+    list(drive_llm(handler, GenerateResponseRequest(runtime_config=cfg, response=response)))
+
+    if expected is None:
+        assert "max_output_tokens" not in captured
+    else:
+        assert captured["max_output_tokens"] == expected
+
+
 def test_audio_second_turn_retains_recent_audio_then_compacts_older_turn():
     handler = _make_handler(stream=False)
     captured_calls = []

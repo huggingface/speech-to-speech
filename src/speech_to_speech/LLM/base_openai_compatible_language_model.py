@@ -37,7 +37,7 @@ from openai.types.realtime.realtime_conversation_item_assistant_message import (
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseReasoningItem
 from pydantic import BaseModel, ConfigDict, Field
 
-from speech_to_speech.api.openai_realtime.runtime_config import resolve_reasoning_effort
+from speech_to_speech.api.openai_realtime.runtime_config import resolve_max_output_tokens, resolve_reasoning_effort
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.LLM.chat import (
     Chat,
@@ -427,11 +427,13 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         req_tools: Any,
         req_tool_choice: Any,
         reasoning_effort: str | None = None,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
-        """Build the per-request tools/tool_choice/reasoning kwargs in the backend's shape.
+        """Build the per-request tools/tool_choice/reasoning/token cap kwargs in the backend's shape.
 
         ``reasoning_effort`` is the client's Realtime ``reasoning.effort``; ``None``
-        keeps the startup default.
+        keeps the startup default. ``max_output_tokens`` is the client's Realtime
+        cap; ``None`` leaves the provider default.
         """
         ...
 
@@ -443,15 +445,14 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
 
     def _build_audio_optional_kwargs(
         self,
-        response: Any,
+        max_output_tokens: int | None,
         req_tools: Any,
         req_tool_choice: Any,
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         """Build audio request parameters in the selected backend's shape."""
         kwargs = self._build_optional_kwargs(req_tools, req_tool_choice, reasoning_effort)
-        max_tokens = getattr(response, "max_output_tokens", None) if response is not None else None
-        kwargs.setdefault("max_tokens", max_tokens or self.audio_max_tokens)
+        kwargs.setdefault("max_tokens", max_output_tokens or self.audio_max_tokens)
         kwargs.setdefault("temperature", self.audio_temperature)
         return kwargs
 
@@ -1296,9 +1297,10 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
         )
 
         effort = resolve_reasoning_effort(runtime_config, response)
+        max_output_tokens = resolve_max_output_tokens(runtime_config, response)
         if audio_turn:
             optional_kwargs = self._build_audio_optional_kwargs(
-                response,
+                max_output_tokens,
                 req_tools,
                 req_tool_choice,
                 effort,
@@ -1319,7 +1321,7 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
                 item for item in active_chat.buffer if isinstance(item, RealtimeConversationItemUserMessage)
             ]
         else:
-            optional_kwargs = self._build_optional_kwargs(req_tools, req_tool_choice, effort)
+            optional_kwargs = self._build_optional_kwargs(req_tools, req_tool_choice, effort, max_output_tokens)
 
         turn = _Turn(
             language_code=language_code,
