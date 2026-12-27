@@ -97,7 +97,7 @@ class FacebookMMSTTSHandler(BaseTTSHandler):
                 f"facebook/mms-tts-{WHISPER_LANGUAGE_TO_FACEBOOK_LANGUAGE[language_code]}"
             )
             logger.info(f"Loading model: {resolved_model_name}")
-            self.model = VitsModel.from_pretrained(resolved_model_name).to(self.device)  # type: ignore[arg-type]
+            self.model = VitsModel.from_pretrained(resolved_model_name, dtype=self.torch_dtype).to(self.device)  # type: ignore[arg-type]
             self.tokenizer = AutoTokenizer.from_pretrained(resolved_model_name)
             self.model_name = resolved_model_name
             self.language = language_code
@@ -186,7 +186,8 @@ class FacebookMMSTTSHandler(BaseTTSHandler):
             getattr(torch, device_type).current_stream(audio_output.device).synchronize()
         timer.first_provider_audio()
 
-        audio_numpy = audio_output.cpu().numpy().squeeze()
+        # NumPy has no bfloat16, and librosa expects float32.
+        audio_numpy = audio_output.cpu().float().numpy().squeeze()
         logger.debug(f"Raw audio shape: {audio_numpy.shape}, dtype: {audio_numpy.dtype}")
 
         audio_resampled = librosa.resample(audio_numpy, orig_sr=self.model.config.sampling_rate, target_sr=16000)
