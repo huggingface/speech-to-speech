@@ -604,6 +604,23 @@ class ConversationHandler(RealtimeBaseHandler):
             )
         ]
 
+    def input_transcription_failed(
+        self, item_id: str, *, code: str, message: str
+    ) -> ConversationItemInputAudioTranscriptionFailedEvent:
+        """Build the failure event that ends one input item's transcription."""
+        return ConversationItemInputAudioTranscriptionFailedEvent(
+            type="conversation.item.input_audio_transcription.failed",
+            event_id=self._next_event_id(),
+            content_index=0,
+            item_id=item_id,
+            error=InputAudioTranscriptionError(
+                type="transcription_error",
+                code=code,
+                message=message,
+                param=None,
+            ),
+        )
+
     def on_transcription_failed(
         self,
         conn_id: str,
@@ -624,17 +641,4 @@ class ConversationHandler(RealtimeBaseHandler):
             return []
         if self._closing_input_item(conn_id, item_id) is None:
             return []
-        return [
-            ConversationItemInputAudioTranscriptionFailedEvent(
-                type="conversation.item.input_audio_transcription.failed",
-                event_id=self._next_event_id(),
-                content_index=0,
-                item_id=item_id,
-                error=InputAudioTranscriptionError(
-                    type="transcription_error",
-                    code="transcription_failed",
-                    message=event.message,
-                    param=None,
-                ),
-            )
-        ]
+        return [self.input_transcription_failed(item_id, code="transcription_failed", message=event.message)]

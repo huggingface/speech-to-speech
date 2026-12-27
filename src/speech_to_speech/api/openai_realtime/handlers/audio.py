@@ -160,7 +160,7 @@ class AudioHandler(RealtimeBaseHandler):
         st = self._state(conn_id)
         events: list[ServerEvent] = []
         for item_id, pending in list(st.pending_input_terminals.items()):
-            disposition = self._input_terminal_disposition(conn_id, pending, started_turn_id)
+            disposition = self._input_terminal_disposition(conn_id, item_id, pending, started_turn_id)
             if disposition == "hold":
                 continue
             if disposition == "publish":
@@ -178,6 +178,7 @@ class AudioHandler(RealtimeBaseHandler):
     def _input_terminal_disposition(
         self,
         conn_id: str,
+        item_id: str,
         pending: PendingInputTerminal,
         started_turn_id: str | None,
     ) -> Literal["publish", "hold", "discard"]:
@@ -191,6 +192,20 @@ class AudioHandler(RealtimeBaseHandler):
                 return "discard"
             # A newer turn replaced this one. Its user item is final, and no
             # later event for it will be accepted, so release it once published.
+            if self._service.transcribes_speech and pending.transcription is None and not pending.input_closed:
+                # Its late transcript will be stale, so tell the client not to
+                # wait for it, and drop the text of an earlier revision.
+                self._service.discard_input_turn_text(conn_id, pending.turn_id)
+                pending.transcription = self._service.conversation.input_transcription_failed(
+                    item_id,
+                    code="transcription_abandoned",
+                    message="This input was not transcribed before a new turn started.",
+                )
+            st = self._state(conn_id)
+            if st.current_item_id == item_id:
+                # A cancellation can flush the start of the newer turn. Its
+                # transcript must not fall back to this item.
+                st.current_item_id = None
             pending.input_closed = True
             return "publish"
         if started_turn_id is not None and pending.turn_id != started_turn_id:
@@ -427,6 +442,13 @@ class AudioHandler(RealtimeBaseHandler):
             st.generation_done_tool_calls.clear()
             st.completed_tool_response_keys.clear()
         is_reopen = bool(event.reopened and event.turn_id is not None)
+        turns = self._service.speculative_turns
+        if turns is not None and not is_reopen:
+            # A cancellation can flush the start of resumed speech. The older
+            # item then holds no terminal, and nothing else would release it.
+            for turn, item_id in list(st.input_item_by_turn_revision.items()):
+                if not turns.is_latest(*turn):
+                    self._release_input_item_state_by_id(conn_id, item_id)
         preserve_active_response = st.in_response
         # Reopen ownership comes from the protocol item's turn mapping, not a
         # second mutable copy of the tracker's current revision.
