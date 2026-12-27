@@ -357,3 +357,20 @@ def test_remove_unspeechable_keeps_arabic_devanagari_and_halfwidth_terminators(t
 @pytest.mark.parametrize("text", ["  Hello there. How are you?", "He said (hello. Then left. Bye.", "Wow!😊 Next."])
 def test_sentence_tokenization_is_unchanged_for_latin_text(text: str) -> None:
     assert sent_tokenize_preserving_markdown_code(text, sent_tokenize) == sent_tokenize(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Really?!", ["Really?!"]),
+        ("Did you see that?!", ["Did you see that?!"]),
+        ("What!!", ["What!!"]),
+        ("Wait!?", ["Wait!?"]),
+        ("Really?! Yes.", ["Really?!", "Yes."]),
+        ("Really? ! Yes.", ["Really?", "!", "Yes."]),
+        ("Really? !", ["Really?", "!"]),
+        ("Really?!Yes.", ["Really?!", "Yes."]),
+    ],
+)
+def test_sent_tokenize_preserves_adjacent_ascii_terminators(text, expected):
+    assert sent_tokenize_preserving_markdown_code(text, sent_tokenize) == expected

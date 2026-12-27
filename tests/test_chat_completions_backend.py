@@ -1449,5 +1449,46 @@ def test_language_instruction_in_sent_system_prompt(enabled, code, expected):
         assert all(prefix not in content for content in instructions)
 
 
+@pytest.mark.parametrize(
+    ("deltas", "expected"),
+    [
+        (["Really", "?!", " Yes", "."], "Really?! Yes."),
+        (["Did you see that?!"], "Did you see that?!"),
+        (["Really?! Yes."], "Really?! Yes."),
+        (["Really? ! Yes."], "Really? ! Yes."),
+        (["What", "!!", " No", "!"], "What!! No!"),
+        (["Wait", "!?", " Really", "?"], "Wait!? Really?"),
+    ],
+)
+def test_streamed_speech_preserves_adjacent_terminators(deltas, expected):
+    handler = _make_handler(stream=True)
+    assert handler.stream_batch_sentences == 3
+    handler.client.chat.completions.next_result = _FakeStream(
+        [_chunk(content=delta) for delta in deltas] + [_finish("stop")]
+    )
+
+    text, *_ = _drive(handler, language_code="en")
+
+    assert text == expected
+
+
+def test_streamed_speech_single_sentence_batch_keeps_adjacent_terminators():
+    handler = _make_handler(stream=True)
+    handler.stream_batch_sentences = 1
+    handler.client.chat.completions.next_result = _FakeStream(
+        [_chunk(content=delta) for delta in ["Really", "?!", " Yes."]] + [_finish("stop")]
+    )
+
+    chat = Chat(10)
+    chat.add_item(make_user_message("Hi"))
+    rc = RuntimeConfig(chat=chat, session=RealtimeSessionCreateRequest(type="realtime", instructions="Be concise."))
+    req = GenerateResponseRequest(
+        runtime_config=rc, response=None, language_code="en", turn_id="turn_1", turn_revision=0
+    )
+    chunks = [out.text for out in drive_llm(handler, req) if isinstance(out, LLMResponseChunk) and out.text]
+
+    assert chunks == ["Really?!", "Yes."]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
