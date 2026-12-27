@@ -129,6 +129,7 @@ environment values fail even when a backend has a credential fallback.
 These filesystem fields expand `~` and resolve relative to the YAML file's directory:
 
 - `vad_firered_model_dir`, `smart_turn_model_path`
+- `drama3_ref_audio`
 - `omnivoice_ref_audio`, `omnivoice_voice_clone_prompt`, `omnivoice_ref_voices_dir`
 - `irodori_ref_audio`
 - `qwen3_tts_gguf_talker_path`, `qwen3_tts_gguf_codec_path`, `qwen3_tts_ref_cache_dir`

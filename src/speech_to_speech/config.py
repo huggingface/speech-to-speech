@@ -54,6 +54,7 @@ _MODULE_PIPELINE = {
 _PATH_FIELDS = {
     "vad_firered_model_dir",
     "smart_turn_model_path",
+    "drama3_ref_audio",
     "irodori_ref_audio",
     "omnivoice_ref_audio",
     "omnivoice_voice_clone_prompt",
