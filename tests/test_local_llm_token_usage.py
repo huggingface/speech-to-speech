@@ -27,9 +27,11 @@ class ChatMLTokenizer:
         return text.split()
 
 
-def test_transformers_input_tokens_count_the_prompt_sent_to_the_model():
+@pytest.mark.parametrize("enable_thinking", [False, True])
+def test_transformers_input_tokens_count_the_prompt_sent_to_the_model(enable_thinking):
     handler = object.__new__(LanguageModelHandler)
     handler.backend = "transformers"
+    handler.enable_thinking = enable_thinking
     handler.device = "cpu"
     handler.tokenizer = ChatMLTokenizer()
     handler.streamer = language_model.TextIteratorStreamer(handler.tokenizer, timeout=0.01)
@@ -59,7 +61,11 @@ def test_transformers_input_tokens_count_the_prompt_sent_to_the_model():
 
     usage = [output for output in handler.process(request) if isinstance(output, TokenUsage)]
 
-    assert len(prompts) == 1
+    assert prompts == [
+        handler.tokenizer.apply_chat_template(
+            chat.to_transformers_chat(), add_generation_prompt=True, enable_thinking=enable_thinking
+        )
+    ]
     assert len(usage) == 1
     assert usage[0].input_tokens == len(handler.tokenizer.encode(prompts[0]))
 
