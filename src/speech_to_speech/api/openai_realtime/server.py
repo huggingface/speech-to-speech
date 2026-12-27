@@ -29,6 +29,7 @@ class RealtimeServer:
         llm_proxy_config: LLMProxyConfig | None = None,
         *,
         warm_auto_language_detector: bool = False,
+        api_key: str | None = None,
     ) -> None:
         if not pool:
             raise ValueError("RealtimeServer requires at least one PipelineUnit in the pool")
@@ -38,6 +39,7 @@ class RealtimeServer:
         self.port = port
         self.llm_proxy_config = llm_proxy_config
         self.warm_auto_language_detector = warm_auto_language_detector
+        self.api_key = api_key
 
     def run(self) -> None:
         """Start the FastAPI/uvicorn server (called from a ThreadManager thread)."""
@@ -46,10 +48,12 @@ class RealtimeServer:
             stop_event=self.stop_event,
             llm_proxy_config=self.llm_proxy_config,
             warm_auto_language_detector=self.warm_auto_language_detector,
+            api_key=self.api_key,
         )
 
         logger.info(
-            f"OpenAI Realtime API starting on ws://{self.host}:{self.port}/v1/realtime (pool size {len(self.pool)})"
+            f"OpenAI Realtime API starting on ws://{self.host}:{self.port}/v1/realtime (pool size {len(self.pool)}, "
+            f"API key {'required' if self.api_key else 'not required'})"
         )
 
         config = uvicorn.Config(

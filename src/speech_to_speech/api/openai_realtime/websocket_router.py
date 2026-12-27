@@ -22,6 +22,7 @@ from openai.types.realtime import (
     SessionUpdateEvent,
 )
 
+from speech_to_speech.api.openai_realtime.auth import APIKeyMiddleware
 from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig, mount_llm_proxy
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
 from speech_to_speech.api.openai_realtime.service import (
@@ -742,7 +743,14 @@ def create_app(
     llm_proxy_config: LLMProxyConfig | None = None,
     *,
     warm_auto_language_detector: bool = False,
+    api_key: str | None = None,
 ) -> FastAPI:
+    """Build the Realtime app over *pool*.
+
+    With *api_key* set, every HTTP route and WebSocket handshake requires it
+    (see ``auth.APIKeyMiddleware``); without it, the app stays unauthenticated.
+    """
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if warm_auto_language_detector and any(unit.service.stt_auto_reset_supported for unit in pool):
@@ -767,6 +775,8 @@ def create_app(
                     pass
 
     app = FastAPI(lifespan=lifespan)
+    if api_key:
+        app.add_middleware(APIKeyMiddleware, api_key=api_key)
 
     llm_proxy_usage = mount_llm_proxy(app, llm_proxy_config)
 

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from speech_to_speech.api.openai_realtime.audio_client import RealtimeAudioClient
+from speech_to_speech.api.openai_realtime.auth import API_KEY_ENV
 from speech_to_speech.api.openai_realtime.server import RealtimeServer
 from speech_to_speech.s2s_pipeline import build_local_pipeline, build_pipeline, parse_arguments
 
@@ -73,8 +74,8 @@ def test_local_composes_loopback_client_with_same_server_builder(monkeypatch):
     assert client.config.interrupt_response is False
 
 
-@pytest.mark.parametrize("warm_auto", [False, True])
-def test_realtime_server_forwards_auto_detector_warmup_flag(monkeypatch, warm_auto):
+def _create_app_kwargs(monkeypatch, **server_kwargs):
+    """Run a RealtimeServer against stubbed app and uvicorn; return what it passed to create_app."""
     import speech_to_speech.api.openai_realtime.server as server_module
 
     seen = {}
@@ -92,9 +93,47 @@ def test_realtime_server_forwards_auto_detector_warmup_flag(monkeypatch, warm_au
 
     monkeypatch.setattr(server_module, "create_app", fake_create_app)
     monkeypatch.setattr(server_module.uvicorn, "Server", DummyServer)
-    RealtimeServer(Event(), [object()], warm_auto_language_detector=warm_auto).run()
+    RealtimeServer(Event(), [object()], **server_kwargs).run()
+    return seen
+
+
+@pytest.mark.parametrize("warm_auto", [False, True])
+def test_realtime_server_forwards_auto_detector_warmup_flag(monkeypatch, warm_auto):
+    seen = _create_app_kwargs(monkeypatch, warm_auto_language_detector=warm_auto)
 
     assert seen["warm_auto_language_detector"] is warm_auto
+
+
+@pytest.mark.parametrize("api_key", [None, "server-key"])
+def test_realtime_server_forwards_api_key(monkeypatch, api_key):
+    assert _create_app_kwargs(monkeypatch, api_key=api_key)["api_key"] == api_key
+
+
+def test_serve_passes_the_api_key_to_the_server(monkeypatch):
+    args = _default_args()
+    args.realtime_server_kwargs.api_key = "server-key"
+    monkeypatch.setattr(
+        "speech_to_speech.s2s_pipeline._build_pipeline_unit", lambda **_kwargs: SimpleNamespace(handlers=[object()])
+    )
+
+    server = build_pipeline(args, Event()).handlers[-1]
+
+    assert isinstance(server, RealtimeServer)
+    assert server.api_key == "server-key"
+
+
+def test_local_server_stays_open_when_the_api_key_environment_is_set(monkeypatch):
+    monkeypatch.setenv(API_KEY_ENV, "env-key")
+    args = parse_arguments([], command="local")
+    monkeypatch.setattr(
+        "speech_to_speech.s2s_pipeline._build_pipeline_unit", lambda **_kwargs: SimpleNamespace(handlers=[object()])
+    )
+
+    manager = build_local_pipeline(args, Event())
+
+    server, client = manager.handlers[1], manager.handlers[2]
+    assert server.api_key is None
+    assert client.config.api_key == "local"
 
 
 @pytest.mark.parametrize("threshold", [-0.1, 1.5, float("nan"), float("inf"), float("-inf")])
