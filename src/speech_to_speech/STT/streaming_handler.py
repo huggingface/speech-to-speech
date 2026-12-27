@@ -778,7 +778,9 @@ class _StreamingSession:
                 command = deferred_commands.popleft()
             else:
                 try:
-                    command = self._commands.get(timeout=0.01)
+                    # While a final is pending, recv() below does the waiting, so
+                    # queued events are not each delayed by an idle command wait.
+                    command = self._commands.get(timeout=0.0 if active_commit is not None else 0.01)
                 except Empty:
                     pass
 

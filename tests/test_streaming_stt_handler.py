@@ -784,6 +784,39 @@ def test_streaming_resampler_is_continuous_across_input_chunks() -> None:
 
 
 @pytest.mark.parametrize(("handler_type", "dialect"), DIALECT_CASES)
+def test_final_transcript_does_not_wait_between_queued_deltas(handler_type, dialect) -> None:
+    # At 10 ms per event, 200 deltas would outlast the 1 s final timeout.
+    delta = (
+        {"type": "transcription.delta", "delta": "a"}
+        if dialect == "vllm"
+        else {
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "item_current",
+            "content_index": 0,
+            "delta": "a",
+        }
+    )
+
+    def on_send(event: dict[str, Any], socket: _FakeSocket) -> None:
+        if _ack_session_update(event, socket, dialect):
+            return
+        if _is_final_commit(event, dialect):
+            for _ in range(200):
+                socket.incoming.put(json.dumps(delta))
+            socket.incoming.put(json.dumps(_completion_event("a" * 200, dialect=dialect)))
+
+    handler = _handler(_SocketFactory(on_send), handler_type=handler_type, final_timeout=1.0)
+    try:
+        handler.start_turn("turn_1", 0)
+        handler.append_audio(b"\x01\x00" * 512)
+        outputs = list(handler.process(_vad_final()))
+        assert [type(output) for output in outputs] == [Transcription]
+        assert outputs[0].text == "a" * 200
+    finally:
+        handler.cleanup()
+
+
+@pytest.mark.parametrize(("handler_type", "dialect"), DIALECT_CASES)
 def test_vad_commit_boundary_cannot_be_overtaken_by_next_turn_audio(handler_type, dialect) -> None:
     completions = iter(["old", "new"])
 
