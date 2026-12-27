@@ -56,6 +56,16 @@ class VADIterator(SpeechBuffer):
         self._model_reset_idle_samples = int(sampling_rate * _MODEL_RESET_IDLE_MS / 1000)
         self.reset_states()
 
+    @property
+    def neg_threshold(self) -> float:
+        """Probability below which speech counts as silence.
+
+        Like upstream silero, floored at 0.01: with a threshold of 0.15 or
+        less, ``threshold - 0.15`` is a bound no probability falls under, so
+        speech would never end.
+        """
+        return max(self.threshold - 0.15, 0.01)
+
     def reset_states(self) -> None:
         self.model.reset_states()
         self._model_idle_samples = 0
@@ -98,7 +108,7 @@ class VADIterator(SpeechBuffer):
 
         if not self.triggered:
             self._remember_pre_speech(x, self.speech_pad_samples)
-            if speech_prob < self.threshold - 0.15:
+            if speech_prob < self.neg_threshold:
                 self._model_idle_samples += window_size_samples
                 if self._model_idle_samples >= self._model_reset_idle_samples:
                     # Reset inference history only: padding and the session
@@ -111,7 +121,7 @@ class VADIterator(SpeechBuffer):
 
         if self.triggered:
             self.buffer.append(x)
-            if speech_prob >= self.threshold - 0.15:
+            if speech_prob >= self.neg_threshold:
                 self.active_speech_samples += window_size_samples
                 if speech_prob >= self.confident_threshold:
                     self.confident_speech_samples += window_size_samples
@@ -119,7 +129,7 @@ class VADIterator(SpeechBuffer):
                     self.temp_end = 0
                     return None
 
-            if speech_prob < self.threshold - 0.15:
+            if speech_prob < self.neg_threshold:
                 if not self.temp_end:
                     self.temp_end = self.current_sample
                 if self.current_sample - self.temp_end < self.min_silence_samples:

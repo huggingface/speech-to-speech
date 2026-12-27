@@ -14,7 +14,7 @@ Streaming FireRedVAD has no published benchmark yet. Silero remains the default.
 ## Opening a turn on confident speech (opt-in, Silero)
 
 By default a new turn opens once a segment holds `--min_speech_ms` (384 ms) of active
-speech, where a chunk is active at `--thresh` to start and 0.15 below it to continue.
+speech, where a chunk is active at `--thresh` to start and 0.15 below it, but at least 0.01, to continue.
 That single number trades two errors against each other: lower it and short noises open
 turns, raise it and a quick "yes" is dropped.
 
