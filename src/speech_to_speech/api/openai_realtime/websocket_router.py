@@ -1035,6 +1035,10 @@ def create_app(
 
         try:
             answer_sdp = await session.negotiate(offer_sdp)
+        except asyncio.CancelledError:
+            # A cancelled handshake can leave the unit claimed before the connect watchdog starts.
+            await session.close()
+            raise
         except Exception as e:  # noqa: BLE001
             logger.error(f"WebRTC negotiation failed (session {session_id}): {type(e).__name__}: {e}")
             await session.close()

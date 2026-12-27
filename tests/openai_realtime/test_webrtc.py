@@ -1083,6 +1083,50 @@ class _DataChannelInbox:
 
 
 class TestWebRTCLoopback:
+    async def test_cancelled_negotiation_releases_unit_after_drain(self, monkeypatch):
+        monkeypatch.setenv("SPEECH_TO_SPEECH_ICE_SERVERS", "[]")
+        peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            peer.addTrack(AudioStreamTrack())
+            offer = await peer.createOffer()
+        finally:
+            await peer.close()
+
+        gathering = asyncio.Event()
+
+        async def stall_gather(_gatherer):
+            gathering.set()
+            await asyncio.wait_for(asyncio.Future(), timeout=5)
+
+        monkeypatch.setattr(aiortc.RTCIceGatherer, "gather", stall_gather)
+        unit = _make_unit()
+        app = router_module.create_app(pool=[unit], stop_event=ThreadingEvent())
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://test") as client,
+        ):
+            # Cancel the ASGI task itself while aiortc is preparing the answer.
+            offer_request = {"content": offer.sdp, "headers": {"Content-Type": "application/sdp"}}
+            call = asyncio.create_task(client.post("/v1/realtime/calls", **offer_request))
+            try:
+                await asyncio.wait_for(gathering.wait(), timeout=2)
+            finally:
+                call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call, timeout=2)
+
+            state = (await client.get("/v1/pool")).json()["units"][0]
+            assert state["state"] == "draining"
+            retry = await client.post("/v1/realtime/calls", **offer_request)
+            assert retry.status_code == 503
+            assert retry.json()["error"]["type"] == "session_limit_reached"
+
+            # Stand in for the handler chain forwarding the tagged SESSION_END.
+            end = unit.input_queue.get_nowait()
+            assert end.session_id == state["session_id"]
+            unit.output_queue.put(end)
+            await _wait_until(lambda: unit.session is None)
+
     async def test_cancelled_close_keeps_teardown_running(self, monkeypatch):
         server_pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         teardown_started = asyncio.Event()
