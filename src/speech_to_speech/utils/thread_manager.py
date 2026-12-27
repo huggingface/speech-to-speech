@@ -24,7 +24,9 @@ class ThreadManager:
 
     def wait(self) -> None:
         for thread in self.threads:
-            thread.join()
+            # Join in slices: before Python 3.14, Windows never wakes an untimed join to run the Ctrl+C handler.
+            while thread.is_alive():
+                thread.join(timeout=0.5)
 
     def stop(self) -> None:
         # Signal all handlers to stop
