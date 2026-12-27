@@ -298,7 +298,7 @@ For native incremental audio and partial transcripts, see
 | `talk --url <full-realtime-url>` | Runs the packaged microphone/speaker client. | You want to talk to an existing Realtime server. |
 | `local` | Composes `serve` and `talk` in-process over loopback. | You want to run the server and talk to it from one command. |
 
-`serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`.
+`serve` binds to `127.0.0.1` by default; pass `--host 0.0.0.0` explicitly for network exposure, or `--uds <path>` to listen on a unix domain socket instead of TCP (`runtime.server.uds` in a config file). Anyone who can open the socket file can use the API, so restrict access with the permissions of its directory. `local` always binds to loopback and connects the same packaged client at `ws://127.0.0.1:<port>/v1/realtime`; with `--uds <path>`, both ends use that unix socket instead.
 
 The command only decides how the server and client run. Where replies are generated is set by `--llm_backend`, which is local by default for every command.
 
@@ -449,7 +449,7 @@ completion = llm.chat.completions.create(
 )
 ```
 
-Requests are stateless (send the full message list each time) and are proxied to the configured upstream with the key held by the server, which never reaches clients. The `model` field is always overwritten with the server configured `--model_name`. The proxy is off by default, requires a remote backend (`chat-completions` or `responses-api`), and answers 501 with the reason otherwise.
+Requests are stateless (send the full message list each time) and are proxied to the configured upstream with the key held by the server, which never reaches clients. The `model` field is always overwritten with the server configured `--model_name`. An upstream set with `--responses_api_uds` is reached through that unix socket, like the voice pipeline reaches it. The proxy is off by default, requires a remote backend (`chat-completions` or `responses-api`), and answers 501 with the reason otherwise.
 
 ## LLM Backends
 
@@ -502,6 +502,18 @@ speech-to-speech local \
 ```
 
 The [Q4_0 weights](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF/blob/main/gemma-4-E4B-it-Q4_0.gguf) are about 4.6 GB. The example uses one 8k context and disables reasoning for faster replies; `--no-mmproj` skips the image/audio projector because STT supplies text. To try another GGUF model, change `-hf` and keep `--alias` and `--model_name` matched.
+
+To skip TCP between the two processes, have llama.cpp listen on a unix domain socket: a `--host` value ending in `.sock` is a socket path. Pass the same path to `--responses_api_uds`; without `--responses_api_base_url`, requests go to `http://localhost/v1` through the socket, and no API key is needed:
+
+```bash
+llama-server ... --host /tmp/llama.sock
+speech-to-speech local \
+    --llm_backend responses-api \
+    --model_name local-gemma \
+    --responses_api_uds /tmp/llama.sock
+```
+
+`--responses_api_uds` works with `chat-completions` too. With a base URL, only its path is used to build requests; its host is sent as the `Host` header.
 
 ### Local speech with a hosted LLM
 

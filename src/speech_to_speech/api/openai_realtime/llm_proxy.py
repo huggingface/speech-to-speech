@@ -25,6 +25,9 @@ from starlette.responses import StreamingResponse
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPSTREAM_BASE_URL = "https://api.openai.com/v1"
+# Without a base URL, an upstream reached through a unix socket is addressed
+# under this one, as the LLM backend does: the socket picks the server.
+DEFAULT_UDS_UPSTREAM_BASE_URL = "http://localhost/v1"
 _PATHS = {
     "chat-completions": "/v1/chat/completions",
     "responses-api": "/v1/responses",
@@ -36,6 +39,7 @@ class LLMProxyConfig(BaseModel):
     llm_backend: str | None = None
     upstream_base_url: str | None = None
     upstream_api_key: str | None = None
+    upstream_uds: str | None = None
     model_name: str | None = None
     connect_timeout_s: float = 10.0
 
@@ -183,13 +187,21 @@ def _mount_unavailable(app: FastAPI, path: str, reason: str) -> None:
         return _error_response(501, reason, "not_implemented")
 
 
+def _upstream_client(config: LLMProxyConfig, timeout: httpx2.Timeout) -> httpx2.AsyncClient:
+    """An HTTP client for the upstream provider, over TCP or its unix socket."""
+    if config.upstream_uds is None:
+        return httpx2.AsyncClient(timeout=timeout)
+    return httpx2.AsyncClient(timeout=timeout, transport=httpx2.AsyncHTTPTransport(uds=config.upstream_uds))
+
+
 def _mount_passthrough(
     app: FastAPI,
     path: str,
     config: LLMProxyConfig,
     usage: LLMProxyUsage,
 ) -> None:
-    base_url = (config.upstream_base_url or DEFAULT_UPSTREAM_BASE_URL).rstrip("/")
+    default_base_url = DEFAULT_UPSTREAM_BASE_URL if config.upstream_uds is None else DEFAULT_UDS_UPSTREAM_BASE_URL
+    base_url = (config.upstream_base_url or default_base_url).rstrip("/")
     upstream_url = base_url + path.removeprefix("/v1")
 
     @app.post(path)
@@ -231,7 +243,7 @@ def _mount_passthrough(
 
         if not body.get("stream"):
             try:
-                async with httpx2.AsyncClient(timeout=timeout) as client:
+                async with _upstream_client(config, timeout) as client:
                     upstream = await client.post(upstream_url, json=body, headers=headers)
             except httpx2.HTTPError as e:
                 return _upstream_unreachable(e)
@@ -245,7 +257,7 @@ def _mount_passthrough(
         # Streaming: forward every upstream byte as it arrives. The client
         # and upstream response stay open for the response's lifetime and are
         # closed by the background task after the last byte is sent.
-        client = httpx2.AsyncClient(timeout=timeout)
+        client = _upstream_client(config, timeout)
         try:
             upstream_request = client.build_request("POST", upstream_url, json=body, headers=headers)
             upstream = await client.send(upstream_request, stream=True)

@@ -244,6 +244,39 @@ def test_local_conflicts_fail_before_workers(config, builder, field, value):
     assert builder == []
 
 
+def test_local_serves_and_connects_through_a_configured_unix_socket(config, builder):
+    config.pipelines = {"primary": config.pipelines["primary"]}
+    config.runtime["server"]["uds"] = "/run/s2s/realtime.sock"
+    config.sources[("runtime", "server", "uds")] = "file"
+    result = runtime.build_configured_server(config, Event(), local=True)
+    assert result.server.uds == "/run/s2s/realtime.sock"
+    assert result.client.config.uds == "/run/s2s/realtime.sock"
+    assert result.client.config.url == "ws://localhost/v1/realtime"
+    result.stop()
+
+
+def test_local_client_socket_must_match_the_server_socket(config, builder):
+    config.pipelines = {"primary": config.pipelines["primary"]}
+    config.client["uds"] = "/run/s2s/realtime.sock"
+    config.sources[("runtime", "client", "uds")] = "file"
+    with pytest.raises(ConfigurationError, match="uds"):
+        runtime.build_configured_server(config, Event(), local=True)
+    assert builder == []
+
+
+def test_configured_talk_client_keeps_its_unix_socket(config):
+    config.client["uds"] = "/run/s2s/realtime.sock"
+    assert runtime.build_configured_client(config).uds == "/run/s2s/realtime.sock"
+
+
+def test_serve_passes_a_configured_unix_socket_to_the_server(config, builder):
+    config.pipelines = {"primary": config.pipelines["primary"]}
+    config.runtime["server"]["uds"] = "/run/s2s/realtime.sock"
+    result = runtime.build_configured_server(config, Event())
+    assert result.server.uds == "/run/s2s/realtime.sock"
+    result.stop()
+
+
 def test_tools_require_executor_before_server_construction(config, builder):
     config.pipelines = {"primary": config.pipelines["primary"]}
     config.client["tools"] = [{"type": "function", "name": "tool"}]

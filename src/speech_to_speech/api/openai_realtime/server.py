@@ -1,4 +1,6 @@
 import logging
+import os
+import stat
 import threading
 from threading import Event
 
@@ -28,6 +30,7 @@ class RealtimeServer:
         port: int = 8765,
         llm_proxy_config: LLMProxyConfig | None = None,
         *,
+        uds: str | None = None,
         warm_auto_language_detector: bool = False,
     ) -> None:
         if not pool:
@@ -36,6 +39,7 @@ class RealtimeServer:
         self.pool = pool
         self.host = host
         self.port = port
+        self.uds = uds
         self.llm_proxy_config = llm_proxy_config
         self.warm_auto_language_detector = warm_auto_language_detector
 
@@ -48,16 +52,22 @@ class RealtimeServer:
             warm_auto_language_detector=self.warm_auto_language_detector,
         )
 
-        logger.info(
-            f"OpenAI Realtime API starting on ws://{self.host}:{self.port}/v1/realtime (pool size {len(self.pool)})"
-        )
-
-        config = uvicorn.Config(
-            app,
-            host=self.host,
-            port=self.port,
-            log_level="info",
-        )
+        if self.uds is None:
+            logger.info(
+                f"OpenAI Realtime API starting on ws://{self.host}:{self.port}/v1/realtime (pool size {len(self.pool)})"
+            )
+            config = uvicorn.Config(
+                app,
+                host=self.host,
+                port=self.port,
+                log_level="info",
+            )
+        else:
+            logger.info(
+                f"OpenAI Realtime API starting on unix socket {self.uds}, path /v1/realtime "
+                f"(pool size {len(self.pool)})"
+            )
+            config = uvicorn.Config(app, uds=self.uds, log_level="info")
         server = uvicorn.Server(config)
 
         server.install_signal_handlers = lambda: None  # type: ignore[attr-defined]
@@ -75,3 +85,14 @@ class RealtimeServer:
             # A bind/startup failure must also stop the model threads. During a
             # normal shutdown the event is already set by ThreadManager.
             self.stop_event.set()
+            if self.uds is not None:
+                _remove_socket_file(self.uds)
+
+
+def _remove_socket_file(path: str) -> None:
+    """Remove the server's socket file; Python before 3.13 leaves it behind."""
+    try:
+        if stat.S_ISSOCK(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
