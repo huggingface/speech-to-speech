@@ -32,7 +32,7 @@ from speech_to_speech.api.openai_realtime.websocket_router import (
 from speech_to_speech.baseHandler import BaseHandler
 from speech_to_speech.configured_runtime import ConfiguredRuntime
 from speech_to_speech.pipeline.control import SESSION_END, is_control_message
-from speech_to_speech.pipeline.events import SpeechStartedEvent
+from speech_to_speech.pipeline.events import SpeechStartedEvent, TokenUsageEvent
 from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
 from tests.openai_realtime.conftest import make_pipeline_unit
 
@@ -343,6 +343,49 @@ def test_session_release_drains_while_send_loop_was_waiting():
         assert unit.session is None
 
     stop_event.set()
+
+
+def test_disconnect_during_response_created_drains_late_usage(monkeypatch):
+    unit = make_pipeline_unit()
+    app = create_app(pool=[unit], stop_event=ThreadingEvent())
+    sending = ThreadingEvent()
+    send = router_module.WebSocketTransport.send_events
+
+    async def stall_created(transport, events):
+        if any(event.type == "response.created" for event in events):
+            sending.set()
+            await asyncio.wait_for(asyncio.Future(), timeout=5)
+        await send(transport, events)
+
+    monkeypatch.setattr(router_module.WebSocketTransport, "send_events", stall_created)
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/realtime") as ws:
+            ws.receive_json()
+            ws.send_json({"type": "response.create"})
+            assert sending.wait(timeout=2)
+            request = unit.text_prompt_queue.get_nowait()
+            generation = unit.cancel_scope.generation
+            # Leaving the context cancels the route while the announcement is in flight.
+
+        end = unit.input_queue.get(timeout=2)
+        assert is_control_message(end, SESSION_END.kind)
+        # The provider finishes after the release flushed the queues, before
+        # the handler chain forwards SESSION_END to the output.
+        unit.output_queue.put(
+            TokenUsageEvent(
+                input_tokens=7, output_tokens=3, response_key=request.response_key, cancel_generation=generation
+            )
+        )
+        unit.output_queue.put(
+            AudioOutput(audio=AUDIO_RESPONSE_DONE, response_key=request.response_key, cancel_generation=generation)
+        )
+        unit.output_queue.put(end)
+        deadline = time.monotonic() + 2
+        while unit.session is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert unit.session is None
+        assert unit.service.total_usage.input_tokens == 7
+        assert unit.service.total_usage.output_tokens == 3
 
 
 def test_flush_queue_reinsert_notifies_notifying_queue():
