@@ -818,3 +818,171 @@ def test_farsi_failure_does_not_block_a_different_response_identity(other_identi
     assert len(calls) == 1
     assert list(handler.process(TTSInput(text="سلام", **identity))) == []
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("El hombre llegó a la luna en 1969.", "El hombre llegó a la luna en mil novecientos sesenta y nueve."),
+        ("Madrid tiene 3,3 millones de habitantes.", "Madrid tiene tres coma tres millones de habitantes."),
+        ("Hoy es 24 de mayo de 2024.", "Hoy es veinticuatro de mayo de dos mil veinticuatro."),
+        ("Tiene 15.300 habitantes.", "Tiene quince mil trescientos habitantes."),
+        ("0", "cero"),
+        ("16, 22, 23 y 26", "dieciséis, veintidós, veintitrés y veintiséis"),
+        ("31 y 99", "treinta y uno y noventa y nueve"),
+        ("100, 101 y 121", "cien, ciento uno y ciento veintiuno"),
+        ("500, 700 y 900", "quinientos, setecientos y novecientos"),
+        ("1000 y 1001", "mil y mil uno"),
+        ("21.000, 31.000 y 101.000", "veintiún mil, treinta y un mil y ciento un mil"),
+        ("100.000", "cien mil"),
+        ("1.000.000 y 2.000.000", "un millón y dos millones"),
+        ("21.000.000", "veintiún millones"),
+        ("1.234.567", "un millón doscientos treinta y cuatro mil quinientos sesenta y siete"),
+        ("1 234 567", "un millón doscientos treinta y cuatro mil quinientos sesenta y siete"),
+        ("1 234", "mil doscientos treinta y cuatro"),
+        ("12 345", "doce mil trescientos cuarenta y cinco"),
+        ("1.000.000.000 y 1.001.000.000", "mil millones y mil un millones"),
+        ("1.234,56", "mil doscientos treinta y cuatro coma cincuenta y seis"),
+        ("23,99", "veintitrés coma noventa y nueve"),
+        ("0,05 y 3,141", "cero coma cero cinco y tres coma uno cuatro uno"),
+        ("-5 grados", "menos cinco grados"),
+        ("−5 grados", "menos cinco grados"),
+        ("(-3,5)", "(menos tres coma cinco)"),
+        ("de 5-10", "de cinco-diez"),
+        ("versión 3.5", "versión tres punto cinco"),
+        ("192.168.1.1", "ciento noventa y dos punto ciento sesenta y ocho punto uno punto uno"),
+        ("1,2,3", "uno, dos, tres"),
+        ("0912", "cero nueve uno dos"),
+        ("91 123 45 67", "noventa y uno ciento veintitrés cuarenta y cinco sesenta y siete"),
+        ("1234567890123", "uno dos tres cuatro cinco seis siete ocho nueve cero uno dos tres"),
+        ("A4 y 20km", "A cuatro y veinte km"),
+    ],
+)
+def test_spanish_number_spelling(text, expected):
+    from speech_to_speech.TTS.number_spelling import spell_numbers
+
+    assert spell_numbers(text, "spanish") == expected
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("München hat etwa 1,5 Millionen Einwohner.", "München hat etwa eins Komma fünf Millionen Einwohner."),
+        ("Die Mauer ist im Jahr 1989 gefallen.", "Die Mauer ist im Jahr neunzehnhundertneunundachtzig gefallen."),
+        ("im November 1989", "im November neunzehnhundertneunundachtzig"),
+        ("im Jahr 1100, 1900 und 2024", "im Jahr elfhundert, eintausendneunhundert und zweitausendvierundzwanzig"),
+        # Without a cue a four-digit number may be a quantity, so it stays a cardinal.
+        ("Die Mauer fiel 1989.", "Die Mauer fiel eintausendneunhundertneunundachtzig."),
+        ("Das kostet 1500 Euro.", "Das kostet eintausendfünfhundert Euro."),
+        ("0 und 1", "null und eins"),
+        ("11, 12, 16 und 17", "elf, zwölf, sechzehn und siebzehn"),
+        ("21, 30 und 99", "einundzwanzig, dreißig und neunundneunzig"),
+        ("100, 101 und 121", "einhundert, einhunderteins und einhunderteinundzwanzig"),
+        ("1000, 1001 und 1100", "eintausend, eintausendeins und eintausendeinhundert"),
+        ("21.000 und 101.000", "einundzwanzigtausend und einhunderteintausend"),
+        ("1.000.000 und 2.000.000", "eine Million und zwei Millionen"),
+        ("1.200.001", "eine Million zweihunderttausendeins"),
+        ("1.000.000.000 und 2.000.000.000", "eine Milliarde und zwei Milliarden"),
+        ("1.234.567", "eine Million zweihundertvierunddreißigtausendfünfhundertsiebenundsechzig"),
+        ("1 234", "eintausendzweihundertvierunddreißig"),
+        ("3,14 und 0,5", "drei Komma eins vier und null Komma fünf"),
+        ("1.234,56", "eintausendzweihundertvierunddreißig Komma fünf sechs"),
+        ("-5 Grad", "minus fünf Grad"),
+        ("−5 Grad", "minus fünf Grad"),
+        ("5-10", "fünf-zehn"),
+        ("Version 3.5", "Version drei Punkt fünf"),
+        ("1,2,3", "eins, zwei, drei"),
+        ("030 123 456", "null drei null einhundertdreiundzwanzig vierhundertsechsundfünfzig"),
+        ("1234567890123", "eins zwei drei vier fünf sechs sieben acht neun null eins zwei drei"),
+        ("A4", "A vier"),
+    ],
+)
+def test_german_number_spelling(text, expected):
+    from speech_to_speech.TTS.number_spelling import spell_numbers
+
+    assert spell_numbers(text, "german") == expected
+
+
+@pytest.mark.parametrize(
+    "value, language, expected",
+    [
+        (
+            999_999_999_999,
+            "spanish",
+            "novecientos noventa y nueve mil novecientos noventa y nueve millones"
+            " novecientos noventa y nueve mil novecientos noventa y nueve",
+        ),
+        (
+            999_999_999_999,
+            "german",
+            "neunhundertneunundneunzig Milliarden neunhundertneunundneunzig Millionen"
+            " neunhundertneunundneunzigtausendneunhundertneunundneunzig",
+        ),
+        (10**12, "spanish", "uno " + " ".join(["cero"] * 12)),
+        (10**12, "german", "eins " + " ".join(["null"] * 12)),
+        (10**30 + 7, "german_24l", "eins " + " ".join(["null"] * 29) + " sieben"),
+    ],
+)
+def test_number_to_words_handles_any_non_negative_integer_in_spanish_and_german(value, language, expected):
+    from speech_to_speech.TTS.number_spelling import number_to_words
+
+    assert number_to_words(value, language) == expected
+
+
+@pytest.mark.parametrize(
+    "text, language",
+    [
+        ("It costs 23 dollars and 99 cents in 1969.", "english"),
+        ("It costs 23 dollars and 99 cents in 1969.", "english_2026-04_24l"),
+        ("Il y a 3,5 millions d'habitants.", "french_24l"),
+        ("No hay ninguna cifra aquí, ¿verdad?", "spanish"),
+        ("Hier steht keine Zahl. Wirklich nicht!", "german"),
+        ("", "spanish"),
+    ],
+)
+def test_number_spelling_leaves_other_languages_and_digit_free_text_unchanged(text, language):
+    from speech_to_speech.TTS.number_spelling import spell_numbers
+
+    assert spell_numbers(text, language) is text
+
+
+@pytest.mark.parametrize(
+    "language, text, expected",
+    [
+        ("spanish", "Llegó en 1969.", "Llegó en mil novecientos sesenta y nueve."),
+        ("spanish_24l", "Son 3,3 millones.", "Son tres coma tres millones."),
+        ("german", "Etwa 1,5 Millionen.", "Etwa eins Komma fünf Millionen."),
+        ("german_24l", "Im Jahr 1989.", "Im Jahr neunzehnhundertneunundachtzig."),
+        ("english", "It was 1969, at 3.5 percent.", "It was 1969, at 3.5 percent."),
+        ("french", "C'était en 1969.", "C'était en 1969."),
+        (None, "It was 1969.", "It was 1969."),
+    ],
+)
+def test_pocket_spells_numbers_before_synthesis_only_for_spanish_and_german(language, text, expected):
+    import torch
+
+    from speech_to_speech.pipeline.messages import TTSInput
+
+    handler, _ = _farsi_handler()
+    handler.phonemizer = None
+    if language is not None:
+        handler.language = language
+    synthesized = []
+
+    def stream(voice_state, text, **kwargs):
+        synthesized.append((voice_state, text, kwargs))
+        return iter([torch.full((2400,), 0.1)])
+
+    handler.model.generate_audio_stream = stream
+    assert list(handler.process(TTSInput(text=text)))
+    assert synthesized == [("voice", expected, {"max_tokens": 3, "copy_state": True})]
+
+
+def test_farsi_path_ignores_number_spelling_language():
+    handler, calls = _farsi_handler()
+    handler.language = "spanish"
+    converted = []
+    handler.phonemizer = lambda text: converted.append(text) or "salAm"
+    list(handler._generate_audio("تا سال 2030", None))
+    assert converted == ["تا سال دو هزار و سی"]
+    assert len(calls) == 1
