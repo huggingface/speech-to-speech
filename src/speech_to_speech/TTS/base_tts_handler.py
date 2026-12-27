@@ -76,7 +76,13 @@ class BaseTTSHandler(BaseHandler[TTSIn, TTSOut]):
                     timer = self._active_timer
                     e2e_s = timer.commit() if timer is not None else None
                     self._on_first_audio_committed(tts_input, timer, e2e_s)
+                elif self._is_stale(process_generation, tts_input):
+                    # The response was interrupted while the backend produced this block.
+                    return
                 yield leveler.process(output) if leveler is not None else output
+                # Advancing the iterator can start another blocking model call.
+                if self._is_stale(process_generation, tts_input):
+                    return
         finally:
             close = getattr(gen, "close", None)
             if close is not None:
