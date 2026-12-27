@@ -12,7 +12,9 @@ from openai.types.realtime import ResponseCreateEvent
 
 from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.pipeline.events import (
+    AssistantOutputEvent,
     AudioInputCompletedEvent,
+    ResponseFailedEvent,
     SpeechStartedEvent,
     SpeechStoppedEvent,
     TranscriptionCompletedEvent,
@@ -41,6 +43,106 @@ def _update(service, conn_id, **turn_detection):
     )
     assert event is not None
     assert service.handle_session_update(conn_id, event) is None
+
+
+def _set_output_modalities(service, conn_id, field, modalities):
+    event = service.parse_client_event({"type": "session.update", "session": {"type": "realtime", field: modalities}})
+    assert service.handle_session_update(conn_id, event) is None
+
+
+@pytest.mark.parametrize(
+    "session_field, session_modality, response, expected",
+    [
+        ("output_modalities", "text", None, "text"),
+        ("output_modalities", "text", {}, "text"),
+        ("output_modalities", "audio", {}, "audio"),
+        ("output_modalities", "text", {"output_modalities": []}, "audio"),
+        ("output_modalities", "text", {"output_modalities": ["audio"]}, "audio"),
+        ("output_modalities", "audio", {"output_modalities": ["text"]}, "text"),
+        ("modalities", "text", {}, "text"),
+        ("output_modalities", "text", {"modalities": ["audio"]}, "audio"),
+        ("output_modalities", "audio", {"modalities": ["text"]}, "text"),
+    ],
+)
+def test_response_create_inherits_session_output_modalities(
+    service, conn_id, text_prompt_queue, session_field, session_modality, response, expected
+):
+    _set_output_modalities(service, conn_id, session_field, [session_modality])
+    event = service.parse_client_event(
+        {"type": "response.create", **({"response": response} if response is not None else {})}
+    )
+    created = service.handle_response_create(conn_id, event)
+    assert created.response.output_modalities == [expected]
+    request = text_prompt_queue.get_nowait()
+    assert request.response.output_modalities == ([] if response == {"output_modalities": []} else [expected])
+
+
+@pytest.mark.parametrize("direct_audio", [False, True])
+def test_automatic_response_uses_output_modalities_from_queue_time(service, conn_id, text_prompt_queue, direct_audio):
+    _set_output_modalities(service, conn_id, "output_modalities", ["text"])
+    event = (
+        AudioInputCompletedEvent(audio=np.zeros(1600, dtype=np.float32), audio_duration_s=0.1)
+        if direct_audio
+        else TranscriptionCompletedEvent(transcript="hello")
+    )
+    service.dispatch_pipeline_event(conn_id, event)
+    request = text_prompt_queue.get_nowait()
+    assert request.response is not None and request.response.output_modalities == ["text"]
+
+    _set_output_modalities(service, conn_id, "output_modalities", ["audio"])
+    events = service.dispatch_pipeline_event(
+        conn_id, AssistantOutputEvent(text="Hello", response_key=request.response_key)
+    )
+    created = next(event for event in events if event.type == "response.created")
+    assert created.response.output_modalities == ["text"]
+    assert events[-1].type == "response.output_text.delta"
+    assert service.finish_response(conn_id, response_key=request.response_key)[-1].response.output_modalities == [
+        "text"
+    ]
+
+
+def test_failed_automatic_response_reports_inherited_output_modalities(service, conn_id, text_prompt_queue):
+    _set_output_modalities(service, conn_id, "output_modalities", ["text"])
+    service.dispatch_pipeline_event(conn_id, TranscriptionCompletedEvent(transcript="hello"))
+    request = text_prompt_queue.get_nowait()
+    events = service.dispatch_pipeline_event(conn_id, ResponseFailedEvent(response_key=request.response_key))
+    created = next(event for event in events if event.type == "response.created")
+    assert created.response.output_modalities == ["text"]
+    assert events[-1].type == "error"
+    done = service.finish_response(conn_id, response_key=request.response_key)[-1]
+    assert done.response.status == "failed"
+    assert done.response.output_modalities == ["text"]
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_tool_followup_prefetch_uses_session_output_modalities(service, conn_id, text_prompt_queue, override):
+    _set_output_modalities(service, conn_id, "output_modalities", ["text"])
+    state = service._state(conn_id)
+    state.generation_done_tool_calls["origin"] = {"call"}
+    assert service.response.maybe_start_tool_followup_prefetch(conn_id)
+    prefetch = text_prompt_queue.get_nowait()
+    assert prefetch.response is not None and prefetch.response.output_modalities == ["text"]
+
+    response = {"metadata": {"trace": "test"}}
+    if override:
+        response["output_modalities"] = ["audio"]
+    event = service.parse_client_event({"type": "response.create", "response": response})
+    created = service.handle_response_create(conn_id, event)
+    assert created.response.output_modalities == (["audio"] if override else ["text"])
+    assert created.response.metadata == {"trace": "test"}
+    if override:
+        replacement = text_prompt_queue.get_nowait()
+        assert replacement.response_key != prefetch.response_key
+        assert replacement.response.output_modalities == ["audio"]
+    else:
+        assert state.current_response_key == prefetch.response_key
+        assert text_prompt_queue.empty()
+
+
+def test_invalid_legacy_output_modalities_cannot_override_session(service, conn_id):
+    _set_output_modalities(service, conn_id, "output_modalities", ["text"])
+    assert service.parse_client_event({"type": "response.create", "response": {"modalities": ["image"]}}) is None
+    assert service.build_session_updated(conn_id).session.output_modalities == ["text"]
 
 
 @pytest.mark.parametrize("kind", ["server_vad", "semantic_vad", "dict"])
