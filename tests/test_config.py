@@ -195,6 +195,15 @@ def test_literal_values_and_paths(document, monkeypatch, tmp_path):
     assert stage["stt"].settings["openai_stt_base_url"] == "https://example.com/v1"
 
 
+@pytest.mark.parametrize("backend, field", [("drama3", "drama3_ref_audio"), ("irodori", "irodori_ref_audio")])
+def test_reference_audio_resolves_from_the_yaml_directory(document, monkeypatch, tmp_path, backend, field):
+    document.data["blocks"]["tts"] = {"kind": "tts", "backend": backend, "settings": {field: "voices/me.wav"}}
+    monkeypatch.chdir(tmp_path.parent)
+    stage = resolve_config(document, environ={}).pipelines["primary"].stages["tts"]
+    assert stage.settings[field] == str(document.path.parent / "voices/me.wav")
+    assert stage.selection.config["ref_audio"] == stage.settings[field]
+
+
 def test_bypass_and_capabilities(document):
     document.data["blocks"]["stt"]["backend"] = "none"
     validate_config(document)
