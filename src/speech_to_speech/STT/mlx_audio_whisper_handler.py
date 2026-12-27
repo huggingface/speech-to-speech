@@ -136,8 +136,10 @@ class MLXAudioWhisperSTTHandler(BaseSTTHandler):
         assert isinstance(vad_audio.audio, np.ndarray), "Audio must be a numpy array"
         audio_input = vad_audio.audio.astype(np.float32)
 
-        # Prepare generation kwargs - only pass valid parameters
-        gen_kwargs = {}
+        # Copy decoding options; the handler owns language policy and single-result mode.
+        gen_kwargs = {"verbose": False, **self.gen_kwargs}
+        gen_kwargs.pop("language", None)
+        gen_kwargs.pop("stream", None)
 
         # Add language if specified
         selected = vad_audio.runtime_config.selected_language if vad_audio.runtime_config else None
@@ -151,7 +153,7 @@ class MLXAudioWhisperSTTHandler(BaseSTTHandler):
             # "Completed handler provided after commit call". Every other MLX path in the
             # pipeline serializes through this lock; this one must too.
             with MLXLockContext(handler_name=self.__class__.__name__):
-                result = self.model.generate(audio_input, verbose=False, **gen_kwargs)
+                result = self.model.generate(audio_input, **gen_kwargs)
 
             # Extract text from result
             pred_text = result.text.strip() if hasattr(result, "text") else str(result).strip()
