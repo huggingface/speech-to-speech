@@ -16,9 +16,11 @@ if TYPE_CHECKING:
 def audio_to_wav_base64(audio: np.ndarray, sample_rate: int) -> str:
     """Encode a mono 16-bit WAV payload without touching the filesystem."""
     audio_array = np.asarray(audio)
+    # Averaging channels promotes integer PCM to float without normalizing it.
+    normalized = np.issubdtype(audio_array.dtype, np.floating)
     if audio_array.ndim > 1:
         audio_array = np.mean(audio_array, axis=1)
-    if np.issubdtype(audio_array.dtype, np.floating):
+    if normalized:
         pcm = (np.clip(audio_array, -1.0, 1.0) * 32767.0).astype("<i2")
     else:
         pcm = np.clip(audio_array, -32768, 32767).astype("<i2")
