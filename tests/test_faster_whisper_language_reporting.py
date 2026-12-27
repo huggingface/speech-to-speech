@@ -22,14 +22,19 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from queue import Queue
 
 import numpy as np
 import pytest
 from openai.types.realtime import RealtimeSessionCreateRequest
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
+from speech_to_speech.api.openai_realtime.service import RealtimeService
 from speech_to_speech.LLM.utils import resolve_auto_language
+from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
 from speech_to_speech.pipeline.messages import Transcription, VADAudio
+from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
+from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 
 
 class FakeInfo:
@@ -211,12 +216,49 @@ def test_missing_detection_falls_back_to_request(handler_module, requested, info
     assert run(handler)[0].language_code == expected
 
 
-@pytest.mark.parametrize("language", ["auto", "en"])
-def test_empty_transcription_still_yields_nothing(handler_module, language):
-    """Pre-existing behaviour: silence produces no Transcription at all."""
-    handler = make_handler(handler_module, language=language, segments=[FakeSegment("   ")])
+@pytest.mark.parametrize("segments", [[], [FakeSegment("   ")]], ids=["no-segments", "blank-segment"])
+def test_empty_transcription_yields_only_an_empty_final(handler_module, segments):
+    handler = make_handler(handler_module, segments=segments)
+    progressive = vad_audio()
+    progressive.mode = "progressive"
 
-    assert run(handler) == []
+    assert list(handler.process(progressive)) == []
+    [final] = run(handler)
+    assert isinstance(final, Transcription)
+    assert (final.text, final.turn_id, final.turn_revision) == ("", "turn_1", 1)
+
+
+def test_empty_transcription_closes_the_realtime_input_item(handler_module):
+    """A cough must not leave the client waiting for the end of the user's turn."""
+    tracker = SpeculativeTurnTracker()
+    prompts: Queue = Queue()
+    service = RealtimeService(text_prompt_queue=prompts, speculative_turns=tracker)
+    conn_id = service.register()
+    pipeline_events: Queue = Queue()
+    notifier = object.__new__(TranscriptionNotifier)
+    notifier.setup(text_output_queue=pipeline_events)
+    handler = make_handler(handler_module, segments=[])
+
+    turn_id, revision = tracker.start_turn()
+    turn = {"turn_id": turn_id, "turn_revision": revision}
+    pipeline_events.put(SpeechStartedEvent(**turn))
+    pipeline_events.put(SpeechStoppedEvent(duration_s=1.0, audio_end_ms=1000, **turn))
+    for output in handler.process(VADAudio(audio=np.zeros(16000, dtype=np.float32), **turn)):
+        list(notifier.process(output))
+    sent = []
+    while not pipeline_events.empty():
+        sent.extend(service.dispatch_pipeline_event(conn_id, pipeline_events.get_nowait()))
+
+    assert [event.type for event in sent] == [
+        "input_audio_buffer.speech_started",
+        "input_audio_buffer.speech_stopped",
+        "input_audio_buffer.committed",
+        "conversation.item.created",
+        "conversation.item.input_audio_transcription.completed",
+    ]
+    assert sent[-1].transcript == ""
+    assert prompts.empty()  # Nothing was said, so nothing is answered.
+    service.unregister(conn_id)
 
 
 def test_segment_text_is_joined_and_stripped(handler_module):
