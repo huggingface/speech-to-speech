@@ -24,6 +24,7 @@ from openai.types.chat.chat_completion_named_tool_choice_param import Function a
 from openai.types.realtime.realtime_conversation_item_assistant_message import (
     Content as AssistantContent,
 )
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.shared_params import FunctionDefinition
 
@@ -37,7 +38,7 @@ from speech_to_speech.LLM.base_openai_compatible_language_model import (
     ToolCall,
     Usage,
 )
-from speech_to_speech.LLM.chat import Chat, frame_system_message, merge_user_content
+from speech_to_speech.LLM.chat import Chat, frame_system_message, make_system_message, merge_user_content
 from speech_to_speech.LLM.compaction_prompt import CompactGenerateFn
 from speech_to_speech.utils.utils import _generate_id
 
@@ -449,6 +450,18 @@ class ChatCompletionsApiModelHandler(BaseOpenAICompatibleHandler):
         reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         return _build_chat_optional_kwargs(req_tools, req_tool_choice, reasoning_effort)
+
+    def _add_response_instructions_after_reply(self, chat: Chat, response: RealtimeResponseCreateParams | None) -> None:
+        # llama.cpp continues a request that ends on an assistant message as a
+        # prefill. A response.create with instructions and no new input would
+        # extend the previous, finished reply, often with nothing (#724). Send
+        # the instructions after that reply too, where a system item sent at
+        # this point of the conversation would go.
+        if response is None or not response.instructions:
+            return
+        messages = chat.to_transformers_chat(allow_mid_history_system_role=True)
+        if messages and messages[-1]["role"] == "assistant" and not messages[-1].get("tool_calls"):
+            chat.add_item(make_system_message(response.instructions))
 
     def _request(self, api_input: list[dict[str, Any]], optional_kwargs: dict[str, Any], *, client: Any = None) -> Any:
         return _request_chat_completions(

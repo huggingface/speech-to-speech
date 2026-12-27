@@ -63,6 +63,8 @@ class _Provider:
         self.cancelled_request_started = Event()
         self.release_cancelled_request = Event()
         self.retry_chunks = [_chunk(content="Ready."), _chunk(finish_reason="stop")]
+        # llama.cpp's default: a request ending on an assistant message continues it.
+        self.prefill_final_assistant = False
 
     def with_options(self, **_kwargs):
         return self
@@ -83,6 +85,9 @@ class _Provider:
         system_prompt = kwargs["messages"][0]["content"]
         if CANCELLED_INSTRUCTIONS in system_prompt:
             return _Stream(self._cancelled_stream())
+        if self.prefill_final_assistant and kwargs["messages"][-1]["role"] == "assistant":
+            # That reply is finished, so continuing it adds nothing.
+            return _Stream([_chunk(finish_reason="stop")])
         if RETRY_INSTRUCTIONS in system_prompt:
             return _Stream(self.retry_chunks)
         if kwargs.get("tool_choice") == "required":
@@ -223,7 +228,9 @@ def test_retry_after_early_cancel_speaks_and_ignores_the_cancelled_request(chain
     assert RETRY_INSTRUCTIONS in retry_request["messages"][0]["content"]
     assert retry_request["tool_choice"] == "auto"
     # The cancelled attempt must leave the retry's conversation untouched.
-    assert retry_request["messages"][1:] == cancelled_request["messages"][1:]
+    assert retry_request["messages"][1:-1] == cancelled_request["messages"][1:-1]
+    assert cancelled_request["messages"][-1] == {"role": "system", "content": CANCELLED_INSTRUCTIONS}
+    assert retry_request["messages"][-1] == {"role": "system", "content": RETRY_INSTRUCTIONS}
     assert EMPTY_COMPLETION_LOG not in caplog.text
 
 
@@ -242,7 +249,38 @@ def test_provider_with_nothing_to_say_is_completed_and_logged(chain, caplog):
     messages = [record.getMessage() for record in caplog.records if EMPTY_COMPLETION_LOG in record.getMessage()]
     assert len(messages) == 1
     assert "finish_reason=stop" in messages[0]
-    assert "last_item=assistant" in messages[0]
+    assert "last_item=system" in messages[0]
     assert "tool_choice=auto" in messages[0]
     assert "tools=1" in messages[0]
     assert RETRY_INSTRUCTIONS not in messages[0]
+
+
+def test_retry_after_a_finished_reply_is_answered_by_a_prefilling_server(chain, caplog):
+    """A request ending on the last reply makes llama.cpp continue that reply (#724)."""
+    app, provider = chain
+    provider.prefill_final_assistant = True
+    with caplog.at_level(logging.WARNING), TestClient(app) as client:
+        with client.websocket_connect("/v1/realtime") as ws:
+            ws.receive_json()
+            _complete_tool_exchange(ws)
+            _, _, retry_events = _cancel_early_and_retry(ws, provider)
+            retry_request = provider.requests[-1]
+            _add_item(ws, {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Thanks."}]})
+            _create_response(ws)
+
+    retry = retry_events[-1]["response"]
+    assert retry["status"] == "completed"
+    assert [part["transcript"] for item in retry["output"] for part in item["content"]] == ["Ready."]
+    assert [message["role"] for message in retry_request["messages"][-2:]] == ["assistant", "system"]
+    assert EMPTY_COMPLETION_LOG not in caplog.text
+    # The instructions were for that response only and stay out of the history.
+    next_request = provider.requests[-1]
+    assert [message["role"] for message in next_request["messages"]] == [
+        "user",
+        "assistant",
+        "tool",
+        "assistant",
+        "assistant",
+        "user",
+    ]
+    assert next_request["messages"][-2]["content"] == "Ready."
