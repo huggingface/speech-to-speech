@@ -622,6 +622,43 @@ class TestHandleSessionUpdate:
         assert runtime_config.session.instructions == "Be concise"
         assert runtime_config.session.audio.output.voice == "echo"  # preserved from first update
 
+    @pytest.mark.parametrize("threshold", [-0.1, 1.5, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_vad_threshold_preserves_session(self, service, conn_id, runtime_config, threshold):
+        def update(value, **fields):
+            return self._make_update(
+                audio={"input": {"turn_detection": {"type": "server_vad", "threshold": value}}},
+                **fields,
+            )
+
+        assert service.handle_session_update(conn_id, update(0.6)) is None
+        before = runtime_config.session.model_copy(deep=True)
+
+        error = service.handle_session_update(conn_id, update(threshold, instructions="replacement"))
+
+        assert isinstance(error, RealtimeErrorEvent)
+        assert error.error.type == "invalid_request_error"
+        assert runtime_config.session == before
+
+    @pytest.mark.parametrize("threshold", [0, 0.0, 1, 1.0])
+    def test_valid_boundary_vad_thresholds_accepted(self, service, conn_id, runtime_config, threshold):
+        evt = self._make_update(
+            audio={"input": {"turn_detection": {"type": "server_vad", "threshold": threshold}}},
+        )
+        assert service.handle_session_update(conn_id, evt) is None
+        assert runtime_config.session.audio.input.turn_detection.threshold == float(threshold)
+
+    def test_omitted_vad_threshold_preserves_prior_or_server_default(self, service, conn_id, runtime_config):
+        omitted = self._make_update(audio={"input": {"turn_detection": {"type": "server_vad"}}})
+        assert service.handle_session_update(conn_id, omitted) is None
+        assert runtime_config.session.audio.input.turn_detection.threshold is None
+
+        override = self._make_update(audio={"input": {"turn_detection": {"type": "server_vad", "threshold": 0.6}}})
+        assert service.handle_session_update(conn_id, override) is None
+        assert runtime_config.session.audio.input.turn_detection.threshold == 0.6
+
+        assert service.handle_session_update(conn_id, omitted) is None
+        assert runtime_config.session.audio.input.turn_detection.threshold == 0.6
+
 
 # ===================================================================
 # Conversation item create

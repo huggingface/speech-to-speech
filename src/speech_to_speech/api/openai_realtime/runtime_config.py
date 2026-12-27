@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 from openai.types.realtime import RealtimeSessionCreateRequest
@@ -54,6 +55,27 @@ def _turn_detection_value(td: Any, name: str) -> Any:
     if td is None:
         return None
     return td.get(name) if isinstance(td, dict) else getattr(td, name, None)
+
+
+def validate_vad_threshold(params: Any) -> str | None:
+    """Return an error message when ``turn_detection.threshold`` is outside ``[0, 1]``."""
+    td = _turn_detection_of(params)
+    if td is None:
+        return None
+    td_type = _turn_detection_value(td, "type")
+    if td_type is not None and td_type != "server_vad":
+        return None
+    threshold = _turn_detection_value(td, "threshold")
+    if threshold is None:
+        return None
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not math.isfinite(threshold)
+        or not 0.0 <= threshold <= 1.0
+    ):
+        return "turn_detection.threshold must be a finite number between 0 and 1."
+    return None
 
 
 def validate_false_interruption(params: Any, *, transcribes_speech: bool = True) -> str | None:
