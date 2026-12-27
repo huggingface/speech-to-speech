@@ -497,12 +497,18 @@ def test_openai_realtime_session_disables_remote_turn_detection(model, language,
     [
         ("wss://api.openai.com/v1", None, "environment-key"),
         ("https://api.openai.com/v1", None, "environment-key"),
+        ("https://API.OPENAI.COM/v1", None, "environment-key"),
+        ("https://api.openai.com:443/v1", None, "environment-key"),
         (" https://api.openai.com/v1/ ", None, "environment-key"),
         ("https://api.openai.com/v1/realtime?intent=transcription", None, "environment-key"),
         ("https://api.openai.com/v1", "explicit-key", "explicit-key"),
         ("https://api.openai.com/v1", "", None),
         ("https://transcription.example/v1", None, None),
         ("https://api.openai.com@transcription.example/v1", None, None),
+        ("https://user@api.openai.com/v1", None, None),
+        ("http://api.openai.com/v1", None, None),
+        ("https://api.openai.com:8443/v1", None, None),
+        ("https://api.openai.com/other", None, None),
     ],
 )
 def test_openai_realtime_resolves_auth_after_endpoint_normalization(
@@ -524,7 +530,9 @@ def test_openai_realtime_resolves_auth_after_endpoint_normalization(
         expected_headers = {"Authorization": f"Bearer {expected_key}"} if expected_key else {}
         assert options["headers"] == expected_headers
         if expected_key == "environment-key":
-            assert endpoint.split("?", 1)[0] == "wss://api.openai.com/v1/realtime"
+            split = urlsplit(endpoint)
+            assert (split.scheme, split.hostname, split.path) == ("wss", "api.openai.com", "/v1/realtime")
+            assert split.port in (None, 443)
     finally:
         handler.cleanup()
 
