@@ -388,6 +388,9 @@ def _release_session(unit: PipelineUnit, session_id: str) -> None:
     # connection state is still registered, and drop the per-session held item
     # so SESSION_END can drain.
     try:
+        # If disconnect cancelled the response.created send, late usage and
+        # audio terminals must no longer wait for it ahead of SESSION_END.
+        unit.service._state(session_id).response_created_pending_key = None
         unit.service.response.drop_suspended(session_id)
         unit.service.close_pending_responses(session_id)
     except KeyError:
