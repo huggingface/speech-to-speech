@@ -395,6 +395,10 @@ class AudioHandler(RealtimeBaseHandler):
                 message="Input audio buffer is empty, nothing to commit.",
                 _type="input_audio_buffer_commit_empty",
             )
+        if st.audio_remainder:
+            # The VAD needs a full frame. Don't carry committed samples into the next buffer.
+            chunks.append(st.audio_remainder.ljust(CHUNK_SIZE_BYTES, b"\x00"))
+            st.audio_remainder = b""
         st.input_audio_resampler = None
         st.input_audio_resampler_rate = None
         st.audio_buffer_has_data = False

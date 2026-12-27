@@ -50,6 +50,7 @@ from openai.types.realtime.conversation_item import (
     RealtimeConversationItemUserMessage,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection import ServerVad
+from scipy.signal import resample_poly
 
 from speech_to_speech.api.openai_realtime.service import (
     CHUNK_SIZE_BYTES,
@@ -1304,6 +1305,29 @@ class TestHandleAudioCommit:
         assert chunks == []
         assert err is None
         assert service._state(conn_id).audio_buffer_has_data is False
+
+    @pytest.mark.parametrize("rate", [16000, 24000])
+    def test_commit_pads_partial_chunk_without_leaking_into_next_buffer(self, service, conn_id, rate):
+        # 150 ms becomes 2400 samples at 16 kHz, leaving 352 after four full chunks.
+        samples = np.full(rate * 150 // 1000, 1000, dtype="<i2")
+        chunks = service.append_pcm(conn_id, samples.tobytes(), rate)
+        tail, err = service.handle_audio_commit(conn_id)
+
+        assert err is None
+        expected = np.round(resample_poly(samples.astype(np.float64), 16000, rate)).astype("<i2")
+        assert len(tail) == 1
+        assert b"".join(chunks + tail) == expected.tobytes().ljust(5 * CHUNK_SIZE_BYTES, b"\x00")
+
+        silence = bytes(CHUNK_SIZE_BYTES)
+        assert service.append_pcm(conn_id, silence, 16000) == [silence]
+
+    def test_short_commit_keeps_partial_chunk_for_retry(self, service, conn_id):
+        half = b"\x01\x00" * 256
+        assert service.append_pcm(conn_id, half, 16000) == []
+        chunks, err = service.handle_audio_commit(conn_id)
+        assert chunks == []
+        assert err.error.type == "input_audio_buffer_commit_empty"
+        assert service.append_pcm(conn_id, half, 16000) == [half + half]
 
     def test_commit_empty_buffer(self, service, conn_id):
         chunks, err = service.handle_audio_commit(conn_id)
