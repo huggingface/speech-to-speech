@@ -56,6 +56,16 @@ class SpeechStoppedEvent(PipelineEvent):
     discarded: bool = Field(default=False, exclude=True)
 
 
+class InputAudioCommittedEvent(PipelineEvent):
+    """The client committed its audio buffer as one turn, without turn detection."""
+
+    type: Literal["input_audio_committed"] = "input_audio_committed"
+    commit_index: int
+    duration_s: float = 0.0
+    turn_id: str | None = None
+    turn_revision: int | None = None
+
+
 # ── Transcription events (TranscriptionNotifier) ─────────────────────
 
 

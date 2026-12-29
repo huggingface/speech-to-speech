@@ -148,11 +148,28 @@ class RuntimeConfig(BaseModel):
         return v
 
     @property
+    def manual_turn_detection(self) -> bool:
+        """Whether the client ends input turns itself with ``input_audio_buffer.commit``.
+
+        Only an explicit ``turn_detection: null`` selects this. A session that
+        never set the field keeps the server's voice activity detection.
+        """
+        audio_input = self.session.audio.input if self.session.audio is not None else None
+        return (
+            audio_input is not None
+            and audio_input.turn_detection is None
+            and "turn_detection" in audio_input.model_fields_set
+        )
+
+    @property
     def create_response_enabled(self) -> bool:
         """Whether finalized speech should automatically schedule generation.
 
         Preserve the existing automatic default when the flag is omitted.
+        Without turn detection only ``response.create`` starts a response.
         """
+        if self.manual_turn_detection:
+            return False
         assert self.session.audio is not None and self.session.audio.input is not None
         td = self.session.audio.input.turn_detection
         value = td.get("create_response") if isinstance(td, dict) else getattr(td, "create_response", None)
@@ -164,8 +181,11 @@ class RuntimeConfig(BaseModel):
 
         Reads 'turn_detection.interrupt_response' from the session config,
         handling both Pydantic models ('ServerVad') and plain dicts.
-        Defaults to 'True' (OpenAI API default).
+        Defaults to 'True' (OpenAI API default). Without turn detection no
+        speech is detected, so nothing interrupts a response.
         """
+        if self.manual_turn_detection:
+            return False
         assert self.session.audio is not None and self.session.audio.input is not None
         td = self.session.audio.input.turn_detection
         if td is None:

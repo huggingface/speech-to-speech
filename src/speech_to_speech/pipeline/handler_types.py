@@ -15,10 +15,12 @@ import numpy as np
 
 from speech_to_speech.pipeline.messages import (
     AudioOutput,
+    CommittedInputAudio,
     EndOfResponse,
     GenerateResponseRequest,
     LLMResponseChunk,
     PartialTranscription,
+    SpeechDetectionDisabled,
     TTSInput,
     TokenUsage,
     Transcription,
@@ -29,7 +31,7 @@ from speech_to_speech.pipeline.messages import (
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 
 # ── VAD stage ─────────────────────────────────────────────────────────
-VADIn: TypeAlias = bytes | tuple[bytes, RuntimeConfig]
+VADIn: TypeAlias = bytes | tuple[bytes, RuntimeConfig] | CommittedInputAudio | SpeechDetectionDisabled
 VADOut: TypeAlias = VADAudio
 
 # ── STT stage ─────────────────────────────────────────────────────────
