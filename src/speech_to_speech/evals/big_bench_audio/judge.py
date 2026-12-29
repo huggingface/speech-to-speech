@@ -59,7 +59,10 @@ def _normalize_reply(category: str, text: str) -> Optional[str]:
     if spec is not None and spec.kind == "integer":
         digits = "".join(char for char in cleaned if char.isdigit())
         return digits or None
-    return cleaned.lower()
+    label = cleaned.lower()
+    if spec is not None and spec.kind == "choice" and label not in spec.labels:
+        return None
+    return label
 
 
 async def judge_results(results: list[ItemResult], config: JudgeConfig) -> None:
