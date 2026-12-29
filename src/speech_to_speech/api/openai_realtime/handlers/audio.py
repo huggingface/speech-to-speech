@@ -410,14 +410,13 @@ class AudioHandler(RealtimeBaseHandler):
         st.uncommitted_audio = bytearray()
         st.uncommitted_audio_truncated = False
 
-    def handle_audio_clear(self, conn_id: str) -> InputAudioBufferClearedEvent | RealtimeErrorEvent:
-        """Drop the audio the client has not committed yet."""
-        if not self._state(conn_id).runtime_config.manual_turn_detection:
-            # The VAD has already consumed the audio, so there is no buffer to clear.
-            return self.make_error(
-                message="input_audio_buffer.clear is only supported when turn_detection is null.",
-                _type="invalid_request_error",
-            )
+    def handle_audio_clear(self, conn_id: str) -> InputAudioBufferClearedEvent:
+        """Drop the audio the client has not committed yet.
+
+        With server VAD this is only the partial chunk kept here; the router
+        drops the chunks still waiting for the VAD. Speech the VAD has already
+        started on is not discarded, as it may already be a turn.
+        """
         self.reset_input_buffer(conn_id)
         return InputAudioBufferClearedEvent(type="input_audio_buffer.cleared", event_id=self._next_event_id())
 

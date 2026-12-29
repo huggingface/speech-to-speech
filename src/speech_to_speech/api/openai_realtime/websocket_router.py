@@ -215,6 +215,11 @@ def _discard_obsolete_response_key(unit: PipelineUnit, session_id: str, response
     logger.debug("Pipeline %d: discarded obsolete response %s output", unit.index, response_key)
 
 
+def _is_input_audio_chunk(item: object) -> bool:
+    """Tell an appended audio chunk on its way to the VAD from other input items."""
+    return isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], bytes)
+
+
 def _flush_queue(
     q: Queue[QItem],
     *,
@@ -631,6 +636,9 @@ async def _dispatch_client_event(
             unit.input_queue.put(service.take_committed_audio(session_id))
 
     elif isinstance(event, InputAudioBufferClearEvent):
+        # With server VAD, appended audio the VAD has not read yet is still
+        # buffered here, so it is dropped too. Control messages stay.
+        _flush_queue(unit.input_queue, preserve=lambda item: not _is_input_audio_chunk(item))
         await send_correlated([service.handle_audio_clear(session_id)])
 
     elif isinstance(event, OutputAudioBufferClearEvent):

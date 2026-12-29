@@ -16,6 +16,7 @@ import pytest
 import torch
 from starlette.testclient import TestClient
 
+import speech_to_speech.api.openai_realtime.websocket_router as router_module
 from speech_to_speech.api.openai_realtime.handlers import audio as audio_module
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.api.openai_realtime.service import CHUNK_SIZE_BYTES, RealtimeService
@@ -142,10 +143,40 @@ def test_clear_drops_uncommitted_audio(service, conn_id):
     assert error.error.type == "input_audio_buffer_commit_empty"
 
 
-def test_clear_is_refused_with_server_vad(service, conn_id):
+def test_clear_is_accepted_with_server_vad(service, conn_id):
+    # Open WebUI sends clear on mute with server VAD and ends the call on an error (#1030).
     service.append_pcm(conn_id, _pcm(700), 16000)
-    assert service.handle_audio_clear(conn_id).type == "error"
-    assert service._state(conn_id).audio_buffer_has_data
+    cleared = service.handle_audio_clear(conn_id)
+    assert cleared.type == "input_audio_buffer.cleared"
+    assert_openai_schema([cleared])
+    st = service._state(conn_id)
+    assert st.audio_remainder == b""
+    assert not st.audio_buffer_has_data
+
+
+async def test_clear_with_server_vad_drops_audio_the_vad_has_not_read():
+    unit = make_pipeline_unit()
+    conn_id = unit.service.register()
+    rt_cfg = unit.service._state(conn_id).runtime_config
+    committed = CommittedInputAudio(audio=_pcm(512), commit_index=1, runtime_config=rt_cfg)
+    unit.input_queue.put((_pcm(512), rt_cfg))
+    unit.input_queue.put(committed)
+    unit.input_queue.put((_pcm(512), rt_cfg))
+    sent = []
+
+    class _Transport:
+        kind = "websocket"
+
+        async def send_events(self, events):
+            sent.extend(events)
+
+    await router_module._dispatch_client_event(
+        unit, conn_id, {"type": "input_audio_buffer.clear"}, _Transport(), transport_kind="websocket"
+    )
+
+    assert [event.type for event in sent] == ["input_audio_buffer.cleared"]
+    assert unit.input_queue.get_nowait() is committed
+    assert unit.input_queue.empty()
 
 
 def test_uncommitted_audio_keeps_only_the_newest(service, conn_id, monkeypatch, caplog):

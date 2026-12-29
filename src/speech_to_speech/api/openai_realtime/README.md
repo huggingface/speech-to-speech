@@ -80,7 +80,7 @@ flowchart LR
 |---|---|
 | `input_audio_buffer.append` | Stream base64 PCM audio. Decoded, resampled to 16 kHz, and chunked for the VAD. |
 | `input_audio_buffer.commit` | End the user's turn when `turn_detection` is `null` (see [Ending turns from the client](#ending-turns-from-the-client-push-to-talk)). With server VAD the detector ends turns, and a commit only flushes buffered input. |
-| `input_audio_buffer.clear` | Drop audio that has not been committed. Only supported when `turn_detection` is `null`. |
+| `input_audio_buffer.clear` | Drop audio that has not been committed. With server VAD, drop the audio the VAD has not read yet; speech it has already started on still becomes a turn. |
 | `session.update` | Deep-merge session config (instructions, tools, voice, turn detection, audio format, reasoning effort). |
 | `conversation.item.create` | Inject `input_text` or `function_call_output` into the LLM context without triggering generation. |
 | `conversation.item.truncate` | Cuts the assistant item's history to the transcript heard before `audio_end_ms` (see [Interrupted replies](#interrupted-replies)). No `conversation.item.truncated` acknowledgement is sent. |
