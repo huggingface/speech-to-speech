@@ -4,7 +4,8 @@ Speech that starts during a reply stops playback at once, as any barge-in does.
 With ``min_interruption_words`` set, the reply itself is suspended instead of
 cancelled: its generation keeps running with its output held back. The
 interrupting turn's own transcript then decides. With enough words the
-interruption stands and the reply is dropped. Otherwise the turn is closed as
+interruption stands and the reply is dropped, and so it does with fewer when one
+of them is in ``always_interrupt_words``. Otherwise the turn is closed as
 unanswered and the rest of the reply is sent again as a new response.
 """
 
@@ -12,6 +13,8 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,11 +34,29 @@ _REWIND_STEP_MS = 10
 _QUIET_RMS_THRESHOLD = 150.0
 # Individual CJK characters or Unicode letter/digit words (internal apostrophes/hyphens kept).
 _WORD_RE = re.compile(r"[぀-ヿ㐀-䶿一-鿿豈-﫿]|[^\W_]+(?:['’-][^\W_]+)*")
+_CJK_RE = re.compile(r"([぀-ヿ㐀-䶿一-鿿豈-﫿])")
 
 
 def count_interruption_words(text: str) -> int:
     """Count spoken words across space-delimited and CJK scripts."""
     return len(_WORD_RE.findall(text)) if text else 0
+
+
+def normalize_words(text: str) -> str:
+    """Return the words of *text*, case-folded and separated by single spaces.
+
+    Combining marks stay part of their word, and each CJK character is a word.
+    """
+    text = unicodedata.normalize("NFKC", text).casefold().replace("’", "'").replace("--", " ")
+    kept = (c if c.isalnum() or c in "'-" or unicodedata.category(c).startswith("M") else " " for c in text)
+    words = (word.strip("'-") for word in _CJK_RE.sub(r" \1 ", "".join(kept)).split())
+    return " ".join(word for word in words if word)
+
+
+def contains_any_word(text: str, words: Iterable[str]) -> bool:
+    """Whether *text* has one of *words* (or phrases) as whole words, in any case."""
+    spoken = f" {normalize_words(text)} "
+    return any(f" {normalize_words(word)} " in spoken for word in words)
 
 
 def resume_rewind_samples(

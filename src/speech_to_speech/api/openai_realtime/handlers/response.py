@@ -46,6 +46,7 @@ from openai.types.realtime.response_content_part_done_event import Part as DoneC
 from speech_to_speech.api.openai_realtime.false_interruption import (
     RetainedAudio,
     SuspendedReply,
+    contains_any_word,
     count_interruption_words,
     replay_plan,
 )
@@ -1577,9 +1578,10 @@ class ResponseHandler(RealtimeBaseHandler):
         if isinstance(event, SpeechStoppedEvent) and not event.discarded:
             reply.deadline = time.monotonic() + self._service.session_false_interruption_timeout_s(conn_id)
             return False
-        if isinstance(event, TranscriptionCompletedEvent) and count_interruption_words(
-            event.transcript
-        ) >= self._service.session_min_interruption_words(conn_id):
+        if isinstance(event, TranscriptionCompletedEvent) and (
+            count_interruption_words(event.transcript) >= self._service.session_min_interruption_words(conn_id)
+            or contains_any_word(event.transcript, self._service.session_always_interrupt_words(conn_id))
+        ):
             return True
         # Too few words, a failed transcription, or a segment VAD dropped: the
         # turn is dismissed. Without anything for the reply to carry on with,

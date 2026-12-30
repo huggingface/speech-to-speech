@@ -22,6 +22,7 @@ from speech_to_speech.api.openai_realtime.false_interruption import (
     PIPELINE_SAMPLE_RATE,
     RetainedAudio,
     apply_fade_in,
+    contains_any_word,
     count_interruption_words,
     replay_plan,
     resume_rewind_samples,
@@ -65,7 +66,7 @@ def _silence(samples: int) -> bytes:
     return np.zeros(samples, dtype=np.int16).tobytes()
 
 
-def _make_unit(*, min_words: int = 1, timeout_ms: int = 2000, speculative: bool = False):
+def _make_unit(*, min_words: int = 1, timeout_ms: int = 2000, speculative: bool = False, always_words=()):
     unit = make_pipeline_unit()
     unit.service = RealtimeService(
         text_prompt_queue=unit.text_prompt_queue,
@@ -73,6 +74,7 @@ def _make_unit(*, min_words: int = 1, timeout_ms: int = 2000, speculative: bool 
         speculative_turns=SpeculativeTurnTracker() if speculative else None,
         min_interruption_words=min_words,
         false_interruption_timeout_ms=timeout_ms,
+        always_interrupt_words=always_words,
     )
     return unit
 
@@ -138,9 +140,16 @@ def _state(unit):
 
 
 @contextmanager
-def _ws_session(*, ask: str | None = None, min_words: int = 1, timeout_ms: int = 2000, speculative: bool = False):
+def _ws_session(
+    *,
+    ask: str | None = None,
+    min_words: int = 1,
+    timeout_ms: int = 2000,
+    speculative: bool = False,
+    always_words=(),
+):
     """Connect a client and yield ``(unit, ws, st, chat)``, with *ask* as the user's question in the chat."""
-    unit = _make_unit(min_words=min_words, timeout_ms=timeout_ms, speculative=speculative)
+    unit = _make_unit(min_words=min_words, timeout_ms=timeout_ms, speculative=speculative, always_words=always_words)
     stop_event = ThreadingEvent()
     app = router_module.create_app(pool=[unit], stop_event=stop_event)
     try:
@@ -354,6 +363,32 @@ def _td_update(**td) -> dict:
 )
 def test_count_interruption_words_is_multilingual(text: str, expected: int) -> None:
     assert count_interruption_words(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "words", "expected"),
+    [
+        ("Stop!", ["stop"], True),
+        ("okay, STOP.", ["wait", "Stop"], True),
+        ("I stopped", ["stop"], False),
+        ("non-stop", ["stop"], False),
+        ("Wait--", ["wait"], True),
+        ("Hold on.", ["hold on"], True),
+        ("hold", ["hold on"], False),
+        ("Arrête !", ["arre\u0302te"], True),
+        ("Don’t", ["don't"], True),
+        ("СТОЙ", ["стой"], True),
+        ("等一下。", ["等一下"], True),
+        ("等等", ["等一下"], False),
+        # Hindi "stop" and "Raka" differ only in their vowel signs.
+        ("रुको!", ["रुको"], True),
+        ("राका", ["रुको"], False),
+        ("", ["stop"], False),
+        ("stop", [], False),
+    ],
+)
+def test_contains_any_word_matches_whole_words_in_any_language(text: str, words: list[str], expected: bool) -> None:
+    assert contains_any_word(text, words) is expected
 
 
 def test_resume_rewind_snaps_to_word_gap_and_start() -> None:
@@ -638,6 +673,34 @@ def test_backchannel_below_the_word_count_is_published_but_not_answered() -> Non
         ws.send_json({"type": "conversation.item.delete", "item_id": completed["item_id"]})
         _drain_until(ws, "conversation.item.deleted")
         assert _retrieve(ws, completed["item_id"], expect_error=True)["type"] == "conversation_item_not_found"
+
+
+@pytest.mark.parametrize("per_session", [False, True], ids=["server default", "session.update"])
+def test_listed_word_below_the_word_count_interrupts(per_session: bool) -> None:
+    with _ws_session(min_words=3, always_words=() if per_session else ["stop"]) as (unit, ws, st, _chat):
+        if per_session:
+            ws.send_json(_td_update(always_interrupt_words=["stop"]))
+            _drain_until(ws, "session.updated")
+        _start_reply(unit, ws, "A long story.")
+        gen = unit.cancel_scope.generation
+
+        _start_cough(unit, ws, "turn_okay")
+        _finish_cough(unit, ws, "turn_okay", transcript="Okay.", drain="response.created")
+        assert unit.cancel_scope.generation == gen and unit.text_prompt_queue.empty()
+
+        _start_cough(unit, ws, "turn_stop")
+        _finish_cough(unit, ws, "turn_stop", transcript="Stop!", drain=None)
+        assert unit.text_prompt_queue.get(timeout=2).turn_id == "turn_stop"
+        assert st.suspended is None and unit.cancel_scope.generation == gen + 1
+
+
+def test_no_word_is_special_by_default() -> None:
+    with _ws_session(min_words=3) as (unit, ws, _st, _chat):
+        _start_reply(unit, ws, "A long story.")
+        gen = unit.cancel_scope.generation
+        _start_cough(unit, ws, "turn_stop")
+        _finish_cough(unit, ws, "turn_stop", transcript="Stop!", drain="response.created")
+        assert unit.cancel_scope.generation == gen and unit.text_prompt_queue.empty()
 
 
 def test_word_then_more_speech_decides_on_the_whole_sentence() -> None:
@@ -1384,7 +1447,19 @@ def test_session_options_are_validated_and_isolated() -> None:
     assert unit.service.session_min_interruption_words(sid_b) == 0
     assert unit.service.session_false_interruption_timeout_s(sid_a) == pytest.approx(1.2)
     assert unit.service.session_false_interruption_timeout_s(sid_b) == pytest.approx(2.0)
-    for bad in ({"min_interruption_words": -1}, {"min_interruption_words": True}, {"false_interruption_timeout_ms": 0}):
+    unit.service.always_interrupt_words = ("stop",)
+    clear = unit.service.parse_client_event(_td_update(always_interrupt_words=[]))
+    assert clear is not None and unit.service.handle_session_update(sid_a, clear) is None
+    assert list(unit.service.session_always_interrupt_words(sid_a)) == []
+    assert list(unit.service.session_always_interrupt_words(sid_b)) == ["stop"]
+    for bad in (
+        {"min_interruption_words": -1},
+        {"min_interruption_words": True},
+        {"false_interruption_timeout_ms": 0},
+        {"always_interrupt_words": "stop"},
+        {"always_interrupt_words": ["stop", 1]},
+        {"always_interrupt_words": ["?"]},
+    ):
         bad_event = unit.service.parse_client_event(_td_update(**bad))
         assert bad_event is not None
         assert unit.service.handle_session_update(sid_a, bad_event).error.type == "invalid_request_error"

@@ -49,6 +49,7 @@ def test_release_defaults_match_local_qwen35_parakeet_qwen3_profile():
     assert module_args.enable_live_transcription is True
     assert module_args.live_transcription_update_interval == 0.5
     assert module_args.min_interruption_words == 0
+    assert module_args.always_interrupt_words is None
     assert module_args.false_interruption_timeout_ms == 2000
 
     assert vad_args.vad == "silero"
@@ -128,6 +129,9 @@ def test_false_interruption_cli_options_validate_and_parse():
         [
             "--min_interruption_words",
             "2",
+            "--always_interrupt_words",
+            "stop",
+            "hold on",
             "--false_interruption_timeout_ms",
             "1500",
             "--barge_in_ms",
@@ -135,12 +139,17 @@ def test_false_interruption_cli_options_validate_and_parse():
         ]
     )
     assert args.module_kwargs.min_interruption_words == 2
+    assert args.module_kwargs.always_interrupt_words == ["stop", "hold on"]
     assert args.module_kwargs.false_interruption_timeout_ms == 1500
     assert args.vad_handler_kwargs.barge_in_ms == 600
 
     bad_words = parse_arguments(["--min_interruption_words", "-1"])
     with pytest.raises(ValueError, match="min_interruption_words"):
         prepare_module_args(bad_words.module_kwargs, bad_words.llm_backend)
+
+    bad_entry = parse_arguments(["--always_interrupt_words", "stop", "?"])
+    with pytest.raises(ValueError, match="always_interrupt_words"):
+        prepare_module_args(bad_entry.module_kwargs, bad_entry.llm_backend)
 
     bad_timeout = parse_arguments(["--false_interruption_timeout_ms", "0"])
     with pytest.raises(ValueError, match="false_interruption_timeout_ms"):
@@ -173,6 +182,7 @@ pipelines:
   primary:
     options:
       min_interruption_words: 2
+      always_interrupt_words: [stop, hold on]
       false_interruption_timeout_ms: 1500
     stages: {vad: vad, stt: stt, llm: llm, tts: tts}
 """
@@ -181,6 +191,7 @@ pipelines:
     adapted = runtime._adapt(resolved)["primary"]
     assert adapted.vad_handler_kwargs.barge_in_ms == 1000
     assert adapted.module_kwargs.min_interruption_words == 2
+    assert adapted.module_kwargs.always_interrupt_words == ["stop", "hold on"]
     assert adapted.module_kwargs.false_interruption_timeout_ms == 1500
 
 
