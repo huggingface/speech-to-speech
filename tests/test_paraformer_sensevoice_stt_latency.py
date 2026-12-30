@@ -45,10 +45,10 @@ def test_provider_latency_measures_final_generation(monkeypatch, module, make_ha
     target, method = (handler.model, "generate") if module is paraformer_handler else (handler, "_generate")
     generate = getattr(target, method)
 
-    def timed_generate(audio):
+    def timed_generate(*args, **kwargs):
         nonlocal now
         now += 0.15
-        return generate(audio)
+        return generate(*args, **kwargs)
 
     monkeypatch.setattr(target, method, timed_generate)
     (event,) = handler.process(_vad_audio(mode))
