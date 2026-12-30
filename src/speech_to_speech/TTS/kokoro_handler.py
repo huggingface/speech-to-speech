@@ -190,6 +190,17 @@ class KokoroTTSHandler(BaseTTSHandler):
                 "Also ensure espeak-ng is installed: apt-get install espeak-ng (Linux) or brew install espeak-ng (macOS)"
             ) from e
 
+    def _switch_kokoro_language(self, lang_code: str) -> None:
+        """Switch the native pipeline to ``lang_code`` and keep the loaded model.
+
+        Only the text processing depends on the language. A KPipeline that is not
+        given a model loads the weights again while the old ones are still in use.
+        """
+        from kokoro import KPipeline
+
+        self.pipeline = KPipeline(lang_code=lang_code, device=self.device, model=self.pipeline.model)
+        self.lang_code = lang_code
+
     def _preload_multilingual_voices(self) -> None:
         """Preload voices for common languages to avoid download delays during inference."""
         # Only preload a few commonly used language voices to avoid excessive startup time
@@ -424,10 +435,7 @@ class KokoroTTSHandler(BaseTTSHandler):
             logger.info(
                 f"Language change detected: {self.lang_code} -> {new_lang_code}, voice: {self.voice} -> {new_voice}"
             )
-            from kokoro import KPipeline
-
-            self.pipeline = KPipeline(lang_code=new_lang_code, device=self.device)
-            self.lang_code = new_lang_code
+            self._switch_kokoro_language(new_lang_code)
         timer = self._latency_timer(tts_input, gen)
         if new_voice == pinned_voice:
             new_voice = self._load_requested_voice(self.pipeline, new_voice)
@@ -468,6 +476,8 @@ class KokoroTTSHandler(BaseTTSHandler):
                 yield chunk
 
     def on_session_end(self) -> None:
+        if self.backend != "mlx" and self.lang_code != self._initial_lang_code:
+            self._switch_kokoro_language(self._initial_lang_code)
         self.voice = self._initial_voice
         self.lang_code = self._initial_lang_code
         if self.backend == "mlx":
@@ -476,8 +486,4 @@ class KokoroTTSHandler(BaseTTSHandler):
                 self._pipeline.load_voice(self.voice)
             except Exception as e:
                 logger.warning(f"Failed to restore initial voice/language on session end: {e}")
-        else:
-            from kokoro import KPipeline
-
-            self.pipeline = KPipeline(lang_code=self.lang_code, device=self.device)
         logger.debug("Kokoro TTS session state reset")
