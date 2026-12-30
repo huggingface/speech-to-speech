@@ -44,6 +44,7 @@ _MODULE_PIPELINE = {
     "enable_live_transcription",
     "live_transcription_update_interval",
     "min_interruption_words",
+    "always_interrupt_words",
     "false_interruption_timeout_ms",
     "enable_llm_proxy",
     "llm_proxy_connect_timeout_s",

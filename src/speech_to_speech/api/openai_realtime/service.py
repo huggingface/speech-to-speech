@@ -1,5 +1,5 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from queue import Queue
 from threading import Event as ThreadingEvent
 from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
@@ -426,6 +426,7 @@ class RealtimeService:
         default_instructions: str | None = None,
         min_interruption_words: int = 0,
         false_interruption_timeout_ms: int = 2000,
+        always_interrupt_words: Sequence[str] = (),
     ) -> None:
         self.text_prompt_queue = text_prompt_queue
         self.should_listen = should_listen
@@ -437,6 +438,7 @@ class RealtimeService:
         self._default_instructions = default_instructions
         self.min_interruption_words = max(0, min_interruption_words)
         self.false_interruption_timeout_ms = max(1, false_interruption_timeout_ms)
+        self.always_interrupt_words = tuple(always_interrupt_words)
         # False when the pipeline has no STT: nothing would settle an interruption.
         self.transcribes_speech: bool = True
         # None means the active backend does not declare a complete language set.
@@ -517,6 +519,10 @@ class RealtimeService:
         if not self.transcribes_speech or not cfg.interrupt_response_enabled:
             return 0
         return self.min_interruption_words if cfg.min_interruption_words is None else cfg.min_interruption_words
+
+    def session_always_interrupt_words(self, conn_id: str) -> Sequence[str]:
+        override = self._state(conn_id).runtime_config.always_interrupt_words
+        return self.always_interrupt_words if override is None else override
 
     def session_false_interruption_timeout_s(self, conn_id: str) -> float:
         override = self._state(conn_id).runtime_config.false_interruption_timeout_ms

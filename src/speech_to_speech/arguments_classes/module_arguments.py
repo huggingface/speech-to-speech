@@ -130,6 +130,12 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
         "a failed transcription); higher values also dismiss shorter utterances, in any language. "
         "0 (default) disables false-interruption recovery.",
     )
+    always_interrupt_words: Optional[list[str]] = option(
+        None,
+        "Words that make speech during assistant playback a real interruption even when it has fewer than "
+        '--min_interruption_words words, e.g. --always_interrupt_words stop wait "hold on". Matched as whole words '
+        "in any case and any language. Only used when --min_interruption_words > 0. Empty by default.",
+    )
     false_interruption_timeout_ms: int = option(
         2000,
         "How long (ms) the transcript of speech that interrupted a reply may take once that speech has "

@@ -17,6 +17,7 @@ import nltk
 import torch
 from transformers import HfArgumentParser
 
+from speech_to_speech.api.openai_realtime.false_interruption import normalize_words
 from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal, PipelineUnit
 from speech_to_speech.arguments_classes.language_model_arguments import MLX_DEFAULT_LM_MODEL
 from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
@@ -358,6 +359,8 @@ def prepare_module_args(module_kwargs: ModuleArguments, llm_backend: BackendSele
         raise ValueError("--diarization_threshold must be between 0 and 1.")
     if module_kwargs.min_interruption_words < 0:
         raise ValueError("--min_interruption_words must not be negative.")
+    if not all(normalize_words(word) for word in module_kwargs.always_interrupt_words or ()):
+        raise ValueError("--always_interrupt_words entries must each contain a word.")
     if module_kwargs.false_interruption_timeout_ms <= 0:
         raise ValueError("--false_interruption_timeout_ms must be greater than 0.")
     if module_kwargs.min_interruption_words > 0 and module_kwargs.stt == "none":
@@ -677,6 +680,7 @@ def _build_pipeline_unit(
         turn_latency_store=turn_latency_store,
         default_instructions=default_instructions,
         min_interruption_words=module_kwargs.min_interruption_words,
+        always_interrupt_words=module_kwargs.always_interrupt_words or (),
         false_interruption_timeout_ms=module_kwargs.false_interruption_timeout_ms,
     )
 

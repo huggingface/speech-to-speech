@@ -6,6 +6,7 @@ from openai.types.realtime.realtime_audio_config_input import RealtimeAudioConfi
 from openai.types.realtime.realtime_audio_config_output import RealtimeAudioConfigOutput
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
+from speech_to_speech.api.openai_realtime.false_interruption import normalize_words
 from speech_to_speech.api.openai_realtime.reasoning import SessionRequest
 from speech_to_speech.LLM.chat import Chat
 from speech_to_speech.utils.request_tracing import safe_identifier
@@ -69,6 +70,11 @@ def validate_false_interruption(params: Any, *, transcribes_speech: bool = True)
     timeout_ms = _turn_detection_value(td, "false_interruption_timeout_ms")
     if timeout_ms is not None and (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or timeout_ms <= 0):
         return "turn_detection.false_interruption_timeout_ms must be a positive integer."
+    words = _turn_detection_value(td, "always_interrupt_words")
+    if words is not None and (
+        not isinstance(words, list) or not all(isinstance(word, str) and normalize_words(word) for word in words)
+    ):
+        return "turn_detection.always_interrupt_words must be a list of words."
     return None
 
 
@@ -183,6 +189,12 @@ class RuntimeConfig(BaseModel):
         """Per-session override for false-interruption word threshold, or ``None`` for server default."""
         val = _turn_detection_value(_turn_detection_of(self.session), "min_interruption_words")
         return val if isinstance(val, int) and not isinstance(val, bool) else None
+
+    @property
+    def always_interrupt_words(self) -> list[str] | None:
+        """Per-session override for the words that always interrupt, or ``None`` for server default."""
+        val = _turn_detection_value(_turn_detection_of(self.session), "always_interrupt_words")
+        return val if isinstance(val, list) else None
 
     @property
     def false_interruption_timeout_ms(self) -> int | None:
