@@ -68,6 +68,12 @@ def _checkpoint_languages(model_name: str | Path | None, revision: str | None = 
     return codes
 
 
+def sense_voice_language_ids(model: Any) -> set[str]:
+    """Language hints accepted by the loaded SenseVoice checkpoint, excluding control tokens."""
+    lid_dict = getattr(getattr(model, "model", None), "lid_dict", None)
+    return set(lid_dict) - {"nospeech"} if isinstance(lid_dict, Mapping) else set()
+
+
 def backend_language_capabilities(
     kind: str, name: str, config: Mapping[str, Any], handler: Any
 ) -> SpeechLanguageCapabilities:
@@ -142,7 +148,13 @@ def backend_language_capabilities(
             elif config.get("model_name") == "paraformer-zh":
                 languages, auto = {"zh"}, False
         elif name == "sense-voice":
-            auto = str(getattr(handler, "language", config.get("language", ""))).strip().lower() == "auto"
+            hints = sense_voice_language_ids(model)
+            if hints:
+                languages = hints - {"auto"}
+                selection = bool(languages)
+                auto = "auto" in hints
+            else:
+                auto = str(getattr(handler, "language", config.get("language", ""))).strip().lower() == "auto"
     elif kind == "tts":
         selection = name not in {"chatTTS", "pocket", "kitten", "drama3", "minimax", "nvidia_nim"}
         if name == "kokoro":

@@ -10,6 +10,7 @@ import torch
 from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.messages import PartialTranscription, Transcription
+from speech_to_speech.speech_languages import sense_voice_language_ids
 from speech_to_speech.STT.base_stt_handler import BaseSTTHandler
 
 logger = logging.getLogger(__name__)
@@ -41,11 +42,11 @@ class SenseVoiceSTTHandler(BaseSTTHandler):
         self.model = AutoModel(model=model_name, hub="hf", device=device, disable_update=True)
         self.warmup()
 
-    def _generate(self, audio: np.ndarray) -> str:
+    def _generate(self, audio: np.ndarray, language: str | None = None) -> str:
         result = self.model.generate(
             audio,
             cache={},
-            language=self.language,
+            language=self.language if language is None else language,
             use_itn=True,
             **self.gen_kwargs,
         )
@@ -63,7 +64,11 @@ class SenseVoiceSTTHandler(BaseSTTHandler):
 
     def process(self, vad_audio: STTIn) -> Iterator[STTOut]:
         started_at_s = perf_counter()
-        pred_text = self._generate(vad_audio.audio)
+        selected = vad_audio.runtime_config.selected_language if vad_audio.runtime_config else None
+        # A custom checkpoint may expose no language table. Keep its startup behavior.
+        if selected is not None and selected not in sense_voice_language_ids(self.model):
+            selected = None
+        pred_text = self._generate(vad_audio.audio, selected)
         self._empty_cache()
         console.print(f"[yellow]USER: {pred_text}")
 
