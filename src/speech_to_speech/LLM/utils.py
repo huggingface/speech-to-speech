@@ -18,6 +18,12 @@ SMART_PUNCT_TRANSLATION = str.maketrans(
         "\u2019": "'",
         "\u201c": '"',
         "\u201d": '"',
+        # Many LLMs write these instead of "-". Dropping one joins what it
+        # separates, so "5\u201110 days" would be spoken as "510 days".
+        "\u2010": "-",  # hyphen
+        "\u2011": "-",  # non-breaking hyphen
+        "\u2012": "-",  # figure dash
+        "\u2212": "-",  # minus sign
     }
 )
 
