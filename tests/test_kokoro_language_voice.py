@@ -89,6 +89,29 @@ def test_language_switch_and_session_end_share_the_loaded_model(kokoro_calls: di
     assert kokoro_calls["models"] == [handler.pipeline.model]
 
 
+def test_failed_switch_at_session_end_keeps_a_working_pipeline(
+    kokoro_calls: dict[str, list], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handler = _handler("a", "af_heart")
+    list(handler._process_kokoro("Hola.", language_code="es"))
+    spanish = handler.pipeline
+
+    def fail(**_kwargs: object) -> None:
+        raise RuntimeError("cannot build the pipeline")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(sys.modules["kokoro"], "KPipeline", fail)
+        with pytest.raises(RuntimeError):  # BaseHandler logs this and keeps the worker running
+            handler.on_session_end()
+
+    assert (handler.pipeline, handler.lang_code, handler.voice) == (spanish, "e", "ef_dora")
+
+    list(handler._process_kokoro("Hello again.", language_code="en"))
+
+    assert (handler.lang_code, handler.voice) == ("a", "af_heart")
+    assert kokoro_calls["models"] == [handler.pipeline.model]
+
+
 @pytest.fixture(params=["kokoro", "mlx"])
 def voice_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     calls: dict[str, list] = {"spoken": [], "loaded": []}
