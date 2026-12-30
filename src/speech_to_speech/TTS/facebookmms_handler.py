@@ -68,7 +68,7 @@ class FacebookMMSTTSHandler(BaseTTSHandler):
         self,
         should_listen: Event,
         model_name: str | None = None,
-        device: str = "cuda",
+        device: str = "auto",
         torch_dtype: str = "float32",
         language: str = "en",
         stream: bool = True,

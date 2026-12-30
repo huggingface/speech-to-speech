@@ -78,6 +78,7 @@ def test_setup_precomputes_and_reuses_raw_voice_clone_prompt(monkeypatch: pytest
         "omnivoice",
         SimpleNamespace(OmniVoice=FakeOmniVoice, VoiceClonePrompt=SimpleNamespace(load=lambda _path: object())),
     )
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     handler = OmniVoiceTTSHandler.__new__(OmniVoiceTTSHandler)
 
     handler.setup(

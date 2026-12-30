@@ -54,7 +54,7 @@ class WhisperSTTHandler(BaseSTTHandler):
     def setup(
         self,
         model_name: str = "distil-whisper/distil-large-v3",
-        device: str = "cuda",
+        device: str = "auto",
         torch_dtype: str = "float16",
         compile_mode: Optional[str] = None,
         language: Optional[str] = None,

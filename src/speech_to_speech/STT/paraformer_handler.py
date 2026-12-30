@@ -50,7 +50,7 @@ class ParaformerSTTHandler(BaseSTTHandler):
     def setup(
         self,
         model_name: str = "paraformer-zh",
-        device: str = "cuda",
+        device: str = "auto",
         gen_kwargs: dict[str, Any] = {},
     ) -> None:
         logger.info("Loading Paraformer STT model: %s", model_name)

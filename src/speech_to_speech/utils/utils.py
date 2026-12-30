@@ -107,10 +107,14 @@ def validate_device(device: str, supported: Sequence[str], component: str) -> No
 
 
 def resolve_device(device: str, supported: Sequence[str], component: str) -> str:
-    """Turn ``auto`` into the first available of ``supported``; keep a supported explicit choice as is."""
+    """Turn ``auto`` into the first available of ``supported``; keep an explicit choice if its type is available."""
     validate_device(device, supported, component)
     if device != "auto":
-        return device
+        if _is_device_available(device.split(":", 1)[0]):
+            return device
+        available = [device_type for device_type in supported if _is_device_available(device_type)]
+        hint = f"use 'auto' or one of: {', '.join(available)}" if available else "none of its supported devices is"
+        raise ValueError(f"{component}: device {device!r} is not available on this machine; {hint}.")
     for device_type in supported:
         if _is_device_available(device_type):
             return device_type
