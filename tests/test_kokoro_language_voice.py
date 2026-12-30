@@ -20,11 +20,15 @@ from speech_to_speech.TTS.kokoro_handler import KokoroTTSHandler
 
 @pytest.fixture
 def kokoro_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
-    calls: dict[str, list] = {"pipelines": [], "voices": []}
+    calls: dict[str, list] = {"pipelines": [], "models": [], "voices": []}
 
     class FakePipeline:
-        def __init__(self, *, lang_code: str, device: str) -> None:
+        def __init__(self, *, lang_code: str, device: str, model: object = True) -> None:
             calls["pipelines"].append(lang_code)
+            if model is True:  # KPipeline loads the weights unless it gets a loaded model
+                model = object()
+                calls["models"].append(model)
+            self.model = model
 
         def __call__(self, _text: str, *, voice: str, speed: float) -> Iterator[tuple[str, str, np.ndarray]]:
             calls["voices"].append(voice)
@@ -63,14 +67,37 @@ def test_returning_to_setup_language_restores_configured_voice(kokoro_calls: dic
     assert kokoro_calls["voices"] == ["ef_dora", "bf_emma"]
 
 
+def test_session_end_keeps_the_pipeline_of_the_setup_language(kokoro_calls: dict[str, list]) -> None:
+    handler = _handler("a", "af_heart")
+    pipeline = handler.pipeline
+    handler.voice = "am_puck"
+
+    handler.on_session_end()
+
+    assert handler.pipeline is pipeline
+    assert (handler.lang_code, handler.voice) == ("a", "af_heart")
+
+
+def test_language_switch_and_session_end_share_the_loaded_model(kokoro_calls: dict[str, list]) -> None:
+    handler = _handler("a", "af_heart")
+
+    list(handler._process_kokoro("Hola.", language_code="es"))
+    handler.on_session_end()
+
+    assert (handler.lang_code, handler.voice) == ("a", "af_heart")
+    assert kokoro_calls["pipelines"] == ["a", "e", "a"]
+    assert kokoro_calls["models"] == [handler.pipeline.model]
+
+
 @pytest.fixture(params=["kokoro", "mlx"])
 def voice_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch):
     calls: dict[str, list] = {"spoken": [], "loaded": []}
     pipelines: dict[str, object] = {}
 
     class Pipeline:
-        def __init__(self, *, lang_code: str, device: str = "mps") -> None:
+        def __init__(self, *, lang_code: str, device: str = "mps", model: object = True) -> None:
             self.lang_code = lang_code
+            self.model = model
             self._voice_tensor = None
 
         def load_voice(self, voice: str) -> None:
