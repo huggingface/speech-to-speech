@@ -49,6 +49,10 @@ MARKDOWN_BOUNDARY_EMPHASIS_PATTERN = re.compile(
     r"(?<![\w*_])(?P<delimiter>\*{1,3}|_{1,2})(?![*_])"
     r"(?P<body>\S(?:[^\n]*?\S)??)(?P=delimiter)(?![\w*_])"
 )
+# An opening delimiter that no closing one matched yet. Neither inline code nor
+# emphasis crosses a newline, so only the last line can still be open.
+MARKDOWN_OPEN_SPAN_PATTERN = re.compile(r"(?:`|(?<![\w*_])(?:\*{1,3}|_{1,2})(?![*_]))(?=\S)[^\n]*\Z")
+_OPEN_SPAN_TOKEN = "\x00markdown-open-span\x00"
 
 
 def _protect_markdown_code(text: str, *, keep_delimiters: bool) -> tuple[str, list[str]]:
@@ -138,10 +142,17 @@ def sent_tokenize_preserving_markdown_code(
         return [text]
     protected_text, protected_code = _protect_markdown_code(text, keep_delimiters=True)
     protected_text, protected_emphasis = _protect_matched_emphasis(protected_text)
+    # The end of an open span may still be streaming. Punkt would send its first
+    # sentence to TTS with a delimiter that remove_markdown can no longer match.
+    open_span = MARKDOWN_OPEN_SPAN_PATTERN.search(protected_text)
+    if open_span is not None:
+        protected_text = protected_text[: open_span.start()] + _OPEN_SPAN_TOKEN
     return [
         _restore_markdown_code(_restore_matched_emphasis(part, protected_emphasis), protected_code)
         for sentence in tokenizer(protected_text)
-        for part in _split_after_non_latin_terminators(sentence)
+        for part in _split_after_non_latin_terminators(
+            sentence.replace(_OPEN_SPAN_TOKEN, open_span.group()) if open_span is not None else sentence
+        )
     ]
 
 

@@ -338,6 +338,25 @@ def test_sentence_tokenization_leaves_unmatched_markdown_to_punkt(text: str) -> 
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("**Heads up. The store", ["**Heads up. The store"]),
+        ("Sure! **Heads up. The store closes at nine.*", ["Sure!", "**Heads up. The store closes at nine.*"]),
+        ("Hi. Please *wait. Do", ["Hi.", "Please *wait. Do"]),
+        ("Hi. Type `stop now. Then", ["Hi.", "Type `stop now. Then"]),
+        ("Hi. **One *two*. Three", ["Hi.", "**One *two*. Three"]),
+        # Emphasis cannot cross a newline, so the first line is final.
+        ("*Terms apply. Ask us.\nBye. See", ["*Terms apply.", "Ask us.", "Bye.", "See"]),
+        # Not opening delimiters.
+        ("5 * 3 is 15. Next", ["5 * 3 is 15.", "Next"]),
+        ("Use 5**2. Next", ["Use 5**2.", "Next"]),
+    ],
+)
+def test_sentence_tokenization_keeps_an_open_markdown_span_whole(text: str, expected: list[str]) -> None:
+    assert sent_tokenize_preserving_markdown_code(text, sent_tokenize) == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "كيف حالك؟",

@@ -765,6 +765,14 @@ def test_streaming_does_not_split_markdown_spans_that_are_still_open(deltas, exp
     assert [text for text, _ in _stream_spoken_reply(deltas, "zh")] == expected
 
 
+def test_streaming_strips_emphasis_that_spans_several_sentences():
+    """The first sentence used to reach TTS while its '**' was still open, so
+    neither half matched and both delimiters were read out."""
+    deltas = ["Sure! ", "**", "Heads up", ".", " The store closes at nine", ".", "**", " Want", " directions", "?"]
+    emitted = [text for text, _ in _stream_spoken_reply(deltas, "en")]
+    assert emitted == ["Sure!", "Heads up. The store closes at nine. Want directions?"]
+
+
 def test_streaming_strips_markdown_delimiters_split_across_deltas():
     """A '*' pair can arrive split across two token deltas (e.g. '*ita' / 'lic*').
     remove_markdown must not run per-delta -- it has to see the reassembled
