@@ -109,6 +109,7 @@ def test_setup_preserves_faster_backend_off_darwin(monkeypatch):
 
 def test_setup_passes_torch_backend_override_off_darwin(monkeypatch):
     recorded = _capture_loader(monkeypatch, "linux")
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
     handler = object.__new__(Qwen3TTSHandler)
     handler.setup(Event(), backend="torch")
 

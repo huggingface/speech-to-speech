@@ -44,8 +44,37 @@ def test_auto_skips_available_devices_the_handler_does_not_support(monkeypatch: 
 
 
 def test_explicit_supported_device_is_kept_with_its_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    _available(monkeypatch)
+    _available(monkeypatch, "cuda")
     assert resolve_device("cuda:1", TORCH_DEVICES, "Test") == "cuda:1"
+
+
+@pytest.mark.parametrize("device", ["cuda", "cuda:1"])
+def test_explicit_unavailable_device_names_the_available_devices(monkeypatch: pytest.MonkeyPatch, device: str) -> None:
+    _available(monkeypatch, "mps")
+    with pytest.raises(
+        ValueError, match=f"Test: device '{device}' is not available on this machine; use 'auto' or one of: mps, cpu"
+    ):
+        resolve_device(device, TORCH_DEVICES, "Test")
+
+
+def test_explicit_unavailable_device_without_an_alternative(monkeypatch: pytest.MonkeyPatch) -> None:
+    _available(monkeypatch)
+    with pytest.raises(ValueError, match="'cuda' is not available on this machine; none of its supported devices is"):
+        resolve_device("cuda", ("cuda",), "Qwen3-TTS torch backend")
+
+
+def test_default_devices_start_without_an_accelerator(monkeypatch: pytest.MonkeyPatch) -> None:
+    from speech_to_speech.arguments_classes.facebookmms_tts_arguments import FacebookMMSTTSHandlerArguments
+    from speech_to_speech.arguments_classes.paraformer_stt_arguments import ParaformerSTTHandlerArguments
+    from speech_to_speech.arguments_classes.whisper_stt_arguments import WhisperSTTHandlerArguments
+
+    _available(monkeypatch)
+    for device in (
+        ParaformerSTTHandlerArguments().paraformer_stt_device,
+        WhisperSTTHandlerArguments().stt_device,
+        FacebookMMSTTSHandlerArguments().facebook_mms_device,
+    ):
+        assert resolve_device(device, TORCH_DEVICES, "Test") == "cpu"
 
 
 def test_explicit_unsupported_device_names_the_supported_devices() -> None:

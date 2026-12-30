@@ -10,6 +10,6 @@ class ParaformerSTTHandlerArguments:
         "The pretrained model to use. Default is 'paraformer-zh'. Can be choose from https://github.com/modelscope/FunASR",
     )
     paraformer_stt_device: str = option(
-        "cuda",
-        "The device type on which the model will run: 'auto' (first available of CUDA, NPU, XPU, MPS, CPU), 'cuda', 'npu', 'xpu', 'mps', or 'cpu'. Default is 'cuda'.",
+        "auto",
+        "The device type on which the model will run: 'auto' (first available of CUDA, NPU, XPU, MPS, CPU), 'cuda', 'npu', 'xpu', 'mps', or 'cpu'. Default is 'auto'.",
     )

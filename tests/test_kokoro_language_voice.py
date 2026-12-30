@@ -94,6 +94,7 @@ def voice_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setattr(KokoroTTSHandler, "warmup", lambda self: None)
     monkeypatch.setattr("speech_to_speech.pipeline.console.console.print", lambda *args, **kwargs: None)
+    monkeypatch.setattr("torch.backends.mps.is_available", lambda: True)
     handler = KokoroTTSHandler.__new__(KokoroTTSHandler)
     handler.setup(Event(), device="mps" if request.param == "mlx" else "cpu", lang_code="a", voice="af_heart")
     calls["loaded"].clear()

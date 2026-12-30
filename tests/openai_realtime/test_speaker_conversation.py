@@ -212,12 +212,12 @@ def test_disabled_diarization_preserves_plain_transcript(service, conn_id, runti
 @pytest.mark.parametrize(
     "device_flags,available,expected",
     [
-        (["--diarization_device", "mps"], (), "mps"),
+        (["--diarization_device", "mps"], ("mps",), "mps"),
         ([], ("cuda", "mps"), "cuda"),
         ([], ("mps",), "mps"),
         ([], (), "cpu"),
         (["--diarization_device", "cpu"], ("cuda",), "cpu"),
-        (["--device", "cuda:1", "--diarization_device", "cpu"], (), "cuda:1"),
+        (["--device", "cuda:1", "--diarization_device", "cpu"], ("cuda",), "cuda:1"),
         (["--device", "cpu", "--diarization_device", "cuda"], ("cuda",), "cpu"),
         (["--device", "auto", "--diarization_device", "cpu"], ("cuda",), "cuda"),
     ],
