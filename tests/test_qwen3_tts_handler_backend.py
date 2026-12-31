@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from openai.types.realtime import RealtimeSessionCreateRequest
+from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
 
 import speech_to_speech.TTS.qwen3_tts_handler as qwen3_tts_module
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
@@ -426,6 +427,62 @@ def test_apply_session_voice_override_accepts_supported_custom_voice_speaker():
     assert handler.speaker == "vivian"
 
 
+def _speak_with_voices(monkeypatch, handler, generate_method, argument, turns):
+    """Return the voice argument the model receives for each (session voice, response voice) turn."""
+    used = []
+
+    def generate(**kwargs):
+        used.append(kwargs[argument])
+        yield _audible_stream_chunk(), 16000, {}
+
+    monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
+    handler.queue_in = Queue()
+    setattr(handler.model, generate_method, generate)
+    for session_voice, response_voice in turns:
+        config = RuntimeConfig(
+            session=RealtimeSessionCreateRequest(type="realtime", audio={"output": {"voice": session_voice}})
+        )
+        response = RealtimeResponseCreateParams(audio={"output": {"voice": response_voice}}) if response_voice else None
+        list(handler.process(TTSInput(text="Hello there.", runtime_config=config, response=response)))
+    return used
+
+
+def test_response_speaker_applies_only_to_that_response(monkeypatch):
+    _capture_loader(monkeypatch, "linux")
+    handler = object.__new__(Qwen3TTSHandler)
+    handler.setup(Event())
+    handler.model = SimpleNamespace(get_supported_speakers=lambda: ["Aiden", "Ryan", "Vivian"])
+
+    speakers = _speak_with_voices(
+        monkeypatch,
+        handler,
+        "generate_custom_voice_streaming",
+        "speaker",
+        [(None, "Ryan"), (None, None), ("Vivian", "Ryan"), ("Vivian", "alloy"), ("alloy", "Ryan"), ("alloy", None)],
+    )
+
+    assert speakers == ["Ryan", "Aiden", "Ryan", "Vivian", "Ryan", "Aiden"]
+
+
+def test_response_reference_audio_applies_only_to_that_response(monkeypatch, tmp_path):
+    _capture_loader(monkeypatch, "linux")
+    override = tmp_path / "override.wav"
+    override.touch()
+    handler = object.__new__(Qwen3TTSHandler)
+    handler.setup(Event(), model_name="Qwen/Qwen3-TTS-12Hz-1.7B-Base", ref_audio="configured.wav")
+    handler.model = SimpleNamespace()
+
+    references = _speak_with_voices(
+        monkeypatch,
+        handler,
+        "generate_voice_clone_streaming",
+        "ref_audio",
+        [(None, str(override)), (None, None), ("~unknown-user/voice.wav", str(override))],
+    )
+
+    assert references == [str(override), "configured.wav", str(override)]
+
+
 def test_process_only_reenables_listening_after_end_of_response(monkeypatch):
     handler = object.__new__(Qwen3TTSHandler)
     handler.should_listen = Event()
@@ -438,6 +495,7 @@ def test_process_only_reenables_listening_after_end_of_response(monkeypatch):
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"))
     handler._apply_session_voice_override = lambda model_type, runtime_config=None, response=None: None
+    handler._restore_configured_voice = lambda: None
     handler._process_voice_clone = lambda text, language=None, timer=None: iter([np.zeros(512, dtype=np.int16)])
 
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
@@ -464,6 +522,7 @@ def test_process_passes_selected_language_without_changing_setup_default(monkeyp
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"))
     handler._apply_session_voice_override = lambda model_type, runtime_config=None, response=None: None
+    handler._restore_configured_voice = lambda: None
     requested = []
     handler._process_voice_clone = lambda text, language, timer=None: (
         requested.append(language),
@@ -559,6 +618,7 @@ def test_process_waits_for_reopen_grace_and_drops_stale_tts_input(monkeypatch):
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"))
     handler._apply_session_voice_override = lambda model_type, runtime_config=None, response=None: None
+    handler._restore_configured_voice = lambda: None
     synth_started = Event()
 
     def _process_voice_clone(text, language=None, timer=None):
@@ -617,6 +677,7 @@ def test_process_commits_turn_before_yielding_first_audio(monkeypatch, caplog):
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"))
     handler._apply_session_voice_override = lambda model_type, runtime_config=None, response=None: None
+    handler._restore_configured_voice = lambda: None
 
     def _process_voice_clone(text, language=None, timer=None):
         assert not tracker.is_committed("turn_1", 0)
@@ -656,6 +717,7 @@ def test_process_does_not_set_should_listen_when_generation_fails(monkeypatch):
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"))
     handler._apply_session_voice_override = lambda model_type, runtime_config=None, response=None: None
+    handler._restore_configured_voice = lambda: None
 
     def _boom(text, language=None, timer=None):
         raise RuntimeError("boom")
@@ -696,6 +758,7 @@ def _capturing_faster_backend(monkeypatch, *, model_type, generate_method):
     handler.queue_in = Queue()
     handler.model = SimpleNamespace(model=SimpleNamespace(model=SimpleNamespace(tts_model_type=model_type)))
     setattr(handler.model, generate_method, generate)
+    handler._restore_configured_voice = lambda: None
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
     return handler, captured
 
@@ -825,6 +888,7 @@ def test_process_voice_clone_scales_max_tokens_for_mlx_backend(monkeypatch):
         )[1],
     )
     handler._prepare_mlx_ref_audio = lambda ref_audio: ref_audio
+    handler._restore_configured_voice = lambda: None
 
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", lambda **kwargs: nullcontext(True))
@@ -882,6 +946,7 @@ def test_process_custom_voice_uses_assistant_language_only_when_enabled(
         ],
     )
     handler._apply_session_voice_override = lambda *args: None
+    handler._restore_configured_voice = lambda: None
 
     monkeypatch.setattr(pipeline_console, "print", lambda *args, **kwargs: None)
     monkeypatch.setattr(qwen3_tts_module, "MLXLockContext", lambda **kwargs: nullcontext(True))
