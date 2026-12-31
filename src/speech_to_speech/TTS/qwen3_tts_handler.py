@@ -525,7 +525,8 @@ class Qwen3TTSHandler(BaseTTSHandler):
         model_type: str,
         runtime_config: RuntimeConfig | None = None,
         response: RealtimeResponseCreateParams | None = None,
-    ) -> None:
+    ) -> bool:
+        """Apply the requested voice, if any, and return whether one was applied."""
         session_voice: Optional[str] = None
         if response and response.audio and response.audio.output:
             resp_voice = response.audio.output.voice
@@ -536,7 +537,7 @@ class Qwen3TTSHandler(BaseTTSHandler):
             sess_voice = output.voice if output is not None else None
             session_voice = str(sess_voice) if sess_voice else None
         if not session_voice:
-            return
+            return False
 
         if model_type == "custom_voice":
             supported_speakers = self._supported_speakers()
@@ -551,23 +552,24 @@ class Qwen3TTSHandler(BaseTTSHandler):
                         session_voice,
                         supported_text,
                     )
-                    return
+                    return False
                 session_voice = speaker
 
             self.speaker = session_voice
             self.ref_audio = None
             self._clear_cached_voice_reference()
-            return
+            return True
 
         if self._resolve_audio_path(session_voice) is not None:
             self.ref_audio = session_voice
             self._clear_cached_voice_reference()
-            return
+            return True
 
         logger.warning(
             "Ignoring Qwen3-TTS session voice override because it is not an audio file path: %r",
             session_voice,
         )
+        return False
 
     def warmup(self) -> None:
         logger.info(f"Warming up {self.__class__.__name__}")
@@ -866,7 +868,10 @@ class Qwen3TTSHandler(BaseTTSHandler):
         self._spoken_text: str | None = text
 
         model_type = self._model_type()
-        self._apply_session_voice_override(model_type, runtime_config, response)
+        # Start over from the configured voice so a response override ends with its response.
+        self._restore_configured_voice()
+        if not self._apply_session_voice_override(model_type, None, response):
+            self._apply_session_voice_override(model_type, runtime_config)
 
         request_language = self._language_for_utterance(language_code, tts_input.selected_language)
 
@@ -1068,11 +1073,14 @@ class Qwen3TTSHandler(BaseTTSHandler):
             timer=timer,
         )
 
-    def on_session_end(self) -> None:
+    def _restore_configured_voice(self) -> None:
         self.speaker = self._initial_speaker
         self.ref_audio = self._initial_ref_audio
         self.ref_spk = self._initial_ref_spk
         self.ref_rvq = self._initial_ref_rvq
+
+    def on_session_end(self) -> None:
+        self._restore_configured_voice()
         logger.debug("Qwen3-TTS session state reset")
 
     def cleanup(self) -> None:
