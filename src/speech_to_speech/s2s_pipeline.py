@@ -77,7 +77,8 @@ except (LookupError, OSError):
 # caching allows ~50% compilation time reduction
 # see https://docs.google.com/document/d/1y5CRfMLdwEoF1nTk9q8qEu1mgMUuUtvhklPKJ2emLU8/edit#heading=h.o2asbxsrp1ma
 CURRENT_DIR = Path(__file__).resolve().parent
-os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(CURRENT_DIR, "tmp")
+# Respect an external cache when the installed package is read-only.
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(CURRENT_DIR, "tmp"))
 
 logger = logging.getLogger(__name__)
 logging.getLogger("numba").setLevel(logging.WARNING)  # quiet down numba logs

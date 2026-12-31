@@ -24,6 +24,7 @@ from speech_to_speech.VAD.vad_iterator import VADIterator
 
 if TYPE_CHECKING:
     from speech_to_speech.VAD.firered_vad_iterator import FireRedVadIterator
+    from speech_to_speech.VAD.smart_turn import JevTurnAnalyzer, SmartTurnAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         response_playing: Event | None = None,
         has_pending_playback: Callable[[], bool] | None = None,
         barge_in_min_confident_speech_ms: int = 0,
+        smart_turn_backend: str = "smart-turn",
     ) -> None:
         if not 0 < confident_thresh <= 1:
             raise ValueError("confident_thresh must be in (0, 1]")
@@ -135,7 +137,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self.speculative_reopen_ms = speculative_reopen_ms
         self.short_segment_merge_ms = max(0, short_segment_merge_ms)
         self._last_turn_detection: dict | None = None
-        self.smart_turn_analyzer = None
+        self.smart_turn_analyzer: SmartTurnAnalyzer | JevTurnAnalyzer | None = None
         self.smart_turn_max_wait_ms = smart_turn_max_wait_ms
         self.smart_turn_incomplete_delay_ms = smart_turn_incomplete_delay_ms
         if smart_turn:
@@ -145,13 +147,22 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 raise ValueError(
                     f"smart_turn_incomplete_delay_ms must be at least 0, got {smart_turn_incomplete_delay_ms}"
                 )
-            from speech_to_speech.VAD.smart_turn import SmartTurnAnalyzer
+            if smart_turn_backend == "smart-turn":
+                from speech_to_speech.VAD.smart_turn import SmartTurnAnalyzer
 
-            self.smart_turn_analyzer = SmartTurnAnalyzer(
-                model_path=smart_turn_model_path,
-                threshold=smart_turn_threshold,
-                cpu_count=smart_turn_cpu_count,
-            )
+                self.smart_turn_analyzer = SmartTurnAnalyzer(
+                    model_path=smart_turn_model_path,
+                    threshold=smart_turn_threshold,
+                    cpu_count=smart_turn_cpu_count,
+                )
+            elif smart_turn_backend == "jev":
+                from speech_to_speech.VAD.smart_turn import JevTurnAnalyzer
+
+                self.smart_turn_analyzer = JevTurnAnalyzer(
+                    model_path=smart_turn_model_path, threshold=smart_turn_threshold
+                )
+            else:
+                raise ValueError(f"Unknown smart_turn_backend: {smart_turn_backend}")
         self.unanswered_reopen_ms = max(
             self.speculative_reopen_ms,
             unanswered_reopen_ms,

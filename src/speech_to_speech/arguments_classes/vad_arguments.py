@@ -101,11 +101,11 @@ class VADHandlerArguments:
     )
     smart_turn: bool = option(
         True,
-        "Use Smart Turn v3.2 after Silero finalizes a Realtime turn to choose how long assistant output remains speculative. Enabled by default; pass --no_smart_turn to disable it.",
+        "Use the selected turn classifier after VAD finalizes a Realtime turn to choose how long assistant output remains speculative. Enabled by default; pass --no_smart_turn to disable it.",
     )
     smart_turn_model_path: str | None = option(
         None,
-        "Optional path to a Smart Turn v3.x CPU ONNX model. When omitted, the latest supported v3.2 CPU model is downloaded from pipecat-ai/smart-turn-v3.",
+        "Local checkpoint directory (required for Jev) or Smart Turn ONNX file (defaults to the v3.2 CPU download).",
     )
     smart_turn_threshold: float = option(
         0.5,
@@ -130,4 +130,11 @@ class VADHandlerArguments:
         0,
         "min_confident_speech_ms to use while the assistant is speaking (including buffered playback). "
         "Requires min_confident_speech_ms > 0. 0 keeps min_confident_speech_ms. Default is 0.",
+    )
+    smart_turn_backend: str = field(
+        default="smart-turn",
+        metadata={
+            "choices": ("smart-turn", "jev"),
+            "help": "Turn completion classifier. Use Smart Turn v3.2 (default) or a local Qwen-Audio-Jev Tiny checkpoint.",
+        },
     )

@@ -11,6 +11,41 @@ FireRed uses `FireRedStreamVad` speech-start and speech-end events. It does not 
 
 Streaming FireRedVAD has no published benchmark yet. Silero remains the default.
 
+## Turn completion
+
+After VAD finds a pause, the turn classifier decides how long to hold a reply
+in case the speaker continues. Smart Turn v3.2 remains the default.
+`--no_smart_turn` disables classification for both backends.
+
+To use [Qwen-Audio-Jev Tiny](https://github.com/QwenAudio/Qwen-Audio-Jev) on CPU,
+first install the project as usual. In that environment, install the Jev SDK
+from source for its `turn_completion` module and download the
+[model](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) once.
+The [model weights](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny/blob/63057b786f90c0faf5a98ffaa285e05c9bb76a5d/LICENSE)
+are licensed separately under CC BY-NC-SA 4.0.
+
+```bash
+python -m pip install "qwen-audio-jev[hf] @ git+https://github.com/QwenAudio/Qwen-Audio-Jev.git"
+hf download FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny --revision 63057b786f90c0faf5a98ffaa285e05c9bb76a5d --local-dir checkpoints/jev-tiny
+speech-to-speech serve --smart_turn_backend jev --smart_turn_model_path checkpoints/jev-tiny
+```
+
+If the installation directory is read-only, set `TORCHINDUCTOR_CACHE_DIR`
+to a writable directory before starting the server.
+
+The Jev classifier uses the CPU. The rest of the pipeline keeps its usual
+hardware and dependency requirements.
+
+Each pipeline loads one local checkpoint. Jev scores up to the last eight seconds
+of audio at each endpoint. Scores above `--smart_turn_threshold` (default 0.5)
+keep the normal reopen window. A lower or equal score allows up to
+`--smart_turn_max_wait_ms` (2000 ms) to resume and delays processing by
+`--smart_turn_incomplete_delay_ms` (600 ms) within that window.
+Tune the threshold on recordings cut by your VAD. A manually trimmed clip
+can score differently from the same utterance with leading and trailing silence.
+If scoring fails, the pipeline uses its normal reopen window.
+`--smart_turn_cpu_count` controls ONNX Runtime for the default backend only.
+
 ## Opening a turn on confident speech (opt-in, Silero)
 
 By default a new turn opens once a segment holds `--min_speech_ms` (384 ms) of active
