@@ -44,8 +44,23 @@ def test_auto_skips_available_devices_the_handler_does_not_support(monkeypatch: 
 
 
 def test_explicit_supported_device_is_kept_with_its_index(monkeypatch: pytest.MonkeyPatch) -> None:
-    _available(monkeypatch)
+    _available(monkeypatch, "cuda")
     assert resolve_device("cuda:1", TORCH_DEVICES, "Test") == "cuda:1"
+
+
+def test_explicit_unavailable_device_is_rejected_at_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    _available(monkeypatch)
+    with pytest.raises(
+        ValueError,
+        match=r"Paraformer STT: device 'cuda' is not available on this machine; use 'auto' or one of: cuda, npu, xpu, mps, cpu\.",
+    ):
+        resolve_device("cuda", TORCH_DEVICES, "Paraformer STT")
+
+
+def test_explicit_indexed_unavailable_device_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    _available(monkeypatch)
+    with pytest.raises(ValueError, match=r"Test: device 'cuda:1' is not available on this machine"):
+        resolve_device("cuda:1", TORCH_DEVICES, "Test")
 
 
 def test_explicit_unsupported_device_names_the_supported_devices() -> None:
@@ -122,6 +137,8 @@ def test_chattts_passes_its_device_to_the_model(
     sys.modules.pop("speech_to_speech.TTS.chatTTS_handler", None)
     from speech_to_speech.TTS.chatTTS_handler import ChatTTSHandler
 
+    if device == "mps":
+        _available(monkeypatch, "mps")
     _FakeChat.loads = []
     handler = object.__new__(ChatTTSHandler)
     handler.setup(Event(), device=device)
