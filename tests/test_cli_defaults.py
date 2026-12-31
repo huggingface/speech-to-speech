@@ -62,6 +62,7 @@ def test_release_defaults_match_local_qwen35_parakeet_qwen3_profile():
     assert vad_args.min_speech_continuation_ms == 192
     assert vad_args.realtime_processing_pause == 0.5
     assert vad_args.smart_turn is True
+    assert vad_args.smart_turn_backend == "smart-turn"
     assert responses_api_args.model_name == "gpt-5.6-terra"
     assert responses_api_args.chat_size == 30
     assert responses_api_args.responses_api_stream is True
@@ -214,6 +215,14 @@ def test_raw_json_enables_diagnostic_output(flags):
 def test_serve_rejects_client_verbose_flag():
     with pytest.raises(ValueError, match="verbose"):
         parse_arguments(["--verbose"], command="serve")
+
+
+def test_jev_turn_classifier_uses_a_local_directory(tmp_path):
+    args = parse_arguments(["--smart_turn_backend", "jev", "--smart_turn_model_path", str(tmp_path)], command="serve")
+
+    assert args.vad_handler_kwargs.smart_turn_backend == "jev"
+    assert args.vad_handler_kwargs.smart_turn_model_path == str(tmp_path)
+    assert args.vad_handler_kwargs.vad == "silero"
 
 
 def test_vad_firered_flag_is_accepted():
@@ -378,6 +387,7 @@ def test_parse_arguments_accepts_smart_turn_options():
 
     vad_args = args.vad_handler_kwargs
     assert vad_args.smart_turn is True
+    assert vad_args.smart_turn_backend == "smart-turn"
     assert vad_args.smart_turn_model_path == "/models/smart-turn.onnx"
     assert vad_args.smart_turn_threshold == 0.7
     assert vad_args.smart_turn_max_wait_ms == 2500

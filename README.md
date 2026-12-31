@@ -651,6 +651,8 @@ Hosted LLMs still need a connection.
 Smart Turn uses a separate ONNX checkpoint. A cached checkpoint works with `HF_HUB_OFFLINE=1`; for an explicit,
 cache-independent setup, pass `--smart_turn_model_path /path/to/smart-turn-v3.2-cpu.onnx`. If the checkpoint is not
 available, pass `--no_smart_turn` to disable Smart Turn.
+Alternatively, [use a local Qwen-Audio-Jev Tiny checkpoint](./src/speech_to_speech/VAD/README.md#turn-completion)
+to decide whether a pause sounds like the end of a turn.
 
 ## Multi-Language Support
 
