@@ -20,6 +20,21 @@ def test_remove_unspeechable_normalizes_smart_apostrophes() -> None:
     assert remove_unspeechable("I’ll reply if here’s the plan.") == "I'll reply if here's the plan."
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Take it for 5\u201110 days.", "Take it for 5-10 days."),  # non-breaking hyphen
+        ("a state\u2010of\u2010the\u2010art model", "a state-of-the-art model"),  # hyphen
+        ("Call 555\u20120199.", "Call 555-0199."),  # figure dash
+        ("It is \u22125 degrees.", "It is -5 degrees."),  # minus sign
+    ],
+)
+def test_remove_unspeechable_keeps_unicode_hyphens(text: str, expected: str) -> None:
+    """Dropping them would join the numbers and words they separate ("510 days")."""
+    assert remove_unspeechable(text) == expected
+    assert "".join(remove_unspeechable(char) for char in text) == expected
+
+
 def test_remove_unspeechable_keeps_text_and_drops_emoji() -> None:
     assert remove_unspeechable("Hello 👋 lobster 🦞") == "Hello  lobster "
 
