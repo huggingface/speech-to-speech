@@ -1,15 +1,17 @@
 from dataclasses import dataclass, field
 
 from speech_to_speech.arguments_classes._fields import option
+from speech_to_speech.arguments_classes.gated_vad_arguments import GatedVADArguments
 
 
 @dataclass
-class VADHandlerArguments:
+class VADHandlerArguments(GatedVADArguments):
     vad: str = field(
         default="silero",
         metadata={
-            "choices": ("silero", "firered"),
-            "help": "Voice activity detector. Default is silero. firered requires the optional "
+            "choices": ("silero", "silero-gated", "firered"),
+            "help": "Voice activity detector. silero-gated enables optional Hush and WeSpeaker settings. "
+            "firered requires the optional "
             "fireredvad extra and --vad_firered_model_dir pointing at Stream-VAD weights.",
         },
     )

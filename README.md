@@ -115,6 +115,7 @@ It listens at `ws://127.0.0.1:8765/v1/realtime`. Connect with:
 * [Supported components](#supported-components)
 * [Commands](#commands)
 * [Realtime API](#realtime-api)
+* [Recovering the self-hosted voice deployment](#recovering-the-self-hosted-voice-deployment)
 * [LLM backends](#llm-backends)
 * [Multi-language support](#multi-language-support)
 * [OmniVoice](#omnivoice)
@@ -429,6 +430,15 @@ with client.realtime.connect(model="local") as conn:
 ```
 
 The server implements the core Realtime event set: `input_audio_buffer.append`, `session.update`, `conversation.item.create`, `conversation.item.truncate`, `response.create`, and `response.cancel` inbound; speech start/stop, streaming transcription, audio deltas, tool calls, and `response.done` outbound. CI connects pinned `@openai/agents` `RealtimeSession` instances through the SDK's stock WebSocket and WebRTC transports. This is a tested core subset, not a claim of full OpenAI Realtime API equivalence. The event matrix, architecture, and design details live in the [Realtime Engine README](./src/speech_to_speech/api/openai_realtime/README.md).
+
+### Recovering the self-hosted voice deployment
+
+To restore the custom Realtime server and browser test flow on a replacement
+machine, follow the [Speech-to-Speech Ecosystem Recovery Playbook](./docs/speech-to-speech-ecosystem-recovery-playbook.md).
+It explains how to clone the reviewed baseline from the maintained fork (or
+use the saved snapshot if that branch cannot be fetched), download model
+weights and build native libraries separately from source, provision secrets
+and Cloudflare tunnel credentials, and verify the public API and browser flow.
 
 ### LLM Proxy
 

@@ -18,9 +18,14 @@ from speech_to_speech.STT.transcription_notifier import TranscriptionNotifier
 def _notifier(
     text_output_queue: Queue | None = None,
     should_listen: Event | None = None,
+    empty_transcription_is_failure: bool = False,
 ) -> TranscriptionNotifier:
     notifier = object.__new__(TranscriptionNotifier)
-    notifier.setup(text_output_queue=text_output_queue, should_listen=should_listen)
+    notifier.setup(
+        text_output_queue=text_output_queue,
+        should_listen=should_listen,
+        empty_transcription_is_failure=empty_transcription_is_failure,
+    )
     return notifier
 
 
@@ -69,6 +74,36 @@ def test_empty_final_transcription_reenables_listening_without_runtime_config():
     assert list(notifier.process(Transcription(text="", language_code="en"))) == []
 
     assert should_listen.is_set()
+
+
+def test_configured_empty_final_transcription_emits_failure_with_turn_identity():
+    text_output_queue = Queue()
+    should_listen = Event()
+    notifier = _notifier(
+        text_output_queue=text_output_queue,
+        should_listen=should_listen,
+        empty_transcription_is_failure=True,
+    )
+
+    assert list(
+        notifier.process(
+            Transcription(
+                text="  ",
+                language_code="en",
+                turn_id="turn_17",
+                turn_revision=3,
+                speech_stopped_at_s=45.0,
+            )
+        )
+    ) == []
+
+    event = text_output_queue.get_nowait()
+    assert isinstance(event, TranscriptionFailedEvent)
+    assert event.message == "Speech was detected, but no transcript was produced."
+    assert event.turn_id == "turn_17"
+    assert event.turn_revision == 3
+    assert not should_listen.is_set()
+    assert text_output_queue.empty()
 
 
 def test_transcription_failure_defers_listening_change_to_realtime_owner():

@@ -7,7 +7,9 @@ validated for correct type, attributes, and state transitions.
 import base64
 import hashlib
 import json
+import wave
 from functools import partial
+from pathlib import Path
 from queue import Queue
 from threading import Event, Thread
 
@@ -536,6 +538,32 @@ class TestHandleAudioAppend:
         evt = _make_audio_append(audio_b64)
         chunks = service.handle_audio_append(conn_id, evt)
         assert len(chunks) == 1
+
+    def test_24khz_audio_is_invariant_to_browser_or_larger_append_chunks(self, service):
+        fixture_path = Path(__file__).parents[2] / "test-flow" / "verification-data" / "realtime-known-phrase.wav"
+        with wave.open(str(fixture_path), "rb") as source:
+            assert (source.getnchannels(), source.getsampwidth(), source.getframerate()) == (1, 2, 24000)
+            pcm = source.readframes(source.getnframes())
+
+        def normalized_pipeline_pcm(client_chunk_samples: int) -> bytes:
+            conn_id = service.register()
+            chunks: list[bytes] = []
+            chunk_bytes = client_chunk_samples * 2
+            for offset in range(0, len(pcm), chunk_bytes):
+                chunks.extend(service.audio.append_pcm(conn_id, pcm[offset : offset + chunk_bytes], 24000))
+            flushed, error = service.audio.handle_audio_commit(conn_id)
+            assert error is None
+            chunks.extend(flushed)
+            remainder = service._state(conn_id).audio_remainder
+            service.unregister(conn_id)
+            return b"".join(chunks) + remainder
+
+        browser_chunks = normalized_pipeline_pcm(2400)
+        larger_chunks = normalized_pipeline_pcm(8192)
+
+        assert browser_chunks
+        assert len(browser_chunks) % 2 == 0
+        assert browser_chunks == larger_chunks
 
 
 # ===================================================================
@@ -3317,6 +3345,41 @@ class TestDispatchPipelineEvent:
             assert tracker._committed == set()
             assert tracker.begin_reopen_candidate("turn_1", 0) is None
 
+    def test_final_transcription_failure_allows_the_next_turn(self, dispatch, text_prompt_queue, should_listen):
+        dispatch(SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        dispatch(SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1", turn_revision=0))
+        failure = dispatch(
+            TranscriptionFailedEvent(
+                message="Speech was detected, but no transcript was produced.",
+                turn_id="turn_1",
+                turn_revision=0,
+            )
+        )
+
+        assert len(failure) == 1
+        assert isinstance(failure[0], ConversationItemInputAudioTranscriptionFailedEvent)
+        assert should_listen.is_set()
+
+        next_start = dispatch(SpeechStartedEvent(turn_id="turn_2", turn_revision=0))
+        assert len(next_start) == 1
+        dispatch(SpeechStoppedEvent(duration_s=1.5, turn_id="turn_2", turn_revision=0))
+        next_completion = dispatch(
+            TranscriptionCompletedEvent(
+                transcript="the next turn works",
+                turn_id="turn_2",
+                turn_revision=0,
+            )
+        )
+
+        assert any(
+            isinstance(event, ConversationItemInputAudioTranscriptionCompletedEvent)
+            and event.transcript == "the next turn works"
+            for event in next_completion
+        )
+        request = text_prompt_queue.get_nowait()
+        assert request.turn_id == "turn_2"
+        assert text_prompt_queue.empty()
+
     def test_stale_transcription_failure_does_not_reenable_listening(self, runtime_config):
         text_prompt_queue = Queue()
         should_listen = Event()
@@ -3339,6 +3402,52 @@ class TestDispatchPipelineEvent:
 
         assert events == []
         assert not should_listen.is_set()
+        assert text_prompt_queue.empty()
+        service.unregister(conn_id)
+
+    def test_empty_transcription_failure_is_discarded_when_reopened_revision_recovers(
+        self, runtime_config, should_listen
+    ):
+        text_prompt_queue = Queue()
+        service, conn_id, tracker = _speculative_service(runtime_config, should_listen, text_prompt_queue)
+        assert tracker.start_turn() == ("turn_1", 0)
+        service.dispatch_pipeline_event(conn_id, SpeechStartedEvent(turn_id="turn_1", turn_revision=0))
+        service.dispatch_pipeline_event(conn_id, SpeechStoppedEvent(duration_s=1.0, turn_id="turn_1", turn_revision=0))
+        tracker.start_reopen_grace("turn_1", 0, 10.0)
+
+        early_failure = service.dispatch_pipeline_event(
+            conn_id,
+            TranscriptionFailedEvent(
+                message="Speech was detected, but no transcript was produced.",
+                turn_id="turn_1",
+                turn_revision=0,
+            ),
+        )
+        assert early_failure == []
+        assert text_prompt_queue.empty()
+
+        revision = reopen(tracker)
+        assert revision == 1
+        service.dispatch_pipeline_event(
+            conn_id,
+            SpeechStartedEvent(turn_id="turn_1", turn_revision=revision, reopened=True),
+        )
+        service.dispatch_pipeline_event(
+            conn_id,
+            SpeechStoppedEvent(duration_s=2.0, turn_id="turn_1", turn_revision=revision),
+        )
+        recovered = service.dispatch_pipeline_event(
+            conn_id,
+            TranscriptionCompletedEvent(
+                transcript="hello again",
+                turn_id="turn_1",
+                turn_revision=revision,
+            ),
+        )
+
+        assert not any(isinstance(event, ConversationItemInputAudioTranscriptionFailedEvent) for event in recovered)
+        request = text_prompt_queue.get_nowait()
+        assert request.turn_revision == revision
         assert text_prompt_queue.empty()
         service.unregister(conn_id)
 

@@ -14,6 +14,13 @@ from speech_to_speech.utils.request_tracing import safe_identifier
 # switch reasoning off on providers that support it (e.g. gpt-5.x, HF router).
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
+SEMANTIC_VAD_EAGERNESS_PRESETS: dict[str, tuple[float, int]] = {
+    "low": (0.78, 2800),
+    "medium": (0.60, 1800),
+    "auto": (0.60, 1800),
+    "high": (0.42, 900),
+}
+
 
 def reasoning_effort_of(params: Any) -> str | None:
     """Read ``reasoning.effort`` from a Realtime session or response config.
@@ -54,6 +61,41 @@ def _turn_detection_value(td: Any, name: str) -> Any:
     if td is None:
         return None
     return td.get(name) if isinstance(td, dict) else getattr(td, name, None)
+
+
+def _extract_turn_detection_update(update: BaseModel) -> tuple[bool, Any]:
+    """Return ``(present, raw_value)`` from either GA or legacy beta path."""
+    if "audio" in update.model_fields_set and update.audio is not None:
+        audio = update.audio
+        if "input" in getattr(audio, "model_fields_set", set()) and audio.input is not None:
+            input_audio = audio.input
+            if "turn_detection" in getattr(input_audio, "model_fields_set", set()):
+                return True, input_audio.turn_detection
+    extra = getattr(update, "model_extra", None) or {}
+    if isinstance(extra, dict) and "turn_detection" in extra:
+        return True, extra["turn_detection"]
+    return False, None
+
+
+def normalize_turn_detection(td: Any) -> dict[str, Any] | None:
+    """Normalize a GA or legacy beta ``turn_detection`` value to a dict or ``None``."""
+    if td is None:
+        return None
+    data = td.model_dump(exclude_none=True) if isinstance(td, BaseModel) else dict(td)
+    td_type = data.get("type")
+    if td_type == "none":
+        return None
+    if td_type is not None:
+        data["type"] = td_type
+    if "threshold" in data and data["threshold"] is not None:
+        data["threshold"] = max(0.0, min(1.0, float(data["threshold"])))
+    if "silence_duration_ms" in data and data["silence_duration_ms"] is not None:
+        data["silence_duration_ms"] = max(100, int(data["silence_duration_ms"]))
+    if "eagerness" in data and isinstance(data["eagerness"], str):
+        eagerness = data["eagerness"].strip().lower()
+        if eagerness in SEMANTIC_VAD_EAGERNESS_PRESETS:
+            data["eagerness"] = eagerness
+    return data
 
 
 def validate_false_interruption(params: Any, *, transcribes_speech: bool = True) -> str | None:
@@ -191,6 +233,48 @@ class RuntimeConfig(BaseModel):
         return val if isinstance(val, int) and not isinstance(val, bool) else None
 
     @property
+    def turn_detection_mode(self) -> str:
+        """Effective turn detection mode: ``"none"``, ``"semantic_vad"``, or ``"server_vad"``."""
+        td = _turn_detection_of(self.session)
+        if td is None:
+            return "none"
+        td_type = _turn_detection_value(td, "type")
+        if td_type == "none":
+            return "none"
+        if td_type == "semantic_vad":
+            return "semantic_vad"
+        return "server_vad"
+
+    @property
+    def smart_turn_enabled(self) -> bool:
+        """Whether Smart Turn EOT detection is active for this session."""
+        return self.turn_detection_mode == "semantic_vad"
+
+    @property
+    def smart_turn_eagerness_params(self) -> tuple[float, int]:
+        """Return ``(threshold, max_pause_ms)`` for the current semantic_vad eagerness."""
+        eagerness = _turn_detection_value(_turn_detection_of(self.session), "eagerness")
+        if isinstance(eagerness, str):
+            preset = SEMANTIC_VAD_EAGERNESS_PRESETS.get(eagerness.strip().lower())
+            if preset is not None:
+                return preset
+        return SEMANTIC_VAD_EAGERNESS_PRESETS["auto"]
+
+    @property
+    def vad_threshold(self) -> float | None:
+        val = _turn_detection_value(_turn_detection_of(self.session), "threshold")
+        if val is None or isinstance(val, bool):
+            return None
+        return max(0.0, min(1.0, float(val)))
+
+    @property
+    def vad_min_silence_ms(self) -> int | None:
+        val = _turn_detection_value(_turn_detection_of(self.session), "silence_duration_ms")
+        if val is None or isinstance(val, bool):
+            return None
+        return max(100, int(val))
+
+    @property
     def input_audio_transcription_snapshots_enabled(self) -> bool:
         """Whether the client has opted in to replaceable speculative transcript snapshots.
 
@@ -223,6 +307,10 @@ class RuntimeConfig(BaseModel):
         ):
             setattr(update, "reasoning", {**old_reasoning, **new_reasoning})
         _apply_update(self.session, update)
+        has_td, raw_td = _extract_turn_detection_update(update)
+        if has_td:
+            assert self.session.audio is not None and self.session.audio.input is not None
+            self.session.audio.input.turn_detection = normalize_turn_detection(raw_td)
 
     @property
     def selected_language(self) -> str | None:

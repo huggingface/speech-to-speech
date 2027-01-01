@@ -54,6 +54,13 @@ _MODULE_PIPELINE = {
 _PATH_FIELDS = {
     "vad_firered_model_dir",
     "smart_turn_model_path",
+    "denoiser_library_path",
+    "denoiser_model_path",
+    "speaker_model_path",
+    "enrollment_wav_path",
+    "tinyasr_lib_path",
+    "tinyasr_model_path",
+    "tinyasr_vad_path",
     "irodori_ref_audio",
     "omnivoice_ref_audio",
     "omnivoice_voice_clone_prompt",

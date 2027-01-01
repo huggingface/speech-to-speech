@@ -17,6 +17,7 @@ from speech_to_speech.pipeline.messages import (
     AudioOutput,
     EndOfResponse,
     GenerateResponseRequest,
+    ManualAudioCommit,
     LLMResponseChunk,
     PartialTranscription,
     TTSInput,
@@ -29,7 +30,7 @@ from speech_to_speech.pipeline.messages import (
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 
 # ── VAD stage ─────────────────────────────────────────────────────────
-VADIn: TypeAlias = bytes | tuple[bytes, RuntimeConfig]
+VADIn: TypeAlias = bytes | tuple[bytes, RuntimeConfig] | ManualAudioCommit
 VADOut: TypeAlias = VADAudio
 
 # ── STT stage ─────────────────────────────────────────────────────────

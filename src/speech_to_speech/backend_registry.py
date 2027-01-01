@@ -54,6 +54,7 @@ from speech_to_speech.arguments_classes.responses_api_language_model_arguments i
 )
 from speech_to_speech.arguments_classes.sense_voice_stt_arguments import SenseVoiceSTTHandlerArguments
 from speech_to_speech.arguments_classes.supertonic_tts_arguments import SupertonicTTSHandlerArguments
+from speech_to_speech.arguments_classes.tinyasr_arguments import TinyASRSTTHandlerArguments
 from speech_to_speech.arguments_classes.vllm_realtime_stt_arguments import VLLMRealtimeSTTHandlerArguments
 from speech_to_speech.arguments_classes.whisper_stt_arguments import WhisperSTTHandlerArguments
 from speech_to_speech.arguments_classes.zerogpu_arguments import (
@@ -446,6 +447,12 @@ STT_BACKENDS = build_backend_registry(
             "sense_voice_handler.SenseVoiceSTTHandler",
             config_prefix="sense_voice_stt",
             required_extra="sensevoice",
+        ),
+        _batch_stt(
+            "tinyasr",
+            TinyASRSTTHandlerArguments,
+            "tinyasr_handler.TinyASRSTTHandler",
+            config_prefix="tinyasr",
         ),
         _batch_stt(
             "qwen3-asr", Qwen3ASRSTTHandlerArguments, "qwen3_asr_handler.Qwen3ASRSTTHandler", config_prefix="qwen3_asr"
