@@ -3,6 +3,7 @@
 import ast
 import json
 import logging
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -28,6 +29,7 @@ def worker_definitions():
         Lock=Lock,
         Thread=Thread,
         np=np,
+        shutil=shutil,
         time=time,
         json=json,
         uuid4=uuid4,
@@ -57,6 +59,16 @@ def requests(directory, count=1):
     raise AssertionError("Requests never reached simulated GPU worker")
 
 
+def assert_leases_removed(root):
+    deadline = time.monotonic() + 2
+    while any(root.iterdir()):
+        if time.monotonic() >= deadline:
+            remaining = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+            assert not remaining, f"Retired lease artifacts remain: {remaining}"
+            return
+        time.sleep(0.005)
+
+
 def complete(directory, request, value):
     ident = request.name.split(".")[0]
     (directory / f"{ident}.accepted").touch()
@@ -82,6 +94,39 @@ def test_concurrent_stages_share_allocation_and_keep_results_separate(broker_typ
         ]
         assert [job.result(timeout=4)[0]["value"] for job in jobs] == ["first", "second"]
     assert broker.leases_started == 1
+    assert_leases_removed(tmp_path)
+
+
+def test_retired_lease_waits_for_last_reader_without_removing_new_lease(broker_type, tmp_path):
+    release = Event()
+
+    def runner(ident):
+        directory = tmp_path / ident
+        if broker.leases_started == 1:
+            complete(directory, requests(directory)[0], "first")
+        else:
+            release.wait(2)
+        yield {"status": "ready"}
+
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    stream = broker.submit("tokens", {})
+    try:
+        assert next(stream)["value"] == "first"
+        old = broker.current
+        deadline = time.monotonic() + 2
+        while not (old / "finished").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        new = broker._ensure_lease()
+        assert new != old
+        assert list(old.glob("*.events"))
+        assert list(stream) == []
+        assert broker.current == new
+        assert new.is_dir()
+    finally:
+        stream.close()
+        release.set()
+    assert_leases_removed(tmp_path)
 
 
 def test_completed_request_artifacts_are_cleaned_up(broker_type, tmp_path):
@@ -101,10 +146,13 @@ def test_completed_request_artifacts_are_cleaned_up(broker_type, tmp_path):
 
 
 def test_cleanup_failure_preserves_result_and_continues(broker_type, tmp_path, monkeypatch, caplog):
+    release = Event()
+
     def runner(ident):
         directory = tmp_path / ident
         complete(directory, requests(directory)[0], "hello")
         yield {"status": "ready"}
+        release.wait(2)
 
     failed = []
     unlink = Path.unlink
@@ -117,11 +165,15 @@ def test_cleanup_failure_preserves_result_and_continues(broker_type, tmp_path, m
 
     monkeypatch.setattr(Path, "unlink", fail_once)
     broker = broker_type(runner, tmp_path, wait_timeout=3)
-    assert list(broker.submit("transcribe", {"audio": np.zeros(4)})) == [{"kind": "result", "value": "hello"}]
-    path = failed[0]
-    assert list(path.parent.glob(f"{path.name.split('.')[0]}.*")) == [path]
-    assert path.name in caplog.text
-    assert "file busy" in caplog.text
+    try:
+        assert list(broker.submit("transcribe", {"audio": np.zeros(4)})) == [{"kind": "result", "value": "hello"}]
+        path = failed[0]
+        assert list(path.parent.glob(f"{path.name.split('.')[0]}.*")) == [path]
+        assert path.name in caplog.text
+        assert "file busy" in caplog.text
+    finally:
+        release.set()
+    assert_leases_removed(tmp_path)
 
 
 def test_retired_lease_retries_only_unaccepted_command(broker_type, tmp_path):
@@ -168,6 +220,7 @@ def test_allocation_failure_reaches_every_waiter(broker_type, tmp_path):
             with pytest.raises(RuntimeError, match="quota unavailable"):
                 job.result(timeout=4)
     assert broker.leases_started == 1
+    assert_leases_removed(tmp_path)
 
 
 def test_silent_worker_has_bounded_wait(broker_type, tmp_path):
@@ -183,6 +236,7 @@ def test_silent_worker_has_bounded_wait(broker_type, tmp_path):
             list(broker.submit("tokens", {}))
     finally:
         release.set()
+    assert_leases_removed(tmp_path)
 
 
 def test_prepare_waits_for_true_marker_and_reuses_live_allocation(broker_type, atomic_json, tmp_path, monkeypatch):
@@ -225,11 +279,7 @@ def test_prepare_waits_for_true_marker_and_reuses_live_allocation(broker_type, a
         release.set()
         publish.set()
         finish.set()
-        # Let the broker finish writing lifecycle markers before tmp_path cleanup.
-        deadline = time.monotonic() + 2
-        while broker.current is not None and not (broker.current / "finished").exists():
-            assert time.monotonic() < deadline, "Simulated worker did not finish"
-            time.sleep(0.002)
+    assert_leases_removed(tmp_path)
 
 
 def test_prepare_surfaces_failure_and_bounds_wait(broker_type, tmp_path):
@@ -253,6 +303,7 @@ def test_prepare_surfaces_failure_and_bounds_wait(broker_type, tmp_path):
         assert broker.leases_started == 1
     finally:
         finish.set()
+    assert_leases_removed(tmp_path)
 
 
 def _late_failure_path():
@@ -302,8 +353,8 @@ def test_submit_reports_a_failure_written_between_its_checks(worker_definitions,
         list(broker.submit("tokens", {}))
 
 
-@pytest.mark.parametrize("accepted", [False, True])
-def test_cancel_pending_command_returns_before_worker_and_leaves_tombstone(broker_type, tmp_path, accepted):
+@pytest.mark.parametrize("operation, accepted", [("synthesize", False), ("synthesize", True), ("transcribe", True)])
+def test_cancel_pending_command_returns_before_worker_and_leaves_tombstone(broker_type, tmp_path, operation, accepted):
     entered, release, cancelled = Event(), Event(), Event()
 
     def runner(ident):
@@ -316,23 +367,25 @@ def test_cancel_pending_command_returns_before_worker_and_leaves_tombstone(broke
         yield {"status": "ready"}
 
     broker = broker_type(runner, tmp_path, wait_timeout=3)
-    try:
-        with ThreadPoolExecutor(1) as pool:
-            job = pool.submit(lambda: list(broker.submit("synthesize", {}, cancelled=cancelled.is_set)))
-            try:
-                assert entered.wait(1)
-                cancelled.set()
-                assert job.result(timeout=0.5) == []
-                assert list(broker.current.glob("*.abandoned"))
-                assert not (broker.current / "finished").exists()
-            finally:
-                release.set()
-    finally:
-        release.set()
-        deadline = time.monotonic() + 2
-        while broker.current is not None and not (broker.current / "finished").exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.002)
+    payload = {"audio": np.zeros(4)} if operation == "transcribe" else {}
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(lambda: list(broker.submit(operation, payload, cancelled=cancelled.is_set)))
+        try:
+            assert entered.wait(1)
+            directory = broker.current
+            request = requests(directory)[0]
+            ident = request.name.split(".")[0]
+            if accepted:
+                assert (directory / f"{ident}.accepted").exists()
+            if operation == "transcribe":
+                assert (directory / f"{ident}.input.npy").is_file()
+            cancelled.set()
+            assert job.result(timeout=0.5) == []
+            assert (directory / f"{ident}.abandoned").exists()
+            assert not (directory / "finished").exists()
+        finally:
+            release.set()
+    assert_leases_removed(tmp_path)
 
 
 def test_cancel_before_submission_does_not_allocate(broker_type, tmp_path):

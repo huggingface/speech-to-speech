@@ -6,6 +6,7 @@ import spaces  # noqa: F401  # Must precede torch/model imports.
 import re
 import json
 import logging
+import shutil
 import time
 from uuid import uuid4
 from pathlib import Path
@@ -301,18 +302,34 @@ class LeaseBroker:
         self.lock = Lock()
         self.current = None
         self.leases_started = 0
+        self._users = {}
 
-    def _ensure_lease(self):
+    def _ensure_lease(self, *, retain=False):
         with self.lock:
-            if self.current is not None and not (self.current / "closed").exists():
-                return self.current
-            ident = uuid4().hex
-            directory = self.base_directory / ident
-            directory.mkdir(mode=0o700)
-            self.current = directory
-            self.leases_started += 1
-            Thread(target=self._drive, args=(directory,), daemon=True).start()
+            directory = self.current
+            if directory is None or (directory / "closed").exists():
+                directory = self.base_directory / uuid4().hex
+                directory.mkdir(mode=0o700)
+                self.current = directory
+                self.leases_started += 1
+                self._users[directory] = 1  # The driver owns the lease until the runner exits.
+                Thread(target=self._drive, args=(directory,), daemon=True).start()
+            if retain:
+                self._users[directory] += 1
             return directory
+
+    def _release_lease(self, directory):
+        with self.lock:
+            self._users[directory] -= 1
+            if self._users[directory]:
+                return
+            del self._users[directory]
+            if self.current == directory:
+                self.current = None
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            log.warning("Could not remove retired ZeroGPU lease %s: %s", directory, exc)
 
     def _drive(self, directory):
         started = time.monotonic()
@@ -324,8 +341,11 @@ class LeaseBroker:
         except BaseException as exc:
             _atomic_json(directory / "failure.json", {"error": f"{type(exc).__name__}: {exc}"})
         finally:
-            (directory / "closed").touch()
-            (directory / "finished").touch()
+            try:
+                (directory / "closed").touch()
+                (directory / "finished").touch()
+            finally:
+                self._release_lease(directory)
 
     @staticmethod
     def _cleanup_request(directory, ident):
@@ -349,20 +369,23 @@ class LeaseBroker:
 
     def prepare(self):
         """Wait for actual model inference warmup in the shared allocation."""
-        directory = self._ensure_lease()
-        started = time.monotonic()
-        while True:
-            self._raise_failure(directory)
-            if (directory / "closed").exists():
+        directory = self._ensure_lease(retain=True)
+        try:
+            started = time.monotonic()
+            while True:
                 self._raise_failure(directory)
-                raise RuntimeError("GPU allocation ended before models were ready")
-            ready = directory / "ready.json"
-            if ready.exists():
-                return json.loads(ready.read_text())
-            if time.monotonic() - started >= self.wait_timeout:
-                (directory / "stop").touch()
-                raise TimeoutError("Timed out preparing models on ZeroGPU")
-            time.sleep(0.01)
+                if (directory / "closed").exists():
+                    self._raise_failure(directory)
+                    raise RuntimeError("GPU allocation ended before models were ready")
+                ready = directory / "ready.json"
+                if ready.exists():
+                    return json.loads(ready.read_text())
+                if time.monotonic() - started >= self.wait_timeout:
+                    (directory / "stop").touch()
+                    raise TimeoutError("Timed out preparing models on ZeroGPU")
+                time.sleep(0.01)
+        finally:
+            self._release_lease(directory)
 
     def submit(self, operation, payload, *, cancelled=None):
         """Poll host cancellation without sending callbacks across the fork boundary."""
@@ -372,17 +395,18 @@ class LeaseBroker:
         for attempt in range(3):
             if cancelled is not None and cancelled():
                 return
-            directory = self._ensure_lease()
-            ident = uuid4().hex
-            request_payload = dict(payload)
-            if operation == "transcribe":
-                np.save(directory / (ident + ".input.npy"), request_payload.pop("audio"), allow_pickle=False)
-            request = directory / (ident + ".request.json")
-            _atomic_json(request, {"operation": operation, "payload": request_payload})
-            cursor = 0
-            pending = ""
-            completed = False
+            directory = self._ensure_lease(retain=True)
+            abandoned = None
             try:
+                ident = uuid4().hex
+                request_payload = dict(payload)
+                if operation == "transcribe":
+                    np.save(directory / (ident + ".input.npy"), request_payload.pop("audio"), allow_pickle=False)
+                request = directory / (ident + ".request.json")
+                _atomic_json(request, {"operation": operation, "payload": request_payload})
+                cursor = 0
+                pending = ""
+                abandoned = directory / (ident + ".abandoned")
                 while True:
                     if cancelled is not None and cancelled():
                         return
@@ -398,7 +422,7 @@ class LeaseBroker:
                             if event["kind"] == "error":
                                 raise RuntimeError(event["value"])
                             if event["kind"] == "end":
-                                completed = True
+                                abandoned = None
                                 self._cleanup_request(directory, ident)
                                 log.info(
                                     "lease %s command %s %s host_complete %.4fs",
@@ -428,10 +452,12 @@ class LeaseBroker:
                         raise TimeoutError("Timed out waiting for shared ZeroGPU allocation")
                     time.sleep(0.005)
             finally:
-                # Unlike cancellation UUIDs this tombstone is not removed by
-                # the caller. A timed-out request cannot start later unnoticed.
-                if not completed:
-                    (directory / (ident + ".abandoned")).touch()
+                try:
+                    # Keep the tombstone visible until the worker retires.
+                    if abandoned is not None:
+                        abandoned.touch()
+                finally:
+                    self._release_lease(directory)
         raise RuntimeError("GPU allocation repeatedly expired before accepting operation")
 
 
