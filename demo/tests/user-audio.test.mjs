@@ -39,6 +39,27 @@ test("sent audio recorder uses backend vad boundaries", async () => {
   assert.equal(wav.getInt16(44, true), samples[1200]);
 });
 
+test("late VAD boundaries never replay audio sent after the utterance", async () => {
+  const recorder = new SentAudioRecorder({ preRollMs: 80 });
+  // Three 40 ms frames. Only the last two are still available when VAD catches up.
+  for (const value of [100, 200, 300]) {
+    recorder.append(new Int16Array(960).fill(value).buffer);
+  }
+
+  for (const audioEndMs of [20, 40]) {
+    recorder.speechStarted({ itemId: "expired", audioStartMs: 0 });
+    assert.equal(recorder.speechStopped({ itemId: "expired", audioEndMs }), null);
+  }
+
+  recorder.speechStarted({ itemId: "partial", audioStartMs: 20 });
+  const recording = recorder.speechStopped({ itemId: "partial", audioEndMs: 80 });
+  assert.ok(recording);
+  assert.equal(recording.truncated, true);
+  assert.equal(recording.durationMs, 40);
+  const wav = new DataView(await recording.audio.arrayBuffer());
+  assert.equal(wav.getInt16(44, true), 200);
+});
+
 test("reopened item replaces recording with accumulated audio", async () => {
   const recorder = new SentAudioRecorder({ sampleRate: 24000 });
   const frame = (value, samples) => new Int16Array(samples).fill(value).buffer;
