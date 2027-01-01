@@ -436,7 +436,7 @@ The server implements the core Realtime event set: `input_audio_buffer.append`, 
 To restore the custom Realtime server and browser test flow on a replacement
 machine, follow the [Speech-to-Speech Ecosystem Recovery Playbook](./docs/speech-to-speech-ecosystem-recovery-playbook.md).
 It explains how to clone the reviewed baseline from the maintained fork (or
-restore the saved snapshot until that branch is published), download model
+use the saved snapshot if that branch cannot be fetched), download model
 weights and build native libraries separately from source, provision secrets
 and Cloudflare tunnel credentials, and verify the public API and browser flow.
 

@@ -13,17 +13,15 @@ Use this section for a clean replacement host. The maintained code remote is
 upstream is `https://github.com/huggingface/speech-to-speech.git`. Keep the
 fork as `origin` and the source repository as `upstream`. At the time this
 section was updated, the fork's `main` and upstream `main` both pointed at the
-captured base commit, so the fork did not yet include the local Realtime work.
-Once the reviewed local baseline is pushed to the fork's
-`realtime-voice-baseline` branch, new hosts should clone that branch directly;
-the archive-overlay sequence below is the one-time fallback until that branch
-is available and a backup path afterward.
+captured base commit. The reviewed local Realtime baseline is now published on
+the fork's `realtime-voice-baseline` branch. New hosts should clone that branch
+directly; keep the archive-overlay sequence below as a backup path.
 
 The saved local baseline is at
 `/workspace/speak-server/releases/speech-to-speech-stable-baseline-2027-01-01/`
 on the source workspace volume. Treat this as a source-side path, not a path on
-the new host. Until the local code changes are committed to the fork,
-transfer these three baseline files to the new host using a secure
+the new host. When using the archive fallback instead of the published fork
+branch, transfer these three baseline files to the new host using a secure
 file-transfer method:
 
 - `MANIFEST.md`
@@ -81,17 +79,16 @@ git clone --branch realtime-voice-baseline \
 git -C speech-to-speech remote add upstream https://github.com/huggingface/speech-to-speech.git
 ```
 
-Until that branch is available, start from the fork's captured base commit and
-overlay the saved source snapshot as shown below. The reproducible local
-fallback is to clone the bundle:
+If the branch cannot be fetched, use the saved source snapshot as shown below.
+The reproducible local fallback is to clone the bundle:
 
 ```bash
 git clone speech-to-speech.git.bundle speech-to-speech
 ```
 
-For the intended GitHub flow, clone the maintained fork and pin it to the
-captured base commit before overlaying the archive. Do not use a floating latest
-`main`, because it may have drifted from this baseline:
+For the archive fallback, clone the maintained fork and pin it to the captured
+base commit before overlaying the archive. Do not use a floating latest `main`,
+because it may have drifted from this baseline:
 
 ```bash
 git clone https://github.com/rajivmehtaflex/speech-to-speech-fork.git speech-to-speech
@@ -201,10 +198,10 @@ git fetch upstream --prune
 git log --oneline --left-right origin/realtime-voice-baseline...upstream/main
 ```
 
-If `realtime-voice-baseline` has not yet been published, stop before commands
-that refer to it and use the saved bundle plus workspace archive procedure
-above. Do not create a branch from upstream `main` and call it the restored
-custom baseline without first applying and reviewing the saved local work.
+If `realtime-voice-baseline` cannot be fetched from the fork, stop before
+substituting upstream `main` and use the saved bundle plus workspace archive
+procedure above. Do not call an upstream-only checkout the restored custom
+baseline without applying and reviewing the saved local work.
 
 ## Service map
 
