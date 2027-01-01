@@ -759,6 +759,38 @@ class RealtimeService:
         if isinstance(event, TokenUsageEvent):
             return self._on_token_usage(conn_id, event)
 
+        if isinstance(event, TranscriptionCompletedEvent):
+            logger.info(
+                "Realtime transcription terminal session=%s turn=%s rev=%s result=%s chars=%d",
+                conn_id,
+                event.turn_id,
+                event.turn_revision,
+                "empty" if not event.transcript.strip() else "nonempty",
+                len(event.transcript),
+            )
+        elif isinstance(event, TranscriptionFailedEvent):
+            logger.info(
+                "Realtime transcription terminal session=%s turn=%s rev=%s result=failed",
+                conn_id,
+                event.turn_id,
+                event.turn_revision,
+            )
+        elif isinstance(event, AssistantResponseDoneEvent):
+            logger.info(
+                "Realtime response terminal session=%s turn=%s rev=%s status=%s",
+                conn_id,
+                event.turn_id,
+                event.turn_revision,
+                event.status,
+            )
+        elif isinstance(event, ResponseFailedEvent):
+            logger.info(
+                "Realtime response terminal session=%s turn=%s rev=%s status=failed",
+                conn_id,
+                event.turn_id,
+                event.turn_revision,
+            )
+
         if isinstance(event, (AssistantOutputEvent, AssistantToolCallReadyEvent)):
             # A TTS failure can overtake assistant content that the LLM already
             # queued for the same response. Do not publish text or tools after

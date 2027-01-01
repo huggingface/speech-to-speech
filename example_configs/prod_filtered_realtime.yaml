@@ -1,0 +1,79 @@
+schema_version: 1
+
+runtime:
+  log_level: info
+  log_transcripts: false
+  torch_num_threads: 1
+  server:
+    host: 127.0.0.1
+    port: 8765
+
+blocks:
+  vad_filtered:
+    kind: vad
+    backend: silero-gated
+    settings:
+      thresh: 0.35
+      min_silence_ms: 350
+      smart_turn_model_path: ../assets/models/smart-turn-v3.2-cpu.onnx
+      smart_turn_threshold: 0.6
+      denoiser_library_path: ../assets/lib/libweya_nc.so
+      denoiser_model_path: ../assets/models/hush
+      denoiser_strength: 0.85
+      speaker_model_path: null
+      enrollment_wav_path: null
+      speaker_threshold: 0.45
+      auto_lock_first_speaker: true
+      speaker_min_enroll_seconds: 1.0
+      enable_visual_gate: false
+
+  stt_tinyasr:
+    kind: stt
+    backend: tinyasr
+    settings:
+      tinyasr_lib_path: ../assets/lib/libtinyasr.so
+      tinyasr_model_path: ../assets/models/tinyasr/en-ru-uk.tzf
+      tinyasr_vad_path: ../assets/models/tinyasr/silero_vad.onnx
+      tinyasr_language: en
+      tinyasr_beam_size: 2
+      tinyasr_num_threads: 1
+      tinyasr_max_concurrent_decodes: 4
+
+  llm_openrouter:
+    kind: llm
+    backend: chat-completions
+    settings:
+      model_name: openai/gpt-4.1-mini
+      responses_api_base_url: https://openrouter.ai/api/v1
+      responses_api_api_key: {env: OPENROUTER_API_KEY}
+      responses_api_disable_thinking: false
+      init_chat_prompt: >-
+        You are a helpful, concise voice assistant. User messages come from live speech-to-text and may contain
+        disfluencies, homophones, or minor grammar errors. Infer the intended meaning naturally and respond directly
+        without pointing out transcription or grammar errors.
+
+  tts_openrouter:
+    kind: tts
+    backend: openai
+    settings:
+      openai_tts_base_url: https://openrouter.ai/api/v1
+      openai_tts_api_key: {env: OPENROUTER_API_KEY}
+      openai_tts_model: hexgrad/kokoro-82m
+      openai_tts_voice_override: af_heart
+      openai_tts_response_format: pcm
+      openai_tts_sample_rate: 24000
+      openai_tts_stream: false
+
+pipelines:
+  prod:
+    num_pipelines: 1
+    options:
+      device: cpu
+      enable_live_transcription: false
+      stt_supported_languages: [en, ru, uk]
+      stt_auto_language_supported: false
+    stages:
+      vad: vad_filtered
+      stt: stt_tinyasr
+      llm: llm_openrouter
+      tts: tts_openrouter

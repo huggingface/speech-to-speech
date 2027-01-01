@@ -35,9 +35,11 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
         self,
         text_output_queue: Queue[TextEventItem] | None = None,
         should_listen: Event | None = None,
+        empty_transcription_is_failure: bool = False,
     ) -> None:
         self.text_output_queue = text_output_queue
         self.should_listen = should_listen
+        self.empty_transcription_is_failure = empty_transcription_is_failure
 
     def process(self, transcription: STTOut) -> Iterator[LLMIn]:
         if isinstance(transcription, PartialTranscription):
@@ -77,6 +79,7 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
             speech_stopped_at_s = None
 
         transcript = str(text)
+        has_transcript = bool(transcript.strip())
         if isinstance(transcription, Transcription) and transcription.speaker_attribution is not None:
             attribution = transcription.speaker_attribution
             speakers = sorted({interval.speaker for interval in attribution.intervals})
@@ -89,6 +92,24 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
                 status,
                 attribution.durations_for_log(),
             )
+        if not has_transcript and self.empty_transcription_is_failure:
+            logger.warning(
+                "Final transcription empty; reporting failure turn=%s rev=%s",
+                turn_id,
+                turn_revision,
+            )
+            if self.text_output_queue is not None:
+                self.text_output_queue.put(
+                    TranscriptionFailedEvent(
+                        message="Speech was detected, but no transcript was produced.",
+                        turn_id=turn_id,
+                        turn_revision=turn_revision,
+                    )
+                )
+            # RealtimeService owns listening state so the failure remains
+            # revision-gated until the turn can no longer reopen.
+            return
+
         # Always close the client-visible transcription item. Empty final STT
         # results should not trigger the LLM, but clients may already have
         # received partial deltas and still need a completed event.
@@ -106,7 +127,7 @@ class TranscriptionNotifier(BaseHandler[STTOut, LLMIn]):
                 )
             )
 
-        if not transcript:
+        if not has_transcript:
             logger.debug("Transcription completed with empty transcript")
             if self.should_listen is not None:
                 self.should_listen.set()

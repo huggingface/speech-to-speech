@@ -46,6 +46,13 @@ class PipelineMessage(BaseModel):
 # ── VAD → STT ─────────────────────────────────────────────────────────
 
 
+class ManualAudioCommit(PipelineMessage):
+    """Tell the VAD stage to finalize a manually committed input buffer."""
+
+    tag: Literal["manual_audio_commit"] = "manual_audio_commit"
+    runtime_config: RuntimeConfig | None = None
+
+
 class VADAudio(PipelineMessage):
     """Audio segment from VAD, with optional mode for realtime transcription."""
 

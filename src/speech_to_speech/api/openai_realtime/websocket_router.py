@@ -1,5 +1,7 @@
 import asyncio
+import hmac
 import logging
+import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -52,7 +54,7 @@ from speech_to_speech.pipeline.events import (
     TranscriptionFailedEvent,
 )
 from speech_to_speech.pipeline.log_context import pipeline_log_ctx
-from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput
+from speech_to_speech.pipeline.messages import AUDIO_RESPONSE_DONE, PIPELINE_END, AudioOutput, ManualAudioCommit
 from speech_to_speech.pipeline.speculative_turns import TurnOutputHeld
 from speech_to_speech.pipeline.transcript_logging import log_exception
 
@@ -73,6 +75,24 @@ except ImportError:
     WEBRTC_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_bearer_token(headers: Any) -> str | None:
+    auth = headers.get("authorization")
+    if not auth:
+        return None
+    parts = auth.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _is_authorized_request(expected_key: str, headers: Any) -> bool:
+    if not expected_key:
+        return True
+    token = _extract_bearer_token(headers)
+    return token is not None and hmac.compare_digest(token, expected_key)
 MAX_AUDIO_BATCH_BYTES = 6400
 # Upper bound on how long the event-driven send loop idles between output
 # and shutdown. Queue puts wake it sooner; the timeout is only a lost-wakeup
@@ -584,6 +604,8 @@ async def _dispatch_client_event(
             unit.input_queue.put((chunk, rt_cfg))
         if err:
             await send_correlated([err])
+        else:
+            unit.input_queue.put(ManualAudioCommit(runtime_config=rt_cfg))
 
     elif isinstance(event, OutputAudioBufferClearEvent):
         if transport_kind != "webrtc":
@@ -783,8 +805,28 @@ def create_app(
                 return unit
         return None
 
+    def _require_auth(request: Request) -> Response | None:
+        expected_key = os.environ.get("REALTIME_API_KEY", "").strip()
+        if not expected_key or _is_authorized_request(expected_key, request.headers):
+            return None
+        return Response(
+            content=build_error_event(
+                "Invalid or missing Authorization bearer token.",
+                error_type="authentication_error",
+            ).model_dump_json(),
+            status_code=401,
+            media_type="application/json",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     @app.websocket("/v1/realtime")
     async def realtime_endpoint(ws: WebSocket) -> None:
+        expected_key = os.environ.get("REALTIME_API_KEY", "").strip()
+        if expected_key and not _is_authorized_request(expected_key, ws.headers):
+            logger.warning("Rejected unauthorized WebSocket connection to /v1/realtime")
+            await ws.close(code=1008, reason="Unauthorized")
+            return
+
         offered_subprotocols = {
             protocol.strip() for protocol in ws.headers.get("sec-websocket-protocol", "").split(",")
         }
@@ -858,14 +900,20 @@ def create_app(
             # can be skipped/cancelled by Starlette's runner and never resume.
             _release_session(unit, session_id)
 
-    @app.get("/v1/realtime/capabilities")
-    async def capabilities_endpoint() -> dict[str, Any]:
+    @app.get("/v1/realtime/capabilities", response_model=None)
+    async def capabilities_endpoint(request: Request) -> dict[str, Any] | Response:
+        auth_err = _require_auth(request)
+        if auth_err is not None:
+            return auth_err
         return {
             "pipelines": [{"index": unit.index, **unit.service.get_language_capabilities()} for unit in pool],
         }
 
-    @app.get("/v1/usage")
-    async def usage_endpoint() -> dict[str, Any]:
+    @app.get("/v1/usage", response_model=None)
+    async def usage_endpoint(request: Request) -> dict[str, Any] | Response:
+        auth_err = _require_auth(request)
+        if auth_err is not None:
+            return auth_err
         # Aggregate usage across the pool. Numeric fields sum; dict fields (e.g.
         # errors_by_type) merge with numeric leaves summed too, so per-unit error
         # counts don't get dropped by the first-unit's value.
@@ -888,8 +936,11 @@ def create_app(
         total["llm_proxy"] = llm_proxy_usage.model_dump()
         return total
 
-    @app.get("/v1/pool")
-    async def pool_endpoint() -> dict[str, Any]:
+    @app.get("/v1/pool", response_model=None)
+    async def pool_endpoint(request: Request) -> dict[str, Any] | Response:
+        auth_err = _require_auth(request)
+        if auth_err is not None:
+            return auth_err
         now = time.monotonic()
 
         def _state(u: PipelineUnit) -> dict[str, Any]:
@@ -934,6 +985,9 @@ def create_app(
         events flow over the 'oai-events' data channel using the same JSON
         protocol as the WebSocket transport.
         """
+        auth_err = _require_auth(request)
+        if auth_err is not None:
+            return auth_err
         if not WEBRTC_AVAILABLE:
             return Response(
                 content="WebRTC support requires the 'webrtc' extra: pip install 'speech-to-speech[webrtc]'",
@@ -1049,8 +1103,11 @@ def create_app(
         )
 
     @app.delete("/v1/realtime/calls/{call_id}")
-    async def webrtc_hangup_endpoint(call_id: str) -> Response:
+    async def webrtc_hangup_endpoint(call_id: str, request: Request) -> Response:
         """Hang up a WebRTC call — the Location URL advertised by the POST above."""
+        auth_err = _require_auth(request)
+        if auth_err is not None:
+            return auth_err
         for unit in pool:
             session = unit.session
             if (

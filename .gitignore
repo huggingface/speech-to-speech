@@ -6,6 +6,11 @@ __pycache__/
 # C extensions
 *.so
 
+# Runtime model weights and native libraries are provisioned per machine.
+/assets/models/
+/assets/lib/*.so
+/assets/lib/*.dylib
+
 # Distribution / packaging
 .Python
 build/

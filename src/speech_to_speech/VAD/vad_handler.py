@@ -13,9 +13,9 @@ import torch
 
 from speech_to_speech.api.openai_realtime.runtime_config import RuntimeConfig
 from speech_to_speech.baseHandler import BaseHandler
-from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent
+from speech_to_speech.pipeline.events import SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent
 from speech_to_speech.pipeline.handler_types import VADIn, VADOut
-from speech_to_speech.pipeline.messages import VADAudio
+from speech_to_speech.pipeline.messages import ManualAudioCommit, VADAudio
 from speech_to_speech.pipeline.queue_types import TextEventItem
 from speech_to_speech.pipeline.speaker_metadata import PendingSpeakerAttribution
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
@@ -94,6 +94,15 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         response_playing: Event | None = None,
         has_pending_playback: Callable[[], bool] | None = None,
         barge_in_min_confident_speech_ms: int = 0,
+        denoiser_library_path: str | None = None,
+        denoiser_model_path: str | None = None,
+        denoiser_strength: float = 0.85,
+        speaker_model_path: str | None = None,
+        enrollment_wav_path: str | None = None,
+        speaker_threshold: float = 0.65,
+        auto_lock_first_speaker: bool = True,
+        speaker_min_enroll_seconds: float = 1.0,
+        enable_visual_gate: bool = False,
     ) -> None:
         if not 0 < confident_thresh <= 1:
             raise ValueError("confident_thresh must be in (0, 1]")
@@ -107,7 +116,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             raise ValueError("barge_in_min_confident_speech_ms requires min_confident_speech_ms > 0")
         if (idle_after_s or idle_min_speech_ms or idle_min_confident_speech_ms) and min_confident_speech_ms <= 0:
             raise ValueError("Idle turn-opening settings require min_confident_speech_ms > 0")
-        if vad != "silero" and min_confident_speech_ms > 0:
+        if vad not in {"silero", "silero-gated"} and min_confident_speech_ms > 0:
             raise ValueError("min_confident_speech_ms requires the silero VAD, which reports speech probabilities")
         self.min_confident_speech_ms = min_confident_speech_ms
         self.idle_after_s = idle_after_s
@@ -138,6 +147,13 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self.smart_turn_analyzer = None
         self.smart_turn_max_wait_ms = smart_turn_max_wait_ms
         self.smart_turn_incomplete_delay_ms = smart_turn_incomplete_delay_ms
+        self._configured_smart_turn_threshold = smart_turn_threshold
+        self._configured_smart_turn_max_wait_ms = smart_turn_max_wait_ms
+        self._configured_smart_turn_incomplete_delay_ms = smart_turn_incomplete_delay_ms
+        self._smart_turn_default_enabled = smart_turn
+        self._runtime_smart_turn_enabled = smart_turn
+        self._manual_turn_detection = False
+        self._manual_commit_flushing = False
         if smart_turn:
             if smart_turn_max_wait_ms <= 0:
                 raise ValueError(f"smart_turn_max_wait_ms must be greater than 0, got {smart_turn_max_wait_ms}")
@@ -180,7 +196,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                 min_silence_duration_ms=min_silence_ms,
                 speech_pad_ms=speech_pad_ms,
             )
-        elif vad == "silero":
+        elif vad in {"silero", "silero-gated"}:
             self.model, _ = torch.hub.load(
                 "snakers4/silero-vad:master",
                 "silero_vad",
@@ -202,6 +218,37 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # session.update may override these; on_session_end restores the configured values.
         self._configured_threshold = self.iterator.threshold
         self._configured_min_silence_samples = self.iterator.min_silence_samples
+        self._default_unanswered_reopen_ms = self.unanswered_reopen_ms
+        self.denoiser = None
+        if denoiser_model_path:
+            from speech_to_speech.VAD.onnx_denoiser import OnnxStreamingDenoiser
+
+            self.denoiser = OnnxStreamingDenoiser(
+                denoiser_model_path,
+                library_path=denoiser_library_path,
+                sample_rate=sample_rate,
+                strength=denoiser_strength,
+            )
+        self.speaker_gate = None
+        if speaker_model_path:
+            from speech_to_speech.VAD.speaker_gate import SpeakerVerificationGate
+
+            self.speaker_gate = SpeakerVerificationGate(
+                speaker_model_path,
+                enrollment_wav_path=enrollment_wav_path,
+                threshold=speaker_threshold,
+                auto_lock_first_speaker=auto_lock_first_speaker,
+                min_enroll_seconds=speaker_min_enroll_seconds,
+                sample_rate=sample_rate,
+            )
+        if enable_visual_gate:
+            from speech_to_speech.VAD.visual_gate import VisualEngagementGate
+
+            self.visual_gate = VisualEngagementGate()
+        else:
+            from speech_to_speech.VAD.visual_gate import AlwaysEngagedGate
+
+            self.visual_gate = AlwaysEngagedGate()
         self.audio_enhancement = audio_enhancement
         if audio_enhancement:
             if not HAS_DF:
@@ -217,6 +264,11 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
 
         # Cumulative sample counter for audio_start_ms / audio_end_ms
         self._total_samples: int = 0
+        # Bounded raw PCM history lets final VAD segments report input and
+        # post-denoiser levels without retaining or logging audio content.
+        self._raw_audio_history = bytearray()
+        self._raw_audio_history_start_sample = 0
+        self._raw_audio_history_max_samples = self.sample_rate * 120
 
         # Throttled logging state (summary once per second)
         self._last_log_time = 0.0
@@ -245,34 +297,99 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
 
     def _apply_runtime_turn_detection(self, runtime_config: RuntimeConfig | None = None) -> None:
         """Check RuntimeConfig for turn_detection changes and apply them."""
-        audio = runtime_config.session.audio if runtime_config else None
-        audio_input = audio.input if audio is not None else None
-        if not runtime_config or not audio_input or not audio_input.turn_detection:
+        if runtime_config is None:
             return
-        td_raw = audio_input.turn_detection
+        session = runtime_config.session
+        audio = session.audio
+        audio_input = audio.input if audio is not None else None
+        td_raw = audio_input.turn_detection if audio_input is not None else None
+        explicit = bool(audio_input and "turn_detection" in getattr(audio_input, "model_fields_set", set()))
+        # Compatibility with clients still sending the beta top-level field.
+        if not explicit and "turn_detection" in getattr(session, "model_fields_set", set()):
+            td_raw = getattr(session, "turn_detection", None)
+            explicit = True
+        if td_raw is None and not explicit:
+            return
 
-        # Convert Pydantic models (e.g. OpenAI SDK ServerVad) to dict;
-        # plain dicts pass through unchanged.
-        if hasattr(td_raw, "model_dump"):
+        if td_raw is None:
+            td = {"type": "none"}
+        elif hasattr(td_raw, "model_dump"):
             td = td_raw.model_dump(exclude_none=True)
         elif isinstance(td_raw, dict):
             td = td_raw
         else:
-            logger.warning(f"Unexpected turn_detection type: {type(td_raw)}")
+            logger.warning("Unexpected turn_detection type: %s", type(td_raw))
             return
-
-        # Compare normalized snapshot (identity on td_raw vs stored dict was wrong after first apply).
         if td == self._last_turn_detection:
             return
-
         self._last_turn_detection = dict(td)
+        mode = td.get("type", "server_vad")
+        self.iterator.threshold = self._configured_threshold
+        self.iterator.min_silence_samples = self._configured_min_silence_samples
+        self._runtime_smart_turn_enabled = self._smart_turn_default_enabled
+        self.smart_turn_max_wait_ms = self._configured_smart_turn_max_wait_ms
+        self.smart_turn_incomplete_delay_ms = self._configured_smart_turn_incomplete_delay_ms
+        if self.smart_turn_analyzer is not None:
+            self.smart_turn_analyzer.threshold = self._configured_smart_turn_threshold
 
+        if mode == "none":
+            self._manual_turn_detection = True
+            if not self._manual_commit_flushing:
+                self.iterator.min_silence_samples = self.sample_rate * 60
+            logger.info("Realtime turn detection set to manual commit mode")
+            return
+
+        self._manual_turn_detection = False
+        if mode not in {"server_vad", "semantic_vad"}:
+            logger.warning("Unknown turn_detection type %r; applying server_vad defaults", mode)
+            mode = "server_vad"
         if "threshold" in td:
-            self.iterator.threshold = td["threshold"]
-            logger.info(f"VAD threshold updated to {td['threshold']}")
+            threshold = float(np.clip(td["threshold"], 0.0, 1.0))
+            self.iterator.threshold = threshold
+            logger.info("VAD threshold updated to %.3f", threshold)
         if "silence_duration_ms" in td:
-            self.iterator.min_silence_samples = self.sample_rate * td["silence_duration_ms"] / 1000
-            logger.info(f"VAD silence duration updated to {td['silence_duration_ms']}ms")
+            silence_ms = max(100, int(td["silence_duration_ms"]))
+            self.iterator.min_silence_samples = int(self.sample_rate * silence_ms / 1000)
+            logger.info("VAD silence duration updated to %dms", silence_ms)
+
+        if mode == "semantic_vad":
+            self._runtime_smart_turn_enabled = self.smart_turn_analyzer is not None
+            eagerness = td.get("eagerness", "medium") or "medium"
+            settings = {
+                "low": (0.78, 2800),
+                "medium": (0.60, 1800),
+                "auto": (0.60, 1800),
+                "high": (0.42, 900),
+            }
+            turn_threshold, wait_ms = settings.get(eagerness, settings["medium"])
+            if self.smart_turn_analyzer is not None:
+                self.smart_turn_analyzer.threshold = turn_threshold
+            self.smart_turn_max_wait_ms = wait_ms
+            self.smart_turn_incomplete_delay_ms = min(self._configured_smart_turn_incomplete_delay_ms, wait_ms)
+            self.speculative_turns.configure_reopen(max(self.speculative_reopen_ms, wait_ms))
+            logger.info("Smart Turn eagerness=%s threshold=%.2f max_wait=%dms", eagerness, turn_threshold, wait_ms)
+        else:
+            self._runtime_smart_turn_enabled = False
+            self.speculative_turns.configure_reopen(max(self.speculative_reopen_ms, self.unanswered_reopen_ms))
+
+    def _manual_commit(self, runtime_config: RuntimeConfig | None) -> Iterator[VADOut]:
+        """Flush an active Silero segment when turn_detection is explicitly null."""
+        self._apply_runtime_turn_detection(runtime_config)
+        if not self._manual_turn_detection or not self.should_listen.is_set() or not self.iterator.triggered:
+            return
+        self._manual_commit_flushing = True
+        self.iterator.min_silence_samples = self._configured_min_silence_samples
+        silence = np.zeros(512, dtype="<i2").tobytes()
+        max_chunks = max(4, int(np.ceil(max(self._configured_min_silence_samples, 1600) / 512)) + 4)
+        try:
+            for _ in range(max_chunks):
+                yield from self._process_audio_chunk((silence, runtime_config))
+                if not self.iterator.triggered:
+                    break
+        finally:
+            self._manual_commit_flushing = False
+            if self._manual_turn_detection:
+                self.iterator.min_silence_samples = self.sample_rate * 60
 
     def _speech_buffer_duration_ms(self) -> float:
         if not hasattr(self.iterator, "speech_buffer"):
@@ -612,7 +729,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
     def _smart_turn_timing_ms(self, audio: np.ndarray) -> tuple[int, int]:
         """Return the response grace and pre-processing delay for this endpoint."""
         analyzer = getattr(self, "smart_turn_analyzer", None)
-        if analyzer is None:
+        if analyzer is None or not self._runtime_smart_turn_enabled:
             self._last_smart_turn_status = "disabled"
             self._last_smart_turn_analysis_s = None
             return self.speculative_reopen_ms, 0
@@ -652,13 +769,52 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         return self.smart_turn_max_wait_ms, processing_delay_ms
 
     def process(self, audio_chunk: VADIn) -> Iterator[VADOut]:
+        if isinstance(audio_chunk, ManualAudioCommit):
+            yield from self._manual_commit(audio_chunk.runtime_config)
+            return
+        runtime_config = audio_chunk[1] if isinstance(audio_chunk, tuple) else None
+        raw_audio = audio_chunk[0] if isinstance(audio_chunk, tuple) else audio_chunk
+        self._apply_runtime_turn_detection(runtime_config)
+        if not self.should_listen.is_set():
+            return
+        self._remember_raw_audio(raw_audio)
+        processed_audio = self.denoiser.process_pcm16(raw_audio) if self.denoiser is not None else raw_audio
+        yield from self._process_audio_chunk((processed_audio, runtime_config))
+
+    def _remember_raw_audio(self, raw_audio: bytes) -> None:
+        """Keep a bounded PCM window aligned with the processed sample cursor."""
+        if not raw_audio:
+            return
+        sample_count = len(raw_audio) // 2
+        self._raw_audio_history.extend(raw_audio[: sample_count * 2])
+        excess_samples = len(self._raw_audio_history) // 2 - self._raw_audio_history_max_samples
+        if excess_samples > 0:
+            del self._raw_audio_history[: excess_samples * 2]
+        end_sample = self._total_samples + sample_count
+        self._raw_audio_history_start_sample = end_sample - len(self._raw_audio_history) // 2
+
+    def _raw_audio_for_segment(self, end_sample: int, sample_count: int) -> np.ndarray | None:
+        start_sample = end_sample - sample_count
+        history_end_sample = self._raw_audio_history_start_sample + len(self._raw_audio_history) // 2
+        if start_sample < self._raw_audio_history_start_sample or end_sample > history_end_sample:
+            return None
+        start = (start_sample - self._raw_audio_history_start_sample) * 2
+        stop = start + sample_count * 2
+        pcm = np.frombuffer(self._raw_audio_history[start:stop], dtype="<i2")
+        return pcm.astype(np.float32) / 32768.0
+
+    @staticmethod
+    def _audio_level_stats(audio: np.ndarray | None) -> tuple[float | None, float | None]:
+        if audio is None or not audio.size:
+            return None, None
+        values = np.asarray(audio, dtype=np.float32).reshape(-1)
+        return float(np.sqrt(np.mean(np.square(values)))), float(np.max(np.abs(values)))
+
+    def _process_audio_chunk(self, audio_chunk: VADIn) -> Iterator[VADOut]:
         runtime_config = None
         if isinstance(audio_chunk, tuple):
             audio_chunk, runtime_config = audio_chunk
         self._apply_runtime_turn_detection(runtime_config)
-
-        if not self.should_listen.is_set():
-            return
 
         # Normal listening mode
         audio_int16 = np.frombuffer(audio_chunk, dtype=np.int16)
@@ -787,6 +943,7 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         # Check if we're currently in a speech segment.
         if (
             (self.enable_realtime_transcription or window_check)
+            and self.speaker_gate is None
             and hasattr(self.iterator, "buffer")
             and len(self.iterator.buffer) > 0
         ):
@@ -905,12 +1062,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     self._hold_short_segment(array, active_speech_duration_ms, start_ms, end_ms)
                     held_for_merge = True
                 else:
+                    turn_id, turn_revision = self._current_turn_metadata()
                     logger.info(
-                        "VAD: discarding segment=%.0fms active=%.0fms (active_min=%sms, segment_max=%sms)",
+                        "VAD: discarding segment=%.0fms active=%.0fms (active_min=%sms, segment_max=%sms, "
+                        "turn=%s rev=%s speech_started=%s)",
                         duration_ms,
                         active_speech_duration_ms,
                         min_active_ms,
                         self.max_speech_ms,
+                        turn_id,
+                        turn_revision,
+                        self._speech_started_emitted,
                     )
                 if not held_for_merge and self._pending_short_segment is None:
                     self._discard_streaming_utterance()
@@ -930,6 +1092,46 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                     self.speculative_turns.speech_candidate_cancelled()
                 self._speech_started_emitted = False
             else:
+                candidate_audio = self._combined_turn_audio(array)
+                visual_ok = self.visual_gate.is_engaged()
+                speaker_ok, speaker_score = (
+                    self.speaker_gate.is_main_speaker(candidate_audio)
+                    if self.speaker_gate is not None
+                    else (True, 1.0)
+                )
+                if not visual_ok or not speaker_ok:
+                    turn_id, turn_revision = self._current_turn_metadata()
+                    logger.info(
+                        "VAD: dropping unverified utterance (visual=%s, speaker_similarity=%.3f)",
+                        visual_ok,
+                        speaker_score,
+                    )
+                    if self.text_output_queue:
+                        self.text_output_queue.put(
+                            SpeechStoppedEvent(
+                                duration_s=len(candidate_audio) / self.sample_rate,
+                                audio_end_ms=end_ms,
+                                turn_id=turn_id,
+                                turn_revision=turn_revision,
+                                discarded=True,
+                            )
+                        )
+                        self.text_output_queue.put(
+                            TranscriptionCompletedEvent(
+                                transcript="",
+                                turn_id=turn_id,
+                                turn_revision=turn_revision,
+                            )
+                        )
+                    self.speculative_turns.segment_discarded()
+                    self._speech_started_emitted = False
+                    self._speculative_audio_prefix = None
+                    self._speculative_raw_audio_prefix = None
+                    self._speculative_speaker_prefix = None
+                    self._pending_short_segment = None
+                    self._discard_streaming_utterance()
+                    self.should_listen.set()
+                    return
                 if stitched_short_segment:
                     logger.info(
                         "VAD: stitched short segment(s) into segment=%.0fms active=%.0fms",
@@ -982,9 +1184,28 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                         tracker.smart_turn_grace_s = reopen_grace_ms / 1000.0
                         tracker.smart_turn_processing_delay_s = processing_delay_ms / 1000.0
                         tracker.smart_turn_wait_s = 0.0
+                raw_segment = self._raw_audio_for_segment(self._total_samples, len(array))
+                raw_rms, raw_peak = self._audio_level_stats(raw_segment)
+                denoised_rms, denoised_peak = self._audio_level_stats(array)
                 if self.audio_enhancement:
                     array = self._apply_audio_enhancement(array)
                 output_array = self._combined_turn_audio(array)
+                logger.info(
+                    "VAD final audio turn=%s rev=%s start_ms=%d end_ms=%d samples=%d duration=%.3fs "
+                    "raw_rms=%s raw_peak=%s processed_rms=%s processed_peak=%s denoiser=%s raw_aligned=%s",
+                    turn_id,
+                    turn_revision,
+                    start_ms,
+                    end_ms,
+                    len(array),
+                    len(array) / self.sample_rate,
+                    "na" if raw_rms is None else f"{raw_rms:.4f}",
+                    "na" if raw_peak is None else f"{raw_peak:.4f}",
+                    "na" if denoised_rms is None else f"{denoised_rms:.4f}",
+                    "na" if denoised_peak is None else f"{denoised_peak:.4f}",
+                    self.denoiser is not None,
+                    raw_segment is not None,
+                )
                 speaker_pending = self._speaker_pending(len(array))
                 combined_duration_s = len(output_array) / self.sample_rate
                 if self.text_output_queue:
@@ -1063,6 +1284,12 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         return enhanced.numpy().squeeze()
 
     def on_session_end(self):
+        if self.denoiser is not None:
+            self.denoiser.reset()
+        if self.speaker_gate is not None:
+            self.speaker_gate.reset_session()
+        if hasattr(self.visual_gate, "set_engaged"):
+            self.visual_gate.set_engaged(True)
         worker = getattr(self, "diarization_worker", None)
         if worker is not None:
             worker.reset_session()
@@ -1076,10 +1303,20 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self.iterator.threshold = self._configured_threshold
         self.iterator.min_silence_samples = self._configured_min_silence_samples
         self._last_turn_detection = None
+        self._manual_turn_detection = False
+        self._manual_commit_flushing = False
+        self._runtime_smart_turn_enabled = self._smart_turn_default_enabled
+        self.smart_turn_max_wait_ms = self._configured_smart_turn_max_wait_ms
+        self.smart_turn_incomplete_delay_ms = self._configured_smart_turn_incomplete_delay_ms
+        if self.smart_turn_analyzer is not None:
+            self.smart_turn_analyzer.threshold = self._configured_smart_turn_threshold
+        self.speculative_turns.configure_reopen(self._default_unanswered_reopen_ms)
         self._pending_short_segment = None
         self.iterator.buffer = []
         self.last_process_time = 0.0
         self._total_samples = 0
+        self._raw_audio_history.clear()
+        self._raw_audio_history_start_sample = 0
         self._last_accept_audio_ms = 0
         self._speech_started_emitted = False
         self._speculative_audio_prefix = None
@@ -1089,6 +1326,10 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
         self.speculative_turns.reset()
         self.should_listen.set()
         logger.debug("VAD session state reset")
+
+    def cleanup(self) -> None:
+        if self.denoiser is not None:
+            self.denoiser.close()
 
     @property
     def min_time_to_debug(self) -> float:

@@ -502,8 +502,10 @@ def _build_handlers(
     stt_handler = create_backend_handler(stt_backend, stt_context)
     if resource_ledger is not None:
         resource_ledger.append(stt_handler)
-    if stt_backend.spec.capabilities.streams_audio_chunks:
+    if stt_backend.spec.capabilities.streams_audio_chunks and vad.speaker_gate is None:
         vad.streaming_stt_sink = stt_handler
+    elif stt_backend.spec.capabilities.streams_audio_chunks and vad.speaker_gate is not None:
+        logger.info("Disabling progressive streaming STT because final speaker verification is enabled.")
     if stt_backend.name == "openai" and stt_backend.config.get("max_window_s") is not None:
         vad.transcription_window_samples = int(stt_backend.config["max_window_s"] * vad.sample_rate)
         stt_handler.window_partials_enabled = module_kwargs.enable_live_transcription
@@ -516,6 +518,7 @@ def _build_handlers(
             setup_kwargs={
                 "text_output_queue": text_output_queue,
                 "should_listen": should_listen,
+                "empty_transcription_is_failure": stt_backend.name == "tinyasr",
             },
         )
         if resource_ledger is not None:

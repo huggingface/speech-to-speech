@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Realtime API Test Flow</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div>
+          <h1>Realtime API Test Flow</h1>
+          <p class="subtitle">
+            Browser voice client for testing WebSocket Realtime sessions, mic streaming,
+            playback, and interruptions.
+          </p>
+        </div>
+        <div id="statusBadge" class="badge badge-disconnected" role="status" aria-live="polite">
+          <span class="dot"></span>
+          <span id="statusText">Disconnected</span>
+        </div>
+      </header>
+
+      <section class="card controls-card">
+        <div class="field">
+          <label for="wsUrl">WebSocket URL</label>
+          <input
+            id="wsUrl"
+            type="text"
+            value="wss://speak.junctionai.online/v1/realtime"
+            spellcheck="false"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="button-row">
+          <button id="connectBtn" class="btn btn-primary" type="button">Connect</button>
+          <button id="disconnectBtn" class="btn" type="button" disabled>Disconnect</button>
+          <span class="divider" aria-hidden="true"></span>
+          <button id="startMicBtn" class="btn btn-accent" type="button" disabled>Start Mic</button>
+          <button id="stopMicBtn" class="btn" type="button" disabled>Stop Mic</button>
+        </div>
+
+        <div class="session-row">
+          <div class="field field-compact">
+            <label for="turnDetectionMode">Turn Detection</label>
+            <select id="turnDetectionMode">
+              <option value="semantic_vad" selected>semantic_vad</option>
+              <option value="server_vad">server_vad</option>
+              <option value="null">null (manual)</option>
+            </select>
+          </div>
+          <div class="field field-compact">
+            <label for="eagerness">Eagerness</label>
+            <select id="eagerness">
+              <option value="low">low</option>
+              <option value="medium" selected>medium</option>
+              <option value="high">high</option>
+            </select>
+          </div>
+          <button id="sessionUpdateBtn" class="btn" type="button" disabled>
+            Send Session Update
+          </button>
+          <span id="micStatus" class="mic-status">Mic: off</span>
+        </div>
+      </section>
+
+      <section class="transcript-grid">
+        <article class="card panel">
+          <div class="panel-header">
+            <h2>User Transcription</h2>
+            <button id="clearTranscriptBtn" class="btn btn-small" type="button">Clear</button>
+          </div>
+          <div id="userTranscript" class="text-stream" aria-live="polite">
+            <p class="placeholder">Waiting for speech transcription…</p>
+          </div>
+        </article>
+
+        <article class="card panel">
+          <div class="panel-header">
+            <h2>Assistant Response</h2>
+            <button id="clearAssistantBtn" class="btn btn-small" type="button">Clear</button>
+          </div>
+          <div id="assistantResponse" class="text-stream" aria-live="polite">
+            <p class="placeholder">Waiting for assistant response…</p>
+          </div>
+        </article>
+      </section>
+
+      <section class="card log-card">
+        <div class="panel-header">
+          <div class="log-title-group">
+            <h2>Event Log</h2>
+            <span id="eventCount" class="muted">0 events</span>
+          </div>
+          <div class="log-actions">
+            <label class="checkbox-label">
+              <input id="compactAudioLog" type="checkbox" checked />
+              Compact audio chunks
+            </label>
+            <button id="clearLogBtn" class="btn btn-small" type="button">Clear</button>
+          </div>
+        </div>
+        <div id="eventLog" class="event-log" role="log" aria-live="off"></div>
+      </section>
+    </main>
+
+    <script src="/static/app.js?v=3"></script>
+  </body>
+</html>
