@@ -39,9 +39,12 @@ def count_interruption_words(text: str) -> int:
     if not text:
         return 0
     # Combining marks (Devanagari vowel signs and virama, Thai vowel and tone
-    # marks, decomposed accents) are part of the letter before them, but \w
-    # does not match them, so each one would split a word in two.
-    text = "".join(char for char in text if not unicodedata.category(char).startswith("M"))
+    # marks, decomposed accents) are part of the letter before them, and the
+    # zero-width non-joiner and joiner sit inside words (Persian uses ZWNJ in
+    # everyday words), but \w matches none of them, so each would split a word.
+    text = "".join(
+        char for char in text if not unicodedata.category(char).startswith("M") and char not in "\u200c\u200d"
+    )
     return len(_WORD_RE.findall(text))
 
 

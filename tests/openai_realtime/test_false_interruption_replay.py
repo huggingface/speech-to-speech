@@ -355,6 +355,11 @@ def _td_update(**td) -> dict:
         ("নমস্কার", 1),
         ("ค่ะ", 1),
         ("e\u0301te\u0301", 1),
+        ("அம்மா", 1),
+        ("நில்லுங்கள்", 1),
+        ("مُحَمَّد", 1),
+        ("שָׁלוֹם", 1),
+        ("می\u200cخواهم صبر کن", 3),
     ],
 )
 def test_count_interruption_words_is_multilingual(text: str, expected: int) -> None:
