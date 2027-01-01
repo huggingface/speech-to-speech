@@ -121,7 +121,8 @@ export class SentAudioRecorder {
     const availableStart = this._chunks[0]?.startSample ?? this._sentSamples;
     const startSample = Math.max(active.requestedStartSample, availableStart);
     let endSample = this._sampleAtMs(boundary.audioEndMs, this._sentSamples);
-    if (endSample <= startSample) endSample = this._sentSamples;
+    // A valid end may precede the oldest retained frame after a delayed VAD event.
+    if (endSample <= active.requestedStartSample) endSample = this._sentSamples;
     endSample = Math.min(endSample, this._sentSamples);
 
     const segment = this._slice(startSample, endSample);
