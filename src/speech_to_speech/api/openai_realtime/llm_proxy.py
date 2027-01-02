@@ -12,6 +12,7 @@ with the speech pipeline and are never interrupted by new speech.
 
 import json
 import logging
+import os
 import re
 from collections.abc import AsyncIterator
 from typing import Any
@@ -38,6 +39,15 @@ class LLMProxyConfig(BaseModel):
     upstream_api_key: str | None = None
     model_name: str | None = None
     connect_timeout_s: float = 10.0
+
+
+def _upstream_headers(config: LLMProxyConfig) -> dict[str, str]:
+    api_key = config.upstream_api_key
+    if api_key is None:
+        api_key = os.environ.get("OPENAI_API_KEY")
+    if api_key is None or not api_key.strip():
+        return {}
+    return {"Authorization": f"Bearer {api_key.strip()}"}
 
 
 class LLMProxyUsage(BaseModel):
@@ -224,7 +234,7 @@ def _mount_passthrough(
             if stream_options is None or isinstance(stream_options, dict):
                 body["stream_options"] = {**(stream_options or {}), "include_usage": True}
 
-        headers = {"Authorization": f"Bearer {config.upstream_api_key}"}
+        headers = _upstream_headers(config)
         # Generation can legitimately take minutes, so only the connect
         # phase gets a timeout; reads (streamed or not) have none.
         timeout = httpx2.Timeout(None, connect=config.connect_timeout_s)
