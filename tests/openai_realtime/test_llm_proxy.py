@@ -237,6 +237,27 @@ class TestChatCompletionsPassthrough:
         assert request["headers"]["Authorization"] == "Bearer sk-server-secret"
         assert "client-credential" not in json.dumps(request["headers"])
 
+    def test_unset_upstream_key_falls_back_to_openai_api_key_env(self, upstream, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+        app = _make_app(_proxy_config(upstream, upstream_api_key=None))
+        with TestClient(app) as client:
+            r = client.post("/v1/chat/completions", json=CHAT_BODY)
+        assert r.status_code == 200
+        (request,) = upstream.requests
+        assert request["headers"]["Authorization"] == "Bearer sk-from-env"
+
+    @pytest.mark.parametrize("upstream_api_key", [None, ""])
+    def test_no_upstream_key_anywhere_sends_no_authorization(self, upstream, monkeypatch, upstream_api_key):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+        if upstream_api_key is None:
+            monkeypatch.delenv("OPENAI_API_KEY")
+        app = _make_app(_proxy_config(upstream, upstream_api_key=upstream_api_key))
+        with TestClient(app) as client:
+            r = client.post("/v1/chat/completions", json=CHAT_BODY)
+        assert r.status_code == 200
+        (request,) = upstream.requests
+        assert "Authorization" not in request["headers"]
+
 
 class TestUnavailableContract:
     def _post(self, app, path: str):
